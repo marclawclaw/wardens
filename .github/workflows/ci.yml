@@ -12,6 +12,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
+  # The revision that the module builder has.
+  SDK: .nodes[.nodes[.nodes.root.inputs["logos-module-builder"]].inputs["logos-rust-sdk"]].locked.rev
 
 defaults:
   run:
@@ -28,6 +30,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: module/rust-lib
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      # The module's optional dependency, which Cargo wants to see all the same.
+      - run: git clone --quiet https://github.com/logos-co/logos-rust-sdk ../logos-rust-sdk-src
+      - run: git -C ../logos-rust-sdk-src checkout --quiet "$(jq -r "$SDK" ../flake.lock)"
+      - run: cargo fmt -p wardens_module -p wardens-core -p wardens-node -p wardens-threshold --check
+      - run: cargo clippy --workspace --exclude wardens_module --all-targets --locked -- -D warnings
+      - run: cargo clippy -p wardens_module --no-default-features --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --exclude wardens_module --locked
+      - run: cargo test -p wardens_module --no-default-features --locked

@@ -1,0 +1,75 @@
+//! The warden's files: its share key, and the deals its shares are in.
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{ErrorKind, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+
+use wardens_node::{Result, Vault};
+
+/// A directory that only its owner can read. A file is there whole or not at all, even after a crash.
+pub struct Files(PathBuf);
+
+impl Files {
+    pub fn open(path: &Path) -> Result<Self> {
+        DirBuilder::new().recursive(true).mode(0o700).create(path).map_err(at(path))?;
+        Ok(Self(path.into()))
+    }
+}
+
+fn at(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
+    move |error| format!("{}: {error}", path.display())
+}
+
+impl Vault for Files {
+    fn save(&self, name: &str, contents: &[u8]) -> Result<()> {
+        let (path, new) = (self.0.join(name), self.0.join(format!("{name}.new")));
+        let write = || {
+            let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?;
+            file.write_all(contents)?;
+            file.sync_all()?;
+            fs::rename(&new, &path)?;
+            File::open(&self.0)?.sync_all()
+        };
+        write().map_err(at(&path))
+    }
+
+    fn load(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        let path = self.0.join(name);
+        match fs::read(&path) {
+            Ok(contents) => Ok(Some(contents)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(at(&path)(error)),
+        }
+    }
+
+    fn remove(&self, name: &str) -> Result<()> {
+        let path = self.0.join(name);
+        match fs::remove_file(&path) {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(at(&path)(error)),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    #[test]
+    fn files_are_kept_and_private() {
+        let path = std::env::temp_dir().join(format!("wardens-files-{}", std::process::id()));
+        let files = Files::open(&path.join("warden")).unwrap();
+        assert_eq!(files.load("key"), Ok(None));
+        files.save("key", b"one").unwrap();
+        files.save("key", b"two").unwrap();
+        assert_eq!(Files::open(&path.join("warden")).unwrap().load("key"), Ok(Some(b"two".to_vec())));
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&path.join("warden")), mode(&path.join("warden/key"))), (0o700, 0o600));
+        files.remove("key").unwrap();
+        files.remove("key").unwrap();
+        assert_eq!(files.load("key"), Ok(None));
+        fs::remove_dir_all(&path).unwrap();
+    }
+}

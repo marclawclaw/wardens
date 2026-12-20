@@ -113,7 +113,8 @@ the wait does not add much.
 ### Odds go by the capacities at the time of the request
 
 With those at the time of the assignment, anyone who knows the beacon could wait, or take room elsewhere, until the draw
-falls where it wants. The request records a digest of the capacities, and whoever posts the assignment supplies them.
+falls where it wants. The request keeps the capacities in a record named by their hash, which requests made at the same
+capacities share. Off LEZ nobody needs to remember them.
 
 What remains is to fill a cohort so that a secret drawn to it goes elsewhere. So a request pays `fee` millionths of the
 value it declares. The design has no such fee. Any account may pay it, as long as it signs: a program that requests
@@ -224,8 +225,8 @@ than that is worth.** With a third of the stake, that is one draw in 22,000 for 
 
 The design has a daily record on LEZ of who is online and still holds its shares. Instead:
 
-- **Wardens with a seat** check in with each other in their cohort's chat (not built yet). When one goes silent, any of
-  the others summons it on LEZ.
+- **Wardens with a seat** check in with each other in their cohort's chat. When one goes silent, the others summon it on
+  LEZ, one of them first.
 - **Wardens without a seat** have nobody to check in with. Every registered warden with enough bond is in the pool. One
   that is drawn and does not show up pays a fine and leaves the pool until it says that it is back.
 - **Anyone else** cannot see the chat, and a whole cohort could hide that it lost its shares. So anyone may summon a
@@ -262,6 +263,15 @@ for nothing in particular and so keep others from asking.
 - **A challenge reads no record that others keep changing.** If it did, someone could keep it from getting in until the
   window is over. So the list of capacities learns of a closed cohort later, from the next request that meets it.
 
+### Everything on LEZ can be found by counting
+
+LEZ has no index: a client can only read an account whose address it knows. So the program keeps records that say what
+it has: the warden in each slot of the pool, the secret of each request, and the open summonses of each seat. A warden's
+node starts from the counts in the program's root and needs no indexer, nor a history of its own.
+
+The summonses of a seat are a list that several transactions may add to in one block. Instructions do not read it, so it
+does not have to be claimed, and one summons does not get in the way of another.
+
 ### An extension's id is its hash
 
 Nobody can change an extension that secrets depend on, or register another's id first.
@@ -272,6 +282,55 @@ An independent review, by another AI agent, of the program's rules found six fau
 doing: signed deals, the two minutes, no changes during a draw, and the limited time to make a secret. So are the draw for
 a secret without room, and the fines that spare a waiting draw. Each has a test. No person outside the project has
 reviewed the program.
+
+## The wardens' node
+
+### The node knows nothing of networks
+
+`module/rust-lib/node` does a warden's work given LEZ, a chat and files, as three traits. Its tests run whole cohorts in
+memory, with lost messages, restarts and a cheating dealer. `wardens_module` gives it `lez_core` and `chat_module`.
+
+It looks at everything every few seconds and does what is due. It keeps only its share key and the deals behind each
+batch of secrets, and finds the rest on LEZ, so it can stop at any time.
+
+### Wardens take turns
+
+Where any warden could act, such as posting a draw, each has a place in an order that differs from one act to the next.
+The first acts at once and the next one a minute later, if it is still to be done. Nobody has to agree on the order: if
+two act at once, LEZ refuses one.
+
+### Chat is for passing things on, and nothing in it is secret
+
+A cohort has a group in Logos Chat. Deals, complaints and check-ins go over it. Shares are encrypted to their seats, and
+everything else ends up in a transcript that anyone may see.
+
+- **Who is who.** A warden gives its chat address when it says READY on LEZ. Logos Chat vouches for who sent a message,
+  and a message from any other address is dropped.
+- **Who makes the group.** The first warden in turn. If there are two groups, all use the one with more seats in it.
+- **Strangers in the group are ignored, not refused.** Any member can invite others. If wardens refused a group with
+  anyone else in it, as the design has it, one warden could leave the cohort without a chat by inviting a stranger. The
+  stranger learns nothing secret.
+- **After a restart** a warden is in none of its groups: Logos Chat does not restore them. It asks another warden, one to
+  one, to be let in again.
+
+### One warden proposes which deals count
+
+When every warden has checked the deals, or after a time, the first in turn names the deals that nobody showed at fault.
+Others make the same transcript from them, check their own shares, and accept its anchor on LEZ. A proposal with a bad
+deal is not accepted by whoever knows that it is bad, and after a while the next warden proposes. They accept one after
+another, because all write to one record.
+
+A warden whose share turns out wrong tells the others. If they anchor the deal all the same, it shows the fault on LEZ.
+
+### A warden that missed a batch gets its shares from the others
+
+Its shares are in the deals, encrypted to it. The others keep those and give them to it on request, and it checks them
+against the anchor on LEZ. So a warden that was away during a run still ends up with its shares.
+
+### It answers for whoever has the module
+
+Other Logos Core modules on the same machine can call `wardens_module`, as they can call `lez_core`, which holds the keys
+of the account.
 
 ## Known limits
 

@@ -1,0 +1,27 @@
+{
+  "name": "wardens_module",
+  "display_name": "Wardens",
+  "version": "0.1.0",
+  "type": "core",
+  "interface": "cdylib",
+  "category": "security",
+  "description": "A warden: holds shares of secrets with a randomly drawn cohort, for applications on LEZ.",
+  "author": "marclawclaw",
+  "main": "wardens_module_plugin",
+  "concurrency": "multi",
+  "max_workers": 8,
+  "dependencies": [
+    { "name": "chat_module", "version": "~0.4.1" },
+    { "name": "lez_core", "version": "~0.8.1" }
+  ],
+  "include": [],
+  "capabilities": [],
+  "codegen": {
+    "rust": { "crate": "rust-lib", "trait": "WardensModule", "source": "src/glue.rs" }
+  },
+  "nix": {
+    "external_libraries": [],
+    "packages": { "build": [], "runtime": [] },
+    "cmake": { "find_packages": [], "extra_include_dirs": [] }
+  }
+}
