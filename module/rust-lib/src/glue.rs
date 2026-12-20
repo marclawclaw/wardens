@@ -13,15 +13,19 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
+use wardens_core::bond::Registration;
 use wardens_core::cohort::Cohort;
 use wardens_core::message::{root_key, seed, Instruction, Message};
-use wardens_core::program::{Head, Secret};
+use wardens_core::program::{Head, Requested, Secret};
+use wardens_core::release::{Event, Gift};
 use wardens_core::store::Key;
 use wardens_core::AccountId;
+use wardens_node::audit::Dossier;
 use wardens_node::ledger::{changes, touched, Ledger, Reader};
 use wardens_node::{Address, Change, Chat, Node, Result, Vault};
+use wardens_threshold::SecretId;
 
-use crate::files::Files;
+use crate::files::{self, Files};
 use crate::{bytes32, derive, json, Config};
 
 pub trait WardensModule: Send + Sync + 'static {
@@ -43,22 +47,48 @@ pub trait WardensModule: Send + Sync + 'static {
     fn collect_bond(&self) -> String;
 
     /// Registers an extension, which says who may request secrets and what releases them: `{ "requesters": [caller],
-    /// "events": [{ "action": "release" | "releaseToNamed" | "derive", "raiser": caller }] }`, with a caller `{ "account":
-    /// hex }` or `{ "program": hex }`. A job, whose result has the extension's `id`.
+    /// "events": [{ "action": "release" | "releaseToNamed" | "derive" | "retire", "raiser": caller }] }`, with a caller
+    /// `{ "account": hex }` or `{ "program": hex }`. A job, whose result has the extension's `id`.
     fn register_extension(&self, extension_json: String) -> String;
     /// Requests a secret as the configured account, which pays the fee: `{ "extension": hex, "events": [position],
     /// "recipient": hex, "value": decimal, "context": hex }`. A job, whose result has the secret's `id`.
+    ///
+    /// The `recipient_key` that `status` gives is one whose releases this module can open.
     fn request_secret(&self, request_json: String) -> String;
+    /// Raises an event of a secret's policy as the configured account: `{ "secret": hex, "event": position, "point"?: hex
+    /// }`. `point` is the recipient's key for `releaseToNamed`, and the point to multiply for `derive`. A job, whose
+    /// result has the event's `number`.
+    fn raise_event(&self, event_json: String) -> String;
+    /// Opens the release of a secret to this module's key, and writes the secret to a new file, as the 32 bytes of a
+    /// scalar. The secret itself is in no answer. `dossier_path` names a dossier of the secret, and may be empty while all
+    /// shares are right. A job, whose result has the seats that gave wrong shares, for `dispute_release`.
+    fn open_release(&self, secret_id: String, dossier_path: String, out_path: String) -> String;
+    /// Shows LEZ each wrong share in a release, for which its warden pays. It takes a dossier. A job.
+    fn dispute_release(&self, secret_id: String, dossier_path: String) -> String;
+
+    /// Checks a secret from its request to its release: `{ "finding", "key", "checks": [{ "name", "question", "finding",
+    /// "reason", "evidence" }] }`, where a finding is `passed`, `failed` or `unknown`. `dossier_path` names a dossier from
+    /// any warden of its cohort. It may be empty if this module is one of them. A job.
+    fn audit(&self, secret_id: String, dossier_path: String) -> String;
+    /// Writes what this warden keeps about a secret to a new file, for others to audit it. Nothing in it is secret. A job.
+    fn save_dossier(&self, secret_id: String, path: String) -> String;
 
     /// A job by its number: `{ "state": "waiting" | "done" | "failed", "what", "result", "error" }`.
     fn job(&self, number: u64) -> String;
 
     /// The program's configuration and counts, read from LEZ.
     fn program(&self) -> String;
+    /// A warden by its account, read from LEZ, or null if it has none there. Without an account, the configured one.
+    fn warden(&self, account: String) -> String;
     /// A secret by its id, read from LEZ.
     fn secret(&self, id: String) -> String;
+    /// The last requests before number `before`, the latest first, with their secrets: at most `count`, and 50. 0 starts
+    /// with the last of all.
+    fn requests(&self, before: u64, count: u64) -> String;
     /// A cohort by its number, read from LEZ.
     fn cohort(&self, number: u64) -> String;
+    /// An event by its number, with the parts given for it, read from LEZ.
+    fn event(&self, number: u64) -> String;
 
     fn on_context_ready(&self, _ctx: &RustModuleContext) {}
 }
@@ -82,6 +112,8 @@ const DIRECT_IDLE: u64 = 3_600_000;
 const MAX_JOBS: usize = 256;
 /// Before another try to join the chat's network.
 const JOIN_AGAIN: Duration = Duration::from_secs(60);
+/// Requests listed at a time.
+const MAX_LISTED: u64 = 50;
 /// Messages kept from each warden between two looks. The deals of a batch are some.
 const MAX_HEARD: usize = 256;
 
@@ -439,6 +471,27 @@ enum Task {
     Register(u128),
     Bond(Change),
     Instruct(Box<Instruction>),
+    /// With a dossier's file, if there is one.
+    Audit(SecretId, Option<PathBuf>),
+    SaveDossier(SecretId, PathBuf),
+    OpenRelease(SecretId, Option<PathBuf>, PathBuf),
+    Dispute(SecretId, PathBuf),
+}
+
+/// The deals of 64 secrets among 32 wardens take some 5 MB.
+const MAX_DOSSIER: u64 = 32 << 20;
+
+fn read_dossier(path: &std::path::Path) -> Result<Dossier> {
+    let contents = files::read(path, MAX_DOSSIER)?;
+    borsh::from_slice(&contents).map_err(|_| format!("{}: it is no dossier", path.display()))
+}
+
+fn path_or_none(path: String) -> Option<PathBuf> {
+    Some(path).filter(|path| !path.is_empty()).map(PathBuf::from)
+}
+
+fn path(path: String) -> Result<PathBuf> {
+    path_or_none(path).ok_or_else(|| "it takes a file's path".into())
 }
 
 struct Job {
@@ -580,6 +633,36 @@ fn perform(node: &mut Node, program: AccountId, task: Task) -> Result<Value> {
         Task::Register(bond) => node.register(&lez, now, bond).map(|()| Value::Null),
         Task::Bond(change) => node.change_bond(&lez, now, change).map(|()| Value::Null),
         Task::Instruct(instruction) => node.instruct(&lez, now, *instruction).map(|outcome| json::outcome(&outcome)),
+        Task::Audit(id, path) => {
+            let dossier = match path {
+                Some(path) => Some(read_dossier(&path)?),
+                None => node.dossier(&lez, &id).ok(),
+            };
+            node.audit(&lez, &id, dossier.as_ref()).map(|audit| json!(audit))
+        }
+        Task::SaveDossier(id, path) => {
+            let dossier = borsh::to_vec(&node.dossier(&lez, &id)?).map_err(|error| error.to_string())?;
+            files::write_new(&path, &dossier)?;
+            Ok(json!({ "path": path, "bytes": dossier.len() }))
+        }
+        Task::OpenRelease(id, path, out) => {
+            let dossier = path.map(|path| read_dossier(&path)).transpose()?;
+            let found = node.open_release(&lez, &id, dossier.as_ref())?;
+            if let Some(secret) = &found.secret {
+                files::write_new(&out, &secret[..])?;
+            }
+            let wrong: Vec<_> = found.wrong.iter().map(|(seat, _)| *seat).collect();
+            Ok(json!({ "event": found.event, "opened": found.secret.is_some(), "path": out, "wrongSeats": wrong }))
+        }
+        Task::Dispute(id, path) => {
+            let found = node.open_release(&lez, &id, Some(&read_dossier(&path)?))?;
+            let mut shown = Vec::new();
+            for (seat, complaint) in found.wrong {
+                node.instruct(&Lez::new(program), now_ms().saturating_sub(LAG), complaint)?;
+                shown.push(seat);
+            }
+            Ok(json!({ "event": found.event, "shown": shown }))
+        }
     }
 }
 
@@ -662,6 +745,31 @@ impl WardensModule for Wardens {
         self.0.start_job("request a secret", request.map(|instruction| Task::Instruct(instruction.into())))
     }
 
+    fn raise_event(&self, event_json: String) -> String {
+        let raise = json::raise(&event_json);
+        self.0.start_job("raise an event", raise.map(|instruction| Task::Instruct(instruction.into())))
+    }
+
+    fn open_release(&self, secret_id: String, dossier_path: String, out_path: String) -> String {
+        let task = || Ok(Task::OpenRelease(bytes32(&secret_id)?, path_or_none(dossier_path), path(out_path)?));
+        self.0.start_job("open a release", task())
+    }
+
+    fn dispute_release(&self, secret_id: String, dossier_path: String) -> String {
+        let task = || Ok(Task::Dispute(bytes32(&secret_id)?, path(dossier_path)?));
+        self.0.start_job("dispute a release", task())
+    }
+
+    fn audit(&self, secret_id: String, dossier_path: String) -> String {
+        let id = bytes32(&secret_id);
+        self.0.start_job("audit a secret", id.map(|id| Task::Audit(id, path_or_none(dossier_path))))
+    }
+
+    fn save_dossier(&self, secret_id: String, path: String) -> String {
+        let task = || Ok(Task::SaveDossier(bytes32(&secret_id)?, self::path(path)?));
+        self.0.start_job("save a dossier", task())
+    }
+
     fn job(&self, number: u64) -> String {
         let state = self.0.state();
         let job = state.jobs.get(&number).ok_or_else(|| format!("there is no job {number}, or no more"));
@@ -676,12 +784,46 @@ impl WardensModule for Wardens {
         self.0.read(|reader| reader.get::<Head>(&()), json::program)
     }
 
+    fn warden(&self, account: String) -> String {
+        let own = self.0.state().config.as_ref().map(Config::account).unwrap_or_default();
+        let find = |reader: &Reader| {
+            let account = if account.is_empty() { own } else { bytes32(&account)? };
+            reader.find::<Registration>(&account)
+        };
+        self.0.read(find, |found| found.as_ref().map_or(Value::Null, json::warden))
+    }
+
+    fn requests(&self, before: u64, count: u64) -> String {
+        let read = |reader: &Reader| {
+            let all = reader.get::<Head>(&())?.requests;
+            let end = if before == 0 { all } else { before.min(all) };
+            let numbers = (end.saturating_sub(count.min(MAX_LISTED))..end).rev();
+            let request = |number| {
+                let Requested(id) = reader.get(&number)?;
+                Ok((number, id, reader.get::<Secret>(&id)?))
+            };
+            numbers.map(request).collect::<Result<Vec<_>>>()
+        };
+        let show = |(number, id, secret): &(u64, SecretId, Secret)| json!({ "number": number, "id": hex::encode(id), "secret": json::secret(secret) });
+        self.0.read(read, |found| found.iter().map(show).collect())
+    }
+
     fn secret(&self, id: String) -> String {
         self.0.read(|reader| reader.get::<Secret>(&bytes32(&id)?), json::secret)
     }
 
     fn cohort(&self, number: u64) -> String {
         self.0.read(|reader| reader.get::<Cohort>(&number), json::cohort)
+    }
+
+    fn event(&self, number: u64) -> String {
+        let read = |reader: &Reader| {
+            let event: Event = reader.get(&number)?;
+            let seats = reader.get::<Head>(&())?.config.params.seats();
+            let gifts: Result<Vec<_>> = seats.map(|seat| reader.find::<Gift>(&(number, seat))).collect();
+            Ok((event, gifts?.into_iter().flatten().collect::<Vec<_>>()))
+        };
+        self.0.read(read, |(event, gifts)| json::event(event, gifts))
     }
 }
 

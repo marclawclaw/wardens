@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 
 use crate::ledger::{Ledger, Reader};
 use crate::run::{batch_file, round};
-use crate::{own_key, Node, Result};
+use crate::{Node, Result};
 
 /// What a secret's wardens keep about it, and LEZ has only digests of. None of it is secret: shares are encrypted.
 #[derive(Clone, Debug, BorshSerialize, BorshDeserialize)]
@@ -575,8 +575,6 @@ fn draw_file(cohort: u64) -> String {
     format!("draw-{cohort}")
 }
 
-const RECIPIENT_FILE: &str = "recipient-key";
-
 impl Node {
     /// Keeps how a cohort was drawn, which LEZ has no room for.
     pub(crate) fn keep_draw(&self, reader: &Reader, cohort: u64, record: &Cohort) -> Result<()> {
@@ -602,8 +600,13 @@ impl Node {
         })
     }
 
-    /// The key that secrets can be released to, for this node to open. It is the vault's, or a new one if it has none.
-    pub fn recipient(&mut self) -> Result<EncryptionSecret> {
-        own_key(&*self.vault, RECIPIENT_FILE, &mut self.rng)
+    /// Audits a secret, as its recipient if it is this node.
+    pub fn audit(&self, ledger: &dyn Ledger, id: &SecretId, dossier: Option<&Dossier>) -> Result<Audit> {
+        audit(ledger, id, dossier, Some(&self.recipient))
+    }
+
+    /// Opens a release to this node.
+    pub fn open_release(&self, ledger: &dyn Ledger, id: &SecretId, dossier: Option<&Dossier>) -> Result<Found> {
+        open_release(ledger, id, dossier, &self.recipient)
     }
 }

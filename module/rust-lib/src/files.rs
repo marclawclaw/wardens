@@ -1,6 +1,6 @@
 //! The warden's files: its share key, and the deals its shares are in.
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{ErrorKind, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
@@ -14,6 +14,27 @@ impl Files {
         DirBuilder::new().recursive(true).mode(0o700).create(path).map_err(at(path))?;
         Ok(Self(path.into()))
     }
+}
+
+/// Writes a file that only its owner can read, where a caller wants it. It must not be there yet.
+pub fn write_new(path: &Path, contents: &[u8]) -> Result<()> {
+    let write = || {
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+        file.write_all(contents)?;
+        file.sync_all()
+    };
+    write().map_err(at(path))
+}
+
+/// Reads a file that a caller names, if it is no larger than `most` bytes.
+pub fn read(path: &Path, most: u64) -> Result<Vec<u8>> {
+    let mut contents = Vec::new();
+    let mut read = || File::open(path)?.take(most + 1).read_to_end(&mut contents);
+    let length = read().map_err(at(path))?;
+    if length as u64 > most {
+        return Err(format!("{}: it is too large", path.display()));
+    }
+    Ok(contents)
 }
 
 fn at(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {

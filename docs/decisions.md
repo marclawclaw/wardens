@@ -311,6 +311,31 @@ If fewer than `t` parts are there after `release_time`, each warden that gave no
 it had not answered a summons. Where there are enough parts, nobody pays: the others need not give theirs. A warden that
 lost its seat can still give its part, since the secret may depend on it. One that was at fault cannot.
 
+### A released secret goes into a file, and nowhere else
+
+`open_release` writes the secret to a new file that only its owner can read. No answer of the module, message or log has
+it, since those pass through other processes. A file that exists already is refused.
+
+## Audits
+
+### A dossier, and not a store that everyone must trust
+
+Most of what an audit needs is on LEZ. The rest is too large for it: the pool's branches behind a draw, and the signed
+deals behind a batch. Each warden of the cohort keeps both and can save them as a file, the dossier. An auditor need not
+trust who gave it, because everything in it is checked against hashes on LEZ. The design puts these files in Logos
+Storage. Passing a file on needs no other module and is checked in the same way, and a dossier can be put in Logos Storage
+as it is.
+
+Deals in a dossier are public, but the shares in them are encrypted. They stay readable for whoever has a warden's share
+key. So shares that are replaced are out of reach for good only once the share keys have changed too.
+
+### An audit says what it could not check
+
+Each check passes, fails, or is unknown with a reason. Without a dossier, the checks that need one are unknown, and so is
+the whole audit. One check is for the recipient alone: whether a release opens to the secret of the public key. For anyone
+else it is unknown, and that does not count against the whole. No audit can show that wardens did not put their shares
+together in secret, and the app says so next to each result.
+
 ## The wardens' node
 
 ### The node knows nothing of networks
@@ -373,6 +398,12 @@ answers first whoever has waited longest.
 
 An answer on LEZ counts as having been heard, for all the cohort's wardens. Otherwise a seat that is silent in the chat
 could answer each of them in turn and keep their fees. As it is, such a seat gets one fee for each time of silence.
+
+### Nothing is done for an event until it is final
+
+A share that was given cannot be taken back, so an event on a block that LEZ then replaces must not move a warden. The
+node waits until it has seen the same event for ten minutes, `settle` in its `times`. `lez_core` does not say which block
+is final. Once it does, that should replace the wait.
 
 ### It answers for whoever has the module
 

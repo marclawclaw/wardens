@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A whole cohort on this machine, from an empty LEZ to secrets that it holds.
+"""A whole cohort on this machine, from an empty LEZ to secrets that it holds and one that it releases.
 
 Each warden is a Logos Core daemon of its own (logosctl), with wardens_module, chat_module, lez_core and what those load.
 Around them: LEZ's standalone sequencer, a delivery node that the others join and that stores messages, and a contact
@@ -25,7 +25,7 @@ BOOT_PEER = "16Uiu2HAmFpYD9dAW3AUx2ym8SxUgyQfERRGw2tVv7YDqKR5o9D9K"
 NETWORK = {"logLevel": "ERROR", "clusterId": 198, "discv5Discovery": False, "nat": "none"}
 # Seconds. A chat group takes two minutes to let someone in.
 TIMES = {"turn": 20, "next": 6, "gather": 60, "deal": 300, "verify": 120, "again": 30, "checkIn": 120,
-         "silence": 900, "group": 300}
+         "silence": 900, "group": 300, "settle": 30}
 BOND = 3_000_000
 
 start = time.monotonic()
@@ -312,15 +312,16 @@ def run(args, processes, daemons):
 
     first = wardens[0]
     caller = {"account": first.account}
-    extension = {"requesters": [caller], "events": [{"action": "release", "raiser": caller}]}
+    events = [{"action": action, "raiser": caller} for action in ["release", "derive"]]
+    extension = {"requesters": [caller], "events": events}
     extension = first.finish(first.wardens("register_extension", "str:" + json.dumps(extension))["job"])["id"]
-    recipient = first.wardens("status")["node"]["share_key"]
+    recipient = first.wardens("status")["node"]["recipient_key"]
     until("the cohort has formed", 1800, lambda: any(
         (warden.cohort() or {}).get("phase") == "open" for warden in wardens[:3]), 5)
     log("the cohort has formed")
 
     jobs = [first.wardens("request_secret", "str:" + json.dumps(
-        {"extension": extension, "events": [0], "recipient": recipient, "value": "1000",
+        {"extension": extension, "events": [0, 1], "recipient": recipient, "value": "1000",
          "context": number.to_bytes(32, "big").hex()}))["job"] for number in range(args.secrets)]
     requested = [first.finish(job, 1800)["id"] for job in jobs]
     asked = time.monotonic()
@@ -363,6 +364,42 @@ def run(args, processes, daemons):
     log(f"{last.name} has restarted, and lost its groups")
     until("it is let back in", 1800, lambda: (last.cohort() or {}).get("in_group") == args.seats, 5)
     log(f"{last.name} was let back into the group")
+    release(args, first, wardens[1], requested[0])
+
+
+def release(args, recipient, other, secret):
+    """The first warden raises the events and is the recipient. Another makes the dossier, and a third audits with it."""
+    asked = time.monotonic()
+    dossier = args.dir / "dossier"
+    saved = other.finish(other.wardens("save_dossier", f"str:{secret}", f"str:{dossier}")["job"])
+    log(f"{other.name} made a dossier of {saved['bytes']} bytes")
+
+    def audit(warden, path, expected, unknown):
+        found = warden.finish(warden.wardens("audit", f"str:{secret}", f"str:{path}")["job"])
+        left = [check["name"] for check in found["checks"] if check["finding"] != "passed"]
+        assert found["finding"] == expected and left == unknown, json.dumps(found, indent=1)
+        log(f"{warden.name} audits it: {found['finding']}, and cannot tell {left}")
+
+    def raise_event(event, done, **more):
+        sent = {"secret": secret, "event": event, **more}
+        number = recipient.finish(recipient.wardens("raise_event", "str:" + json.dumps(sent))["job"])["number"]
+        return until(f"event {number} is {'over' if done else 'served'}", 1800, lambda: (
+            lambda found: (found["done"] or not done and len(found["parts"]) >= args.threshold) and found)(
+                recipient.wardens("event", number)), 5)
+
+    audit(other, dossier, "passed", ["opened"])
+    # Any point will do.
+    derived = raise_event(1, True, point=recipient.wardens("status")["node"]["share_key"])
+    log(f"a derived value has its {len(derived['parts'])} parts")
+    served = raise_event(0, False)
+    log(f"{len(served['parts'])} wardens gave their shares, {time.monotonic() - asked:.0f} s after the audit")
+    out = args.dir / "released-secret"
+    opened = recipient.finish(recipient.wardens("open_release", f"str:{secret}", "str:", f"str:{out}")["job"])
+    assert opened["opened"] and out.stat().st_size == 32 and out.stat().st_mode & 0o77 == 0, opened
+    log("the recipient has opened the release, from what is on LEZ")
+    until("the release is over", 1800, lambda: recipient.wardens("secret", f"str:{secret}")["state"]["state"] == "over", 5)
+    audit(recipient, dossier, "passed", [])
+    audit(other, "", "passed", ["opened"])
 
 
 if __name__ == "__main__":
