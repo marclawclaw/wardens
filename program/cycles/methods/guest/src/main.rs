@@ -2,10 +2,10 @@
 use borsh::BorshDeserialize;
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use risc0_zkvm::guest::env;
-use wardens_core::anchor::{self, Challenge};
-use wardens_core::program::{Caller, Error};
 use sha2::{Digest as _, Sha256};
+use wardens_core::anchor::{self, Challenge};
 use wardens_core::message::run_list;
+use wardens_core::program::{Caller, Error};
 use wardens_core::store::{Change, List, Store, MAX_LISTED};
 use wardens_threshold::derive::{Derivation, Part};
 use wardens_threshold::release::{Contribution, Release};
