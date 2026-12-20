@@ -528,6 +528,7 @@ dependencies = [
  "curve25519-dalek",
  "frost-core",
  "risc0-zkvm",
+ "sha2",
  "wardens-core",
  "wardens-threshold",
 ]

@@ -115,6 +115,20 @@ pub fn touched(
     Ok(order.into_iter().map(touched).collect())
 }
 
+/// What a message to the root changes, as the record and what it holds afterwards. One of these on LEZ shows that the
+/// message took effect, for whoever cannot see a transaction's receipt.
+pub fn changes(head: &[u8], message: &Message) -> Result<Vec<(Key, Vec<u8>)>> {
+    let Message::Execute { caller, now, instruction, claims } = message else {
+        return Err("only instructions go to the root".into());
+    };
+    let effects = run_root(head, *caller, *now, instruction, claims.clone()).map_err(|error| format!("{error:?}"))?;
+    let written = effects.records.into_iter().filter_map(|told| match told {
+        Message::Apply { key, expect, write: Some(write) } if expect.as_ref() != Some(&write) => Some((key, write)),
+        _ => None,
+    });
+    Ok(written.chain(effects.head.map(|head| (root_key(), head))).collect())
+}
+
 /// How long a secret may wait for its cohort to start making it.
 pub(crate) fn in_time(config: &Config, since: u64, now: u64) -> bool {
     now < since.saturating_add(config.generation_time)

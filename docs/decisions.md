@@ -306,10 +306,18 @@ everything else ends up in a transcript that anyone may see.
 
 - **Who is who.** A warden gives its chat address when it says READY on LEZ. Logos Chat vouches for who sent a message,
   and a message from any other address is dropped.
-- **Who makes the group.** The first warden in turn. If there are two groups, all use the one with more seats in it.
+- **Who makes the group.** The first warden in turn. While no group has a quorum of wardens who speak in it, the next one
+  makes another, and each makes at most one.
+- **Which group counts.** The one in which a warden hears the most others. Anyone can make a group with the cohort's name
+  and list all its wardens, so the list of members says nothing. Nobody can speak for a warden, so each says in every such
+  group that it is there.
 - **Strangers in the group are ignored, not refused.** Any member can invite others. If wardens refused a group with
   anyone else in it, as the design has it, one warden could leave the cohort without a chat by inviting a stranger. The
   stranger learns nothing secret.
+- **Only seats are listened to, and each has its own room.** What others send is dropped before it is read. A seat that
+  sends too much loses its own messages and nobody else's.
+- **An address is not proven.** A warden could give another's address at READY. Then what comes from there counts for both
+  seats, so the honest one is still heard.
 - **After a restart** a warden is in none of its groups: Logos Chat does not restore them. It asks another warden, one to
   one, to be let in again.
 
@@ -322,10 +330,21 @@ another, because all write to one record.
 
 A warden whose share turns out wrong tells the others. If they anchor the deal all the same, it shows the fault on LEZ.
 
+A dealer that signed two deals in a run is left out. If it gave each warden another one, no two would agree on which
+counts.
+
 ### A warden that missed a batch gets its shares from the others
 
 Its shares are in the deals, encrypted to it. The others keep those and give them to it on request, and it checks them
 against the anchor on LEZ. So a warden that was away during a run still ends up with its shares.
+
+### LEZ comes first
+
+A warden that does not answer a summons loses its seat, so the node does its work on LEZ even when the chat is down. It
+answers first whoever has waited longest.
+
+An answer on LEZ counts as having been heard, for all the cohort's wardens. Otherwise a seat that is silent in the chat
+could answer each of them in turn and keep their fees. As it is, such a seat gets one fee for each time of silence.
 
 ### It answers for whoever has the module
 
@@ -333,6 +352,12 @@ Other Logos Core modules on the same machine can call `wardens_module`, as they 
 of the account.
 
 ## Known limits
+
+- **Summonses cost a warden a transaction each.** It can answer about one in a block. Whoever pays for more summonses than
+  fit in `answer_time` takes its seat, at the price of the fees of all that were answered in time. `answer_time` and
+  `summons_fee` must be set with that in mind.
+- **A full list of summonses shields a warden.** A seat has room for 2,048 open ones. Friends of a warden that lost its
+  shares could keep it full of summonses that ask for nothing, so that nobody can ask for a share.
 
 - **A warden can put off losing its seat** by changing its own record each time someone is about to close its summons. It
   has to win that race every time, and answering costs less, unless it has lost its shares.

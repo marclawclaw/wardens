@@ -4,7 +4,9 @@ use curve25519_dalek::edwards::CompressedEdwardsY;
 use risc0_zkvm::guest::env;
 use wardens_core::anchor::{self, Challenge};
 use wardens_core::program::{Caller, Error};
-use wardens_core::store::Store;
+use sha2::{Digest as _, Sha256};
+use wardens_core::message::run_list;
+use wardens_core::store::{Change, List, Store, MAX_LISTED};
 use wardens_threshold::derive::{Derivation, Part};
 use wardens_threshold::release::{Contribution, Release};
 use wardens_threshold::{interpolate_public, Opening, Operation, Point, PublicKeyPackage, Verdict};
@@ -16,6 +18,13 @@ fn measure<T>(report: &mut Vec<(String, u64)>, name: &str, f: impl FnOnce() -> T
     let out = f();
     report.push((name.into(), env::cycle_count() - start));
     out
+}
+
+/// Accounts that differ only at the end.
+fn account(i: u32) -> [u8; 32] {
+    let mut account = [0; 32];
+    account[28..].copy_from_slice(&i.to_be_bytes());
+    account
 }
 
 fn main() {
@@ -65,5 +74,16 @@ fn main() {
         // The transcript is sound, so each does all its work in vain.
         assert_eq!(result, Err(Error::Unfounded), "{name}");
     }
+    // The other end of the list, so that all of it is looked at and moved.
+    let mut full = List((0..MAX_LISTED as u32).map(account).collect());
+    let change = |i, add| Change { key: Vec::new(), account: account(i), add };
+    let held = borsh::to_vec(&full).unwrap();
+    let last = change(MAX_LISTED as u32 - 1, false);
+    let written = measure(r, "take an account from a full list", || run_list(&held, &last).unwrap().unwrap());
+    let first = measure(r, "the same, the first one", || run_list(&held, &change(0, false)).unwrap().unwrap());
+    assert_eq!(first.len(), written.len());
+    full.0.pop();
+    assert_eq!(borsh::to_vec(&full).unwrap(), written);
+    measure(r, "hash a full list", || Sha256::digest(&held));
     env::commit(&report);
 }

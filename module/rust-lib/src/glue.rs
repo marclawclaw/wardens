@@ -6,10 +6,10 @@
 //! One thread runs the node. What takes a transaction is a job: the method answers with its number at once, and
 //! `job(number)` says how it went.
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Condvar, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -18,7 +18,7 @@ use wardens_core::message::{root_key, seed, Instruction, Message};
 use wardens_core::program::{Head, Secret};
 use wardens_core::store::Key;
 use wardens_core::AccountId;
-use wardens_node::ledger::{touched, Ledger, Reader};
+use wardens_node::ledger::{changes, touched, Ledger, Reader};
 use wardens_node::{Address, Change, Chat, Node, Result, Vault};
 
 use crate::files::Files;
@@ -80,8 +80,10 @@ const DIRECT_LIFE: Duration = Duration::from_secs(600);
 const DIRECT_IDLE: u64 = 3_600_000;
 /// Jobs kept after they ended.
 const MAX_JOBS: usize = 256;
-/// How long the chat may take to join the network.
-const JOIN_TIMEOUT: Duration = Duration::from_secs(120);
+/// Before another try to join the chat's network.
+const JOIN_AGAIN: Duration = Duration::from_secs(60);
+/// Messages kept from each warden between two looks. The deals of a batch are some.
+const MAX_HEARD: usize = 256;
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_millis() as u64)
@@ -150,6 +152,7 @@ impl Ledger for Lez {
     fn submit(&self, account: &AccountId, message: &Message) -> Result<()> {
         let head = self.read(&root_key())?.unwrap_or_default();
         let touched = touched(&self.program, &head, account, message, &derive)?;
+        let changes = changes(&head, message)?;
         self.seen.borrow_mut().clear();
         let accounts: Vec<_> = touched.iter().map(|touched| hex::encode(touched.account)).collect();
         let programs: Vec<_> = touched.iter().map(|touched| hex::encode(touched.program)).collect();
@@ -176,13 +179,13 @@ impl Ledger for Lez {
         if !included.map_err(|error| format!("lez_core: {error}"))? {
             return Err(format!("not in a block yet: {hash}"));
         }
-        let found =
-            lez.get_transaction_with_timeout(hash, READ_TIMEOUT).map_err(|error| format!("lez_core: {error}"))?;
-        let found: Value = serde_json::from_str(&found).map_err(|error| format!("lez_core: {error}"))?;
-        if found["receipt"]["success"] != true {
-            return Err(format!("it failed on LEZ, in {hash}: {}", found["receipt"]));
+        // `lez_core` does not say how it went, so see whether any of it is there.
+        for (key, held) in &changes {
+            if self.account(key)?.as_ref() == Some(held) {
+                return Ok(());
+            }
         }
-        Ok(())
+        Err(format!("it changed nothing on LEZ: {hash}"))
     }
 }
 
@@ -270,52 +273,144 @@ impl Chat for ChatClient {
     }
 }
 
-/// A node that is in Logos Chat.
+/// What the wardens that this one has a seat with said since the last look. Anyone can write to it, and a look can take a
+/// while, so others are not kept, and nobody takes up the room of another.
+#[derive(Default)]
+struct Inbox(Mutex<BTreeMap<Address, Vec<(String, String)>>>);
+
+impl Inbox {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<Address, Vec<(String, String)>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn put(&self, sender: &Address, conversation: String, content: String) {
+        if let Some(heard) = self.lock().get_mut(sender).filter(|heard| heard.len() < MAX_HEARD) {
+            heard.push((conversation, content));
+        }
+    }
+
+    fn take(&self) -> Vec<(Address, String, String)> {
+        let mut heard = Vec::new();
+        for (sender, messages) in self.lock().iter_mut() {
+            heard.extend(messages.drain(..).map(|(conversation, content)| (*sender, conversation, content)));
+        }
+        heard
+    }
+
+    fn listen_to(&self, wardens: BTreeSet<Address>) {
+        let mut heard = self.lock();
+        heard.retain(|sender, _| wardens.contains(sender));
+        wardens.into_iter().for_each(|warden| drop(heard.entry(warden).or_default()));
+    }
+}
+
+/// This warden's connection to Logos Chat.
+#[derive(Default)]
+struct Phone {
+    inbox: Arc<Inbox>,
+    line: Mutex<Line>,
+}
+
+#[derive(Default)]
+struct Line {
+    listener: Option<JoinHandle<()>>,
+    joined: Option<Instant>,
+}
+
+impl Phone {
+    /// This warden's address, once the chat can be used. Does not wait for that.
+    fn connect(&self, config: &Config) -> Result<String> {
+        let mut line = self.line.lock().unwrap_or_else(PoisonError::into_inner);
+        if line.listener.as_ref().is_none_or(JoinHandle::is_finished) {
+            // Before it joins, so that nothing is missed.
+            let mut chat = modules().chat_module;
+            let messages = chat.on_message_received().map_err(|error| format!("chat_module: {error}"))?;
+            let inbox = self.inbox.clone();
+            line.listener = Some(std::thread::spawn(move || {
+                for event in messages {
+                    let Some(message) = chat_module::ChatModuleClient::decode_message_received(&event) else {
+                        continue;
+                    };
+                    let Ok(sender) = bytes32(&message.sender) else { continue };
+                    inbox.put(&sender, message.convo_id, message.content);
+                }
+            }));
+        }
+        let state = if line.joined.is_some() { online() } else { Err("chat_module was not asked to join".into()) };
+        match state {
+            Ok(true) => own_address(),
+            Ok(false) => Err("chat_module has not joined its network yet".into()),
+            Err(error) => {
+                if line.joined.is_none_or(|last| last.elapsed() > JOIN_AGAIN) {
+                    line.joined = Some(Instant::now());
+                    join(config)?;
+                    return Err("chat_module is joining its network".into());
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+/// The chat while it cannot be used.
+struct Offline;
+
+const OFFLINE: &str = "the chat is not connected";
+
+impl Chat for Offline {
+    fn create(&self, _: &str) -> Result<String> {
+        Err(OFFLINE.into())
+    }
+
+    fn groups(&self) -> Result<Vec<(String, String)>> {
+        Err(OFFLINE.into())
+    }
+
+    fn members(&self, _: &str) -> Result<Vec<(Address, bool)>> {
+        Err(OFFLINE.into())
+    }
+
+    fn add(&self, _: &str, _: &[Address]) -> Result<()> {
+        Err(OFFLINE.into())
+    }
+
+    fn send(&self, _: &str, _: &str) -> Result<()> {
+        Err(OFFLINE.into())
+    }
+
+    fn tell(&self, _: &Address, _: &str) -> Result<()> {
+        Err(OFFLINE.into())
+    }
+}
+
 struct Running {
     config: Config,
     chat: ChatClient,
     node: Node,
     address: String,
-    heard: Receiver<(String, String)>,
     tidied: Instant,
 }
 
+/// Where a node keeps its address in Logos Chat, to start without the chat.
+const ADDRESS_FILE: &str = "chat-address";
+
 impl Running {
-    fn start(config: Config, dir: &std::path::Path) -> Result<Self> {
-        let (sender, heard) = channel();
-        // Before it joins, so that nothing is missed.
-        let mut chat = modules().chat_module;
-        let messages = chat.on_message_received().map_err(|error| format!("chat_module: {error}"))?;
-        std::thread::spawn(move || {
-            for event in messages {
-                let Some(message) = chat_module::ChatModuleClient::decode_message_received(&event) else { continue };
-                if sender.send((message.sender, message.content)).is_err() {
-                    break;
-                }
-            }
-        });
-        join(&config)?;
-        let until = Instant::now() + JOIN_TIMEOUT;
-        while !online()? {
-            if Instant::now() > until {
-                return Err("chat_module has not joined its network yet".into());
-            }
-            std::thread::sleep(Duration::from_secs(1));
-        }
-        let address = own_address()?;
+    fn start(config: Config, dir: &std::path::Path, chat: &Result<String>) -> Result<Self> {
         // A warden is an account of a program. Another account's files are not this one's.
         let name = format!("{}-{}", &config.program[..16], &config.account[..16]);
         let files: Box<dyn Vault + Send> = Box::new(Files::open(&dir.join(name))?);
+        let address = match chat {
+            Ok(address) => {
+                files.save(ADDRESS_FILE, address.as_bytes())?;
+                address.clone()
+            }
+            Err(error) => {
+                let saved = files.load(ADDRESS_FILE)?.ok_or_else(|| error.clone())?;
+                String::from_utf8(saved).map_err(|error| error.to_string())?
+            }
+        };
         let node = Node::new(config.account(), bytes32(&address)?, config.times.timing(), files)?;
-        Ok(Self { config, chat: ChatClient::default(), node, address, heard, tidied: Instant::now() })
-    }
-
-    /// Whether `chat_module` still is what it was when the node started.
-    fn connected(&self) -> Result<()> {
-        if own_address()? != self.address || !online()? {
-            return Err("chat_module is not connected any more".into());
-        }
-        Ok(())
+        Ok(Self { config, chat: ChatClient::default(), node, address, tidied: Instant::now() })
     }
 }
 
@@ -367,6 +462,7 @@ struct State {
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
+    phone: Phone,
     wake: Condvar,
 }
 
@@ -400,12 +496,19 @@ impl Shared {
     }
 
     fn look(&self, running: &mut Option<Running>, config: Config, dir: &std::path::Path) -> Result<()> {
-        if running.as_ref().is_some_and(|running| running.config != config || running.connected().is_err()) {
+        if running.as_ref().is_some_and(|running| running.config != config) {
             *running = None;
+        }
+        // Without the chat, a warden still has duties on LEZ: whoever does not answer there loses its seat.
+        let chat = self.phone.connect(&config);
+        if let (Some(known), Ok(address)) = (&running, &chat) {
+            if known.address != *address {
+                *running = None;
+            }
         }
         let running = match running {
             Some(running) => running,
-            None => running.insert(Running::start(config, dir)?),
+            None => running.insert(Running::start(config, dir, &chat)?),
         };
         let next = || {
             let mut state = self.state();
@@ -419,15 +522,18 @@ impl Shared {
                 job.result = Some(result);
             }
         }
-        while let Ok((sender, content)) = running.heard.try_recv() {
-            if let Ok(sender) = bytes32(&sender) {
-                running.node.hear(sender, &content);
-            }
+        let now = now_ms().saturating_sub(LAG);
+        for (sender, group, content) in self.phone.inbox.take() {
+            running.node.hear(sender, &group, &content, now);
         }
         // Fails where the sequencer or the program does not answer, before the node concludes anything from that.
         let lez = Lez::new(running.config.program());
         lez.read(&root_key())?;
-        running.node.tick(&lez, &running.chat, now_ms().saturating_sub(LAG));
+        let offline = Offline;
+        let used: &dyn Chat = if chat.is_ok() { &running.chat } else { &offline };
+        running.node.tick(&lez, used, now);
+        self.phone.inbox.listen_to(running.node.wardens());
+        chat?;
         if running.tidied.elapsed() > Duration::from_millis(DIRECT_IDLE) {
             running.tidied = Instant::now();
             running.chat.tidy()?;

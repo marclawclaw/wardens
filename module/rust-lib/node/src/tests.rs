@@ -15,7 +15,7 @@ use wardens_core::transcript::SignedDeal;
 use wardens_threshold::{interpolate_public, Params, Point, PublicKeyPackage};
 
 use super::*;
-use crate::ledger::touched;
+use crate::ledger::{changes, touched};
 
 const SECOND: u64 = 1000;
 const MINUTE: u64 = 60 * SECOND;
@@ -48,10 +48,16 @@ fn config(n: u16, t: u16) -> Config {
 }
 
 #[derive(Default)]
-struct Lez(RefCell<BTreeMap<Key, Vec<u8>>>);
+struct Lez(RefCell<BTreeMap<Key, Vec<u8>>>, RefCell<Vec<Key>>);
 
 impl Ledger for Lez {
     fn read(&self, key: &Key) -> Result<Option<Vec<u8>>> {
+        // Reads that fail, once each.
+        let mut failing = self.1.borrow_mut();
+        if let Some(place) = failing.iter().position(|known| known == key) {
+            failing.remove(place);
+            return Err("LEZ does not answer".into());
+        }
         Ok(self.0.borrow().get(key).cloned())
     }
 
@@ -85,7 +91,9 @@ impl Ledger for Lez {
             };
             writes.extend(write.map(|write| (key, write)));
         }
+        let changed = changes(&held(&root_key()), message).unwrap();
         records.extend(writes);
+        assert!(!changed.is_empty() && changed.iter().all(|(key, held)| records.get(key) == Some(held)));
         Ok(())
     }
 }
@@ -105,8 +113,9 @@ struct Network {
     now: Cell<u64>,
     groups: RefCell<Vec<Group>>,
     started: RefCell<BTreeMap<Address, u32>>,
-    /// On their way: the sender, the receiver, the text.
-    sent: RefCell<VecDeque<(Address, Installation, String)>>,
+    /// On their way: the sender, the receiver, the group, the text.
+    #[allow(clippy::type_complexity)]
+    sent: RefCell<VecDeque<(Address, Installation, String, String)>>,
     /// Addresses that cannot be invited.
     broken: RefCell<BTreeMap<Address, ()>>,
     traffic: Cell<usize>,
@@ -166,14 +175,14 @@ impl Chat for Phone {
         let group = groups.iter().find(|group| group.id == id).ok_or("no such group")?;
         assert!(group.members.contains_key(&self.own()));
         let to = group.members.iter().filter(|(to, from)| now >= **from && **to != self.own());
-        self.0.sent.borrow_mut().extend(to.map(|(to, _)| (self.1, *to, text.to_owned())));
+        self.0.sent.borrow_mut().extend(to.map(|(to, _)| (self.1, *to, id.to_owned(), text.to_owned())));
         self.0.traffic.set(self.0.traffic.get() + text.len());
         Ok(())
     }
 
     fn tell(&self, to: &Address, text: &str) -> Result<()> {
         let to = (*to, self.0.started.borrow()[to]);
-        self.0.sent.borrow_mut().push_back((self.1, to, text.into()));
+        self.0.sent.borrow_mut().push_back((self.1, to, "direct".into(), text.into()));
         Ok(())
     }
 }
@@ -292,13 +301,13 @@ impl World {
             self.user(Instruction::PostBeacon { entropy: [self.entropy; 32], made_at: self.now });
         }
         let sent: Vec<_> = self.network.sent.borrow_mut().drain(..).collect();
-        for (from, (to, installation), text) in sent {
+        for (from, (to, installation), group, text) in sent {
             let (from, index) = (usize::from(from[0]) - 101, usize::from(to[0]) - 101);
             if self.network.started.borrow()[&to] != installation || (self.lost)(from, index, &text) {
                 continue;
             }
             if let Some(node) = &mut self.wardens[index].node {
-                node.hear(address(from), &text);
+                node.hear(address(from), &group, &text, self.now);
             }
         }
         for (index, warden) in self.wardens.iter_mut().enumerate() {
@@ -343,6 +352,15 @@ impl World {
     }
 
     fn request(&self, count: usize) -> Vec<SecretId> {
+        self.request_from(0, count)
+    }
+
+    /// More secrets, with contexts that were not used yet.
+    fn request_more(&self, count: usize) -> Vec<SecretId> {
+        self.request_from(self.get::<Head>(&()).requests as usize, count)
+    }
+
+    fn request_from(&self, first: usize, count: usize) -> Vec<SecretId> {
         let event = EventType { action: Action::Release, raiser: Caller::Account(USER) };
         let extension = Extension { requesters: vec![Caller::Account(USER)], events: vec![event] };
         let known = prepare(&self.lez, Caller::Account(USER), 0, Instruction::RegisterExtension(extension.clone()));
@@ -358,7 +376,7 @@ impl World {
             let Outcome::Id(id) = self.user(Instruction::RequestSecret(request)) else { unreachable!() };
             id
         };
-        (0..count).map(request).collect()
+        (first..first + count).map(request).collect()
     }
 
     fn active(&self, secrets: &[SecretId]) -> bool {
@@ -599,14 +617,14 @@ fn only_seats_are_heard() {
     });
     let before = world.wardens[index].node.as_ref().unwrap().status().cohorts[0].heard.clone();
     let say = |node: &mut Node, about| {
-        talk::pack(&Talk { cohort: 0, about }).iter().for_each(|text| node.hear(outsider, text));
+        talk::pack(&Talk { cohort: 0, about }).iter().for_each(|text| node.hear(outsider, "direct", text, 0));
     };
     let mut run = world.wardens[index].node.take().unwrap();
     say(&mut run, talk::About::Here);
     say(&mut run, talk::About::LetMeIn);
     run.tick(&world.lez, &Phone(world.network.clone(), address(index)), world.now);
     assert_eq!(run.status().cohorts[0].heard, before);
-    assert!(run.heard.is_empty());
+    assert!(run.early.is_empty());
 }
 
 #[test]
@@ -625,3 +643,5 @@ fn a_warden_that_missed_a_run_gets_its_shares() {
     });
     assert_eq!(world.check(&secrets[0]).len(), 6);
 }
+
+mod attacks;

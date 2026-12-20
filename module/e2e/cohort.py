@@ -10,7 +10,7 @@ registry for Logos Chat. Nothing leaves the machine.
 
 See ../README.md for how to build these.
 """
-import argparse, json, os, re, secrets, signal, subprocess, sys, threading, time
+import argparse, json, os, re, secrets, signal, socket, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -179,6 +179,12 @@ class Lez:
              f"127.0.0.1:{args.port}", "--metrics-listen-address", f"127.0.0.1:{args.port + 3}"],
             stdout=self.log, stderr=self.log, env={**os.environ, "RUST_LOG": "warn"})
 
+    def listens(self):
+        if self.process.poll() is not None:
+            raise RuntimeError(f"the sequencer ended: see {self.dir}/sequencer.log")
+        with socket.socket() as probe:
+            return probe.connect_ex(("127.0.0.1", self.args.port)) == 0
+
     def wallet(self, name, keys):
         """A wallet with these keys. Returns its directory and accounts."""
         home = self.args.dir / "wallets" / name
@@ -241,7 +247,8 @@ def run(args, processes, daemons):
     lez = Lez(args)
     processes.append(lez.process)
     keys = [secrets.token_hex(32) for _ in range(args.seats)]
-    operator, accounts = until("the sequencer answers", 60, lambda: lez.wallet("operator", [PAYER_SECRET, *keys]))
+    until("the sequencer listens", 60, lez.listens, 0.3)
+    operator, accounts = lez.wallet("operator", [PAYER_SECRET, *keys])
     wallets = [lez.wallet(f"warden-{index}", [key])[0] for index, key in enumerate(keys)]
     log("LEZ is up")
 
@@ -286,17 +293,12 @@ def run(args, processes, daemons):
         warden.wardens("configure", "str:" + json.dumps(
             {"program": program, "account": warden.account, "times": TIMES}))
         until(f"{warden.name} is in the chat", 300, warden.ready)
-        for attempt in range(8):
-            try:
-                return warden.finish(warden.wardens("register_warden", f"str:{BOND}")["job"])
-            except RuntimeError as error:
-                # Another one's registration came first.
-                if attempt == 7:
-                    raise
-                log(f"again: {str(error)[:300]}")
-                time.sleep(2 + warden.index)
     with ThreadPoolExecutor(args.at_once) as pool:
         list(pool.map(join, wardens))
+    log("all wardens are in the chat")
+    # One after another: each changes the pool that the next one's proof is about.
+    for warden in wardens:
+        warden.finish(warden.wardens("register_warden", f"str:{BOND}")["job"])
     log("all wardens are registered")
 
     first = wardens[0]
