@@ -13,8 +13,8 @@ use crate::release::{Contribution, Release};
 use crate::repair::Repair;
 use crate::reshare::Reshare;
 use crate::{
-    dkg, refresh, Complaint, EncryptionSecret, Error, Fault, Operation, Params, Point, Recipients, Round, Verdict,
-    WireScalar,
+    dkg, possession, refresh, Complaint, EncryptionSecret, Error, Fault, Operation, Params, Point, Recipients, Round,
+    Verdict, WireScalar,
 };
 
 /// Without its proof, an ephemeral key copied from an honest warden would turn the complaint against the copy into the
@@ -409,4 +409,42 @@ fn a_full_batch_fits_one_message() {
     let bytes = borsh::to_vec(&deal).unwrap();
     assert!(bytes.len() <= 150 * 1024, "{} bytes", bytes.len());
     assert_eq!(crate::Deal::try_from_slice(&bytes).unwrap(), deal);
+}
+
+/// Only the shares asked about, all of them and as they are now, answer a question, and only that question.
+#[test]
+fn a_possession_answer_needs_every_share() {
+    let rng = &mut rng(20);
+    let mut cohort = Cohort::with_secrets(4, 2, 3, rng);
+    let question = [1; 32];
+    let shares = |cohort: &Cohort, seat, items: &[usize]| -> Vec<_> {
+        items.iter().map(|&item| (ids(3)[item], cohort.share(seat, item).clone())).collect()
+    };
+    let publics = |cohort: &Cohort, items: &[usize]| -> Vec<_> {
+        let public = |item: usize| crate::group::public_share(&cohort.publics[item], 1).unwrap();
+        items.iter().map(|&item| (ids(3)[item], public(item))).collect()
+    };
+    let mut prove = |question: &[u8; 32], shares: Vec<(crate::SecretId, crate::KeyPackage)>| {
+        let shares: Vec<_> = shares.iter().map(|(id, share)| (*id, share)).collect();
+        possession::prove(question, &shares, rng)
+    };
+    let all = publics(&cohort, &[0, 1, 2]);
+    let good = prove(&question, shares(&cohort, 1, &[0, 1, 2]));
+    assert!(possession::verify(&question, &all, &good));
+    assert!(!possession::verify(&[2; 32], &all, &good));
+    assert!(!possession::verify(&question, &publics(&cohort, &[0, 1]), &good));
+    assert!(!possession::verify(&question, &all, &prove(&question, shares(&cohort, 1, &[0, 1]))), "a share short");
+    assert!(!possession::verify(&question, &all, &prove(&question, shares(&cohort, 2, &[0, 1, 2]))), "another seat's");
+    let mut mixed = shares(&cohort, 1, &[0, 1, 2]);
+    mixed[2].1 = cohort.share(1, 0).clone();
+    assert!(!possession::verify(&question, &all, &prove(&question, mixed)), "one share for another");
+    // No secrets: the sum is the identity, whose private part everyone knows.
+    let empty = prove(&question, vec![]);
+    assert!(!possession::verify(&question, &[], &empty));
+
+    let old = shares(&cohort, 1, &[0, 1, 2]);
+    cohort.refresh(1, &[1, 2, 3], &mut super::rng(21));
+    let now = publics(&cohort, &[0, 1, 2]);
+    assert!(!possession::verify(&question, &now, &prove(&question, old)), "shares from before a refresh");
+    assert!(possession::verify(&question, &now, &prove(&question, shares(&cohort, 1, &[0, 1, 2]))));
 }

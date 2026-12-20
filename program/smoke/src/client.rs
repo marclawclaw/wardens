@@ -47,6 +47,8 @@ pub struct Client {
     /// Accounts whose key LEZ does not know yet.
     new: BTreeSet<AccountId>,
     started: bool,
+    /// The holding that new tokens come from.
+    mint: Option<AccountId>,
     costs: BTreeMap<String, Cost>,
 }
 
@@ -54,7 +56,7 @@ impl Client {
     pub async fn new(payer: AccountId) -> Result<Self> {
         let wallet = WalletCore::from_env()?;
         let program = AccountId::new([0; 32]);
-        Ok(Self { wallet, payer, program, new: BTreeSet::new(), started: false, costs: BTreeMap::new() })
+        Ok(Self { wallet, payer, program, new: BTreeSet::new(), started: false, mint: None, costs: BTreeMap::new() })
     }
 
     pub async fn deploy(&mut self, name: &str, bytecode: &[u8]) -> Result<AccountId> {
@@ -247,10 +249,14 @@ impl Client {
         for (account, nonce) in accounts.iter().zip(&nonces) {
             let secret = self.wallet.storage().key_chain().pub_account_secret(*account);
             let secret = secret.ok_or(anyhow!("{account}: no key"))?;
-            if self.new.contains(account) {
-                evidence.push(PublicAccountEvidence::Key(initial_key(secret)));
-            }
             keys.push(Signer::new(secret, *nonce, KeyType::Schnorr, KeyType::Schnorr));
+        }
+        // LEZ takes a transaction that touches an account it does not know only with the account's key, signed or not.
+        let touched = actors.iter().map(|(actor, _)| actor.account_id).chain(accounts.iter().copied());
+        let introduced: BTreeSet<_> = touched.filter(|account| self.new.contains(account)).collect();
+        for account in &introduced {
+            let secret = self.wallet.storage().key_chain().pub_account_secret(*account);
+            evidence.push(PublicAccountEvidence::Key(initial_key(secret.ok_or(anyhow!("{account}: no key"))?)));
         }
         let fee = FeeDeclaration::new(self.payer, GAS_LIMIT, 0, max_fee_for(GAS_LIMIT));
         let nonces = accounts.iter().copied().zip(nonces).collect();
@@ -266,7 +272,7 @@ impl Client {
                 continue;
             };
             if receipt.success {
-                self.new.retain(|account| !signers.contains(account));
+                self.new.retain(|account| !introduced.contains(account));
             }
             return Ok(receipt.success.then_some((receipt.fee.gas_exec, receipt.fee.gas_stor)));
         }
@@ -292,20 +298,28 @@ impl Client {
 
         let asset =
             Asset::Token { program: *program.value(), holdings: *holdings.value(), definition: *definition.value() };
-        // A payment out makes the payer's holding, so use one, from the first holding in place of the escrow.
-        let payment = Payment::Out { to: *self.payer.value(), amount: supply };
-        let plan = plan(self.program.value(), &asset, &[payment], &derive);
-        let mine = AccountId::new(plan.reached[0].account);
-        let create = plan.calls[0].clone();
-        let owner = Actor::new(self.payer, holdings);
-        let actors = vec![(owner, Authority::None), (at(mine), Authority::None), (at(definition), Authority::None)];
-        let done = self.transact("new holding", owner, create.message, actors, &[], vec![]).await?;
-        ensure!(done.is_some(), "new holding: reverted");
-        let actors = vec![(at(first), Authority::Signer), (at(mine), Authority::None)];
-        let transfer = plan.calls[1].message.clone();
-        let done = self.transact("fund", at(first), transfer, actors, &[first], vec![]).await?;
-        ensure!(done.is_some(), "fund: reverted");
+        self.mint = Some(first);
         Ok(asset)
+    }
+
+    /// Gives an account some of the bond asset.
+    pub async fn fund(&mut self, asset: &Asset, to: AccountId, amount: u128) -> Result<()> {
+        // The calls of a payment from the escrow, with whoever has the funds in its place.
+        let plan = plan(self.program.value(), asset, &[Payment::Out { to: *to.value(), amount }], &derive);
+        let escrow = tokens::escrow(self.program.value(), &derive);
+        let from = self.mint.unwrap_or(self.payer);
+        let outside = |actor: &tokens::Actor| Actor::new(AccountId::new(actor.account), AccountId::new(actor.program));
+        let reached: Vec<_> = plan.reached.iter().map(|actor| (outside(actor), Authority::None)).collect();
+        for call in &plan.calls {
+            let paying = call.to.account == escrow;
+            let to = if paying { Actor::new(from, AccountId::new(call.to.program)) } else { outside(&call.to) };
+            let mut actors = vec![(to, if paying { Authority::Signer } else { Authority::None })];
+            actors.extend(reached.iter().cloned());
+            let signers = if paying { vec![from] } else { vec![] };
+            let done = self.transact("fund", to, call.message.clone(), actors, &signers, vec![]).await?;
+            ensure!(done.is_some(), "fund: reverted");
+        }
+        Ok(())
     }
 
     /// What the program holds of bonds.

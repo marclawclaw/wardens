@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::convert::Infallible;
 use std::prelude::v1::*;
 use std::vec;
 
@@ -10,9 +9,11 @@ use rand_chacha::ChaCha20Rng;
 use wardens_threshold::{dkg, EncryptionSecret, Qualified, Recipients, Round};
 
 use super::*;
+use crate::cohort::Standing;
 use crate::merkle;
-use crate::program::{initialize, open_cohort, Config};
-use crate::store::{dry_run, Key};
+use crate::program::Config;
+use crate::testing::{self, account, share_key, signer, Chain, SEAT_BOND};
+use crate::AccountId;
 
 const START: u64 = 1_000_000;
 const RUN_TIME: u64 = 1_000;
@@ -21,12 +22,14 @@ const N: u16 = 5;
 const T: u16 = 3;
 const QUORUM: u16 = 4;
 
+const CHALLENGER: AccountId = [77; 32];
+const RESERVED: u128 = 100;
+
 /// A cohort with two secrets assigned to it.
 #[derive(Clone)]
 struct World {
-    records: BTreeMap<Key, Vec<u8>>,
+    chain: Chain,
     config: Config,
-    wardens: Vec<Warden>,
     keys: Vec<EncryptionSecret>,
     secrets: Vec<SecretId>,
     rng: ChaCha20Rng,
@@ -34,62 +37,30 @@ struct World {
 
 impl World {
     fn new(seed: u64) -> Self {
-        let mut rng = ChaCha20Rng::seed_from_u64(seed);
-        let config = Config {
-            program: [9; 32],
-            params: Params::new(N, T).unwrap(),
-            margin: 150,
-            asset: crate::tokens::Asset::Native,
-            seat_bond: 1000,
-            beacon_source: Caller::Program([1; 32]),
-            beacon_margin: 0,
-            unbonding_time: 50,
-            quorum: QUORUM,
-            run_time: RUN_TIME,
-            challenge_time: CHALLENGE_TIME,
-        };
-        let keys: Vec<_> = (0..N).map(|_| EncryptionSecret::random(&mut rng)).collect();
-        let warden = |(i, key): (usize, &EncryptionSecret)| Warden {
-            account: [i as u8 + 1; 32],
-            share_key: *key.public().as_bytes(),
-        };
-        let wardens: Vec<_> = keys.iter().enumerate().map(warden).collect();
+        let rng = ChaCha20Rng::seed_from_u64(seed);
+        let config =
+            Config { quorum: QUORUM, run_time: RUN_TIME, challenge_time: CHALLENGE_TIME, ..testing::config(N, T) };
+        let mut chain = Chain::new(config.clone());
+        let cohort = chain.cohort(1..=N);
         let secrets = vec![[1; 32], [2; 32]];
-        let mut world = World { records: BTreeMap::new(), config, wardens, keys, secrets, rng };
-        let (config, wardens, secrets) = (world.config.clone(), world.wardens.clone(), world.secrets.clone());
-        world
-            .run(|store| {
-                initialize(store, config.clone())?;
-                let cohort = open_cohort(store, &wardens)?;
-                for id in &secrets {
-                    store.create(id, &secret(State::Assigned { cohort }))?;
-                }
-                Ok(())
-            })
-            .unwrap();
-        world
+        secrets.iter().for_each(|id| chain.write(id, &secret(State::Assigned { cohort })));
+        World { chain, config, keys: (1..=N).map(share_key).collect(), secrets, rng }
     }
 
     fn run<T>(&mut self, f: impl FnMut(&mut Store) -> Result<T, Error>) -> Result<T, Error> {
-        let fetch = |key: &Key| Ok::<_, Infallible>(self.records.get(key).cloned());
-        let (result, store) = dry_run(fetch, f).unwrap();
-        if result.is_ok() {
-            self.records.extend(store.written().clone());
-        }
-        result
+        self.chain.run(f)
     }
 
     fn read<R: Record>(&self, id: &R::Id) -> R {
-        R::try_from_slice(&self.records[&crate::store::key::<R>(id)]).unwrap()
+        self.chain.read(id)
     }
 
     fn start(&mut self, seat: Seat, now: u64, secrets: &[SecretId]) -> Result<u64, Error> {
-        let caller = Caller::Account([seat as u8; 32]);
-        self.run(|store| start_run(store, caller, now, 0, secrets))
+        self.run(|store| start_run(store, signer(seat), now, 0, secrets))
     }
 
     fn accept(&mut self, seat: Seat, run: u64, anchor: &Anchor) -> Result<(), Error> {
-        self.run(|store| accept(store, Caller::Account([seat as u8; 32]), START, 0, run, anchor))
+        self.run(|store| accept(store, signer(seat), START, 0, run, anchor))
     }
 
     /// Starts a run and has a quorum accept the anchor.
@@ -103,7 +74,7 @@ impl World {
     }
 
     fn challenge(&mut self, run: u64, with: &Challenge) -> Result<Vec<Seat>, Error> {
-        self.run(|store| challenge(store, START + 1, 0, run, with))
+        self.run(|store| challenge(store, Caller::Account(CHALLENGER), START + 1, 0, run, with))
     }
 
     fn round(&self, run: u64) -> Round {
@@ -139,7 +110,7 @@ fn secret(state: State) -> Secret {
         recipient: [0; 32],
         value: 1,
         context: [0; 32],
-        reservation: 1,
+        reservation: RESERVED,
         state,
     }
 }
@@ -159,7 +130,8 @@ fn an_honest_run_activates_its_secrets() {
         assert_eq!(world.read::<Secret>(id).state, expected);
     }
     assert_eq!(world.read::<Run>(&(0, run)).stage, Stage::Active { anchor });
-    assert!(!world.read::<Cohort>(&0).busy);
+    let cohort: Cohort = world.read(&0);
+    assert_eq!((cohort.busy, cohort.phase, cohort.held), (false, Phase::Open, 2 * RESERVED));
     let secrets = world.secrets.clone();
     assert_eq!(world.start(1, START, &secrets), Err(Error::WrongState), "active secrets are not generated again");
 }
@@ -184,7 +156,7 @@ fn only_seated_wardens_run_one_batch_at_a_time() {
     let mut world = World::new(3);
     let secrets = world.secrets.clone();
     assert_eq!(world.start(6, START, &secrets), Err(Error::Forbidden));
-    let program = Caller::Program([1; 32]);
+    let program = Caller::Program(account(1));
     assert_eq!(world.run(|store| start_run(store, program, START, 0, &secrets)), Err(Error::Forbidden));
     for wrong in [vec![], vec![[1; 32], [1; 32]]] {
         assert_eq!(world.start(1, START, &wrong), Err(Error::Invalid));
@@ -254,10 +226,13 @@ fn any_altered_transcript_is_challenged() {
         *kinds.entry(kind).or_insert(0) += 1;
         assert_eq!(world.challenge(run, &challenge), Ok(vec![1, 2, 3, 4]), "{name}");
         assert_eq!(world.read::<Run>(&(0, run)).stage, Stage::Failed { guilty: vec![1, 2, 3, 4] });
-        // Nothing becomes active, and the cohort can try again.
+        // Nothing becomes active, and the cohort's secrets go elsewhere.
         assert_eq!(world.run(|store| activate(store, START * 2, 0, run)), Err(Error::WrongState));
-        let secrets = world.secrets.clone();
-        assert_eq!(world.start(1, START, &secrets), Ok(run + 1));
+        let (secrets, cohort) = (world.secrets.clone(), world.read::<Cohort>(&0));
+        assert_eq!((cohort.phase, cohort.busy), (Phase::Closed, false));
+        assert_eq!(world.start(1, START, &secrets), Err(Error::Forbidden));
+        assert_eq!(world.start(5, START, &secrets), Err(Error::WrongState));
+        world.run(|store| crate::program::reassign(store, START, &secrets[0])).unwrap();
     };
 
     let trees = [honest.pieces.len(), honest.shares.len()];
@@ -409,6 +384,39 @@ fn a_wrong_share_is_the_dealers_fault_alone() {
     assert_eq!(world.challenge(run, &challenge(4)), Err(Error::Unfounded));
     assert_eq!(world.challenge(run, &challenge(5)), Ok(vec![2]));
     assert_eq!(world.read::<Run>(&(0, run)).stage, Stage::Failed { guilty: vec![2] });
+    let cohort: Cohort = world.read(&0);
+    for (seat, warden) in (1..).zip(&cohort.seats) {
+        let expected = if seat == 2 { (0, Standing::Excluded) } else { (SEAT_BOND, Standing::Seated) };
+        assert_eq!((warden.bond, warden.standing), expected);
+    }
+}
+
+/// Wardens at fault lose all that does not cover the cohort's active secrets, and more than whoever shows it gets.
+#[test]
+fn a_fault_costs_the_bond() {
+    let mut world = World::new(10);
+    let (run, _) = world.anchored(World::honest);
+    world.run(|store| activate(store, START + CHALLENGE_TIME, 0, run)).unwrap();
+    // Two more secrets, and a wrong key for one of them.
+    world.secrets = vec![[3; 32], [4; 32]];
+    world.secrets.clone().iter().for_each(|id| world.chain.write(id, &secret(State::Assigned { cohort: 0 })));
+    let (run, transcript) = world.anchored(|world, run| {
+        let mut transcript = world.honest(run);
+        transcript.keys[0] = transcript.keys[1];
+        transcript
+    });
+    let fault = world.find_fault(run, &transcript).unwrap();
+    let program = Caller::Program(CHALLENGER);
+    let result = world.run(|store| challenge(store, program, START + 1, 0, run, &fault));
+    assert_eq!(result, Err(Error::Forbidden));
+    assert_eq!(world.challenge(run, &fault), Ok(vec![1, 2, 3, 4]));
+    let taken = 4 * (SEAT_BOND - 2 * RESERVED);
+    assert_eq!(world.chain.paid, vec![Payment::Out { to: CHALLENGER, amount: taken / 4 }]);
+    assert_eq!(world.read::<Head>(&()).kept, taken - taken / 4);
+    let cohort: Cohort = world.read(&0);
+    let bonds: Vec<_> = cohort.seats.iter().map(|warden| warden.bond).collect();
+    assert_eq!(bonds, [2 * RESERVED, 2 * RESERVED, 2 * RESERVED, 2 * RESERVED, SEAT_BOND]);
+    assert!(matches!(world.read::<Secret>(&[1; 32]).state, State::Active { .. }), "what it holds it keeps");
 }
 
 #[test]
@@ -421,8 +429,8 @@ fn challenges_end_with_the_window() {
     });
     let fault = world.find_fault(run, &transcript).unwrap();
     let end = START + CHALLENGE_TIME;
-    assert_eq!(world.run(|store| challenge(store, end, 0, run, &fault)), Err(Error::WrongState));
-    assert_eq!(world.run(|store| challenge(store, end - 1, 0, run, &fault)), Ok(vec![1, 2, 3, 4]));
+    assert_eq!(world.run(|store| challenge(store, signer(1), end, 0, run, &fault)), Err(Error::WrongState));
+    assert_eq!(world.run(|store| challenge(store, signer(1), end - 1, 0, run, &fault)), Ok(vec![1, 2, 3, 4]));
 }
 
 /// Random bytes as pieces and proofs neither panic nor convince.

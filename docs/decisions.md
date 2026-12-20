@@ -113,12 +113,13 @@ the wait does not add much.
 With those at the time of the assignment, anyone who knows the beacon could wait, or take room elsewhere, until the draw
 falls where it wants. The request records a digest of the capacities, and whoever posts the assignment supplies them.
 
-What remains is to fill a cohort so that a secret drawn to it goes elsewhere. **Requests must therefore cost something in
-proportion to the value they declare**, which the program does not ask for yet.
+What remains is to fill a cohort so that a secret drawn to it goes elsewhere. So a request pays `fee` millionths of the
+value it declares. The design has no such fee. Any account may pay it, as long as it signs: a program that requests
+secrets has no signature of its own.
 
 ### A seat puts up a fixed bond for its cohort
 
-`seat_bond`, set apart from the warden's bond when it is drawn. Every seat of a cohort then has the same room, one number
+`seat_bond`, which moves from the warden's bond to the cohort's record when it is drawn. Every seat of a cohort then has the same room, one number
 says how much the cohort can take, and a warden's other cohorts cannot use it up. The room is taken at the assignment,
 not at the activation, so that a cohort is never assigned more than it can cover.
 
@@ -138,8 +139,7 @@ see it, so the dealer alone is at fault.
 An anchor needs `quorum` acceptances, at least `t`, so that an honest warden is among them and has the transcript to
 hand out. Each seat may put forward its own anchor, so a bad one does not block a good one.
 
-After a failed run the secrets stay with their cohort, which starts another run. **Nothing is slashed yet**: the program
-records the seats at fault.
+After a run that just ran out of time, the secrets stay with their cohort, which starts another.
 
 ### A program's signature is not a call from it
 
@@ -149,29 +149,83 @@ caller is marked as an account that signed or a program that sent the message, a
 
 ### A bond leaves slowly
 
-A warden asks for its bond back and collects it after `unbonding_time`. From the request on it counts for no new pool,
-but it still backs draws from the pools it was already in. If it could leave at once, a warden that has seen the beacon
-could avoid the draw. **`unbonding_time` must be longer than a pool is drawn from.** If the warden gets a seat in the
-meantime, that seat's part stays.
+A warden asks for its bond back and collects it after `unbonding_time`. It leaves the pool at once, but still backs a
+draw from the pool as it was before. If it could leave at once, a warden that has seen the beacon could avoid the draw.
+So the program requires `unbonding_time` to be longer than `draw_time`, the most a draw may take.
 
 ### All bonds are in one account
 
 The program's records say whose is what, and the tests check that they add up to what went in. The asset is fixed when
 the program starts: LEZ's native token, or a token of `lez-programs`, such as a liquid staking token.
 
+## Cohorts and penalties
+
+### The pool on LEZ is kept up to date, change by change
+
+The design has someone post the stake of every eligible warden each day, which others may challenge. Instead the
+program holds the root of the sum tree, and whoever changes a warden's stake proves its place and gives the new root in
+the same transaction. There is nothing to challenge and nobody has to post. The cost: such transactions go one after
+another, since each needs the root that the last one left. A client whose proof is out of date makes a new one.
+
+### One cohort is formed at a time
+
+A draw counts on the bonds in its pool. Two draws from the same pool could count on one bond twice. So a draw starts
+only when the last one's cohort has formed or failed, and the pool knows of its seats. A formation takes the beacon's
+margin and the time to say READY, so about ten a day with Monero's two hours.
+
+### READY is posted on LEZ
+
+The design has it on Logos Delivery. But LEZ has to know who was there: whether the cohort forms and who pays depends on
+it, and no message off LEZ shows that a warden sent nothing. Each warden posts it in a record of its own, so they do not
+get in each other's way.
+
+### Void draws cost a fine per absent warden
+
+With `n - ready_quorum + 1` seats, an attacker can void a draw it does not like, and another follows. It pays `fine` for
+each of those seats and has to rejoin. **`fine` must be high enough that trying until a draw gives it `t` seats costs more
+than that is worth.** With a third of the stake, that is one draw in 22,000 for 22 of 32.
+
 ### Wardens check in with their cohort, not on LEZ
 
-Decided, not built yet. The design has a daily record on LEZ of who is online and still holds its shares. Instead:
+The design has a daily record on LEZ of who is online and still holds its shares. Instead:
 
-- **Wardens with a seat** answer the possession challenge in their cohort's chat. If one goes silent, `t` others say so
-  on LEZ. It then has a while to answer there, and if it does not, its seat is lost and can be repaired. LEZ hears of it
-  only when something is wrong, and a cohort cannot throw out a warden that answers.
-- **Wardens without a seat** have no cohort to check in with. Every registered warden with a free bond is in the pool. One
-  that is drawn and does not show up leaves the pool until it joins again.
-- **Anyone else** cannot see the chat, and a whole cohort could hide that it lost its shares. So anyone may put a
-  possession challenge on LEZ, for a fee.
+- **Wardens with a seat** check in with each other in their cohort's chat (not built yet). When one goes silent, any of
+  the others summons it on LEZ.
+- **Wardens without a seat** have nobody to check in with. Every registered warden with enough bond is in the pool. One
+  that is drawn and does not show up pays a fine and leaves the pool until it says that it is back.
+- **Anyone else** cannot see the chat, and a whole cohort could hide that it lost its shares. So anyone may summon a
+  warden.
 
-The cost: wardens that are offline stay in the pool until they are drawn once, so more draws have empty seats.
+The cost: wardens that are offline stay in the pool until they are drawn once, so more cohorts have empty seats.
+
+### One summons is enough, whoever sends it
+
+A summoned warden answers within `answer_time` from its own account and, if asked about secrets, proves that it has its
+shares of them: one proof for a sum of up to four, weighted by hashes of the question. If it does not, its seat is lost.
+Whether others of the cohort agree makes no difference, so nobody has to collect their votes. The fee goes to a warden
+that answers, and back to the summoner, with part of the fine, if it does not.
+
+Each summoner has a summons of its own. With one per seat, a warden that lost its shares could have a friend summon it
+for nothing in particular and so keep others from asking.
+
+### Penalties
+
+| What | What it costs |
+| --- | --- |
+| Not READY in time, or no answer to a summons | `fine` from the warden's free bond, and its place in the pool until it rejoins |
+| A fault shown in an anchor | The seat, and its bond, but for what covers the cohort's active secrets |
+
+- **The bond that covers active secrets stays** because their safety counts on every seat's. The design takes only the
+  batch's part. That would let someone close a cohort for next to nothing, with a batch of one cheap secret.
+- **Whoever shows a fault gets `reward` percent**, not all of it: otherwise a warden at fault would show it itself. The
+  program keeps the rest, and nothing spends it yet.
+- **A fine that the free bond does not cover is not taken from the seat's.** That one is locked until the seat has a new
+  warden.
+- **A fault closes the cohort.** The seat no longer covers new secrets. It takes no more, and those it has not made go to
+  another cohort. It also closes when losing one more warden would leave it at the threshold, or it has too few to
+  anchor a run. Opening it again comes with replacing a warden.
+- **A challenge reads no record that others keep changing.** If it did, someone could keep it from getting in until the
+  window is over. So the list of capacities learns of a closed cohort later, from the next request that meets it.
 
 ### An extension's id is its hash
 

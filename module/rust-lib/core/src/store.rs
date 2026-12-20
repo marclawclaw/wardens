@@ -29,7 +29,7 @@ pub fn key<R: Record>(id: &R::Id) -> Key {
 /// The bond asset moved by a run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Payment {
-    /// From the account that calls into the program's escrow.
+    /// Into the program's escrow. The account must have signed for it.
     In { from: AccountId, amount: u128 },
     /// From the escrow.
     Out { to: AccountId, amount: u128 },
@@ -80,7 +80,10 @@ impl Store {
     }
 
     pub fn pay(&mut self, payment: Payment) {
-        self.payments.push(payment);
+        let (Payment::In { amount, .. } | Payment::Out { amount, .. }) = payment;
+        if amount > 0 {
+            self.payments.push(payment);
+        }
     }
 
     pub fn payments(&self) -> &[Payment] {

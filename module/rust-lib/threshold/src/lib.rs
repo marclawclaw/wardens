@@ -26,6 +26,7 @@ pub mod dkg;
 pub mod evidence;
 mod group;
 mod hash;
+pub mod possession;
 mod proof;
 pub mod refresh;
 pub mod release;

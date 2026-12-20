@@ -7,8 +7,8 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]
-wardens-methods = { path = "../methods", features = ["devnet"] }
-wardens-core = { path = "../../module/rust-lib/core", features = ["devnet"] }
+wardens-methods = { path = "../methods" }
+wardens-core = { path = "../../module/rust-lib/core" }
 wardens-threshold = { path = "../../module/rust-lib/threshold" }
 lee = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
 lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["host"] }

@@ -1,8 +1,11 @@
-//! Deploys the `wardens` program to a LEZ v0.4.1 sequencer, seats a cohort and has it generate a batch of secrets:
+//! Deploys the `wardens` program to a LEZ v0.4.1 sequencer and takes it through what it can do:
 //!
-//! 1. a run whose anchor claims a wrong key, which anyone can show;
-//! 2. a run in which a dealer cheats one seat, which that seat shows;
-//! 3. an honest run, whose secrets become active.
+//! 1. wardens put up bonds, and one takes its bond back;
+//! 2. a cohort is drawn, with a warden that does not show up if the cohort can do without it;
+//! 3. the cohort generates a batch of secrets;
+//! 4. a warden is summoned to show that it holds its shares, and does; another does not answer and loses its seat;
+//! 5. a dealer cheats one seat in the next batch, which that seat shows: the cohort closes, and its secrets go to another;
+//! 6. the other cohort claims a wrong key, which anyone can show.
 //!
 //! Along the way it sends messages the program must refuse. It prints what each transaction costs.
 //!
@@ -21,25 +24,47 @@ use client::{now_ms, Client};
 use curve25519_dalek::Scalar;
 use lee::AccountId;
 use rand::rngs::OsRng;
-use wardens_core::anchor::{self, Challenge, Run, Stage, Warden};
+use wardens_core::anchor::{self, Challenge, Run, Stage};
+use wardens_core::bond::Registration;
+use wardens_core::cohort::{Cohort, Phase, Standing};
 use wardens_core::message::{Instruction, Message, Outcome};
-use wardens_core::program::{Action, Caller, Capacities, Config, Error, EventType, Extension, Request, Secret, State};
+use wardens_core::pool::{self, Pool, Proof};
+use wardens_core::program::{
+    Action, Beacon, Caller, Capacities, Config, Error, EventType, Extension, Head, Request, Secret, State,
+};
 use wardens_core::store;
+use wardens_core::summons::{self, Answer, Summons, SummonsId, MAX_ASKED};
 use wardens_core::tokens::Asset;
 use wardens_core::transcript::{Leaf, Transcript};
-use wardens_threshold::{dkg, share_key, EncryptionSecret, Params, Recipients, Round, Seat, SecretId};
+use wardens_core::{draw, formation};
+use wardens_threshold::{
+    dkg, possession, share_key, EncryptionSecret, KeyPackage, Params, Qualified, Recipients, Round, Seat, SecretId,
+};
 
 const CHALLENGE_TIME: u64 = 20_000;
 const BEACON_MARGIN: u64 = 1_000;
-const UNBONDING_TIME: u64 = 8_000;
-const BOND: u128 = 1_000_000;
+const DRAW_TIME: u64 = 20_000;
+const UNBONDING_TIME: u64 = 21_000;
+const ANSWER_TIME: u64 = 15_000;
+const SEAT_BOND: u128 = 1_000_000;
+const FINE: u128 = 1_000;
+const SUMMONS_FEE: u128 = 100;
+/// Wardens in the pool beyond a cohort's seats.
+const SPARE: u16 = 3;
 
 struct Smoke {
     client: Client,
     config: Config,
-    wardens: Vec<AccountId>,
-    keys: Vec<EncryptionSecret>,
+    payer: AccountId,
+    extension: [u8; 32],
+    wardens: Vec<(AccountId, EncryptionSecret)>,
+    /// The cohort at work, and its wardens in seat order.
+    cohort: u64,
+    seats: Vec<(AccountId, EncryptionSecret)>,
     secrets: Vec<SecretId>,
+    beacons: u64,
+    /// Of the last run that made secrets.
+    transcript: Option<Transcript>,
 }
 
 #[tokio::main]
@@ -48,7 +73,7 @@ async fn main() -> Result<()> {
     let [payer, sizes @ ..] = &args[..] else { bail!("usage: wardens-smoke <payer> [<seats> <threshold> <secrets>]") };
     let sizes = sizes.iter().map(|size| size.parse()).collect::<Result<Vec<u16>, _>>()?;
     let (n, t, batch) = match sizes[..] {
-        [] => (5, 3, 2),
+        [] => (6, 3, 2),
         [n, t, batch] => (n, t, batch),
         _ => bail!("give all three sizes or none"),
     };
@@ -56,20 +81,34 @@ async fn main() -> Result<()> {
     let mut client = Client::new(payer).await?;
     client.program = client.deploy("wardens", wardens_methods::WARDENS_ELF).await?;
     let asset = match (std::env::var("TOKEN_BIN"), std::env::var("HOLDINGS_BIN")) {
-        (Ok(token), Ok(holdings)) => client.token(&std::fs::read(token)?, &std::fs::read(holdings)?, BOND * 10).await?,
+        (Ok(token), Ok(holdings)) => {
+            let asset = client.token(&std::fs::read(token)?, &std::fs::read(holdings)?, SEAT_BOND * 1_000).await?;
+            client.fund(&asset, payer, SEAT_BOND * 10).await?;
+            asset
+        }
         _ => Asset::Native,
     };
     let me = Caller::Account(*payer.value());
+    let quorum = n.min(t + 1).max(t);
     let config = Config {
         program: *client.program.value(),
         params: Params::new(n, t).map_err(|e| anyhow!("{e:?}"))?,
         margin: 150,
         asset,
-        seat_bond: BOND,
+        seat_bond: SEAT_BOND,
+        capacity_target: SEAT_BOND / 2,
+        draw_time: DRAW_TIME,
+        ready_time: u64::from(n) * 3_000,
+        ready_quorum: n.min(t + 2),
+        fee: 10_000,
+        fine: FINE,
+        reward: 25,
+        summons_fee: SUMMONS_FEE,
+        answer_time: ANSWER_TIME,
         beacon_source: me,
         beacon_margin: BEACON_MARGIN,
         unbonding_time: UNBONDING_TIME,
-        quorum: (n + t).div_ceil(2),
+        quorum,
         run_time: 600_000,
         challenge_time: CHALLENGE_TIME,
     };
@@ -79,8 +118,6 @@ async fn main() -> Result<()> {
     let again = client.dry_run(me, &Instruction::Initialize(config.clone())).await;
     ensure!(matches!(again, Err(Error::Exists)), "started twice");
 
-    bonds(&mut client, payer, &config).await?;
-
     let events = vec![EventType { action: Action::Release, raiser: me }];
     let extension = Extension { requesters: vec![me], events };
     let Outcome::Id(extension) =
@@ -89,140 +126,290 @@ async fn main() -> Result<()> {
         bail!("no extension id")
     };
 
-    let keys: Vec<_> = (0..n).map(|_| EncryptionSecret::random(&mut OsRng)).collect();
-    let wardens = client.accounts(n.into())?;
-    let seats = wardens.iter().zip(&keys);
-    let seats =
-        seats.map(|(account, key)| Warden { account: *account.value(), share_key: *key.public().as_bytes() }).collect();
-    client.send("open cohort", payer, Instruction::OpenCohort { seats }).await?;
-
-    // The capacities do not change between the requests, so all share a snapshot.
-    let snapshot: Capacities = client.read(&()).await?;
-    let recipient = EncryptionSecret::random(&mut OsRng).public().eighth();
-    let mut secrets = Vec::new();
-    for i in 0..batch {
-        let mut context = [0; 32];
-        context[..2].copy_from_slice(&i.to_le_bytes());
-        let request = Request { extension, events: vec![0], recipient, value: 1_000, context };
-        let Outcome::Id(id) = client.send("request secret", payer, Instruction::RequestSecret(request)).await? else {
-            bail!("no secret id")
-        };
-        secrets.push(id);
-    }
-    tokio::time::sleep(Duration::from_millis(BEACON_MARGIN + 1)).await;
-    let post = Instruction::PostBeacon { entropy: [7; 32], made_at: now_ms()? - client::LAG };
-    client.send("post beacon", payer, post).await?;
-    for secret in &secrets {
-        let assign = Instruction::Assign { secret: *secret, beacon: 0, snapshot: snapshot.clone() };
-        let outcome = client.send("assign", payer, assign).await?;
-        ensure!(outcome == Outcome::Assigned(Some(0)), "not assigned: {outcome:?}");
-    }
-
-    let mut smoke = Smoke { client, config, wardens, keys, secrets };
-    smoke.wrong_key(payer).await?;
+    let (wardens, seats, secrets) = (vec![], vec![], vec![]);
+    let (cohort, beacons, transcript) = (0, 0, None);
+    let mut smoke = Smoke { client, config, payer, extension, wardens, cohort, seats, secrets, beacons, transcript };
+    smoke.bonds().await?;
+    smoke.register(n + SPARE).await?;
+    smoke.form(n > smoke.config.ready_quorum).await?;
+    smoke.request(batch).await?;
+    let held = smoke.honest().await?;
+    smoke.summons(&held).await?;
+    smoke.request(batch).await?;
     smoke.wrong_share().await?;
-    smoke.honest(payer).await?;
+    smoke.move_on().await?;
+    smoke.wrong_key().await?;
+    smoke.check_escrow().await?;
     smoke.client.report();
     Ok(())
 }
 
-/// The payer registers as a warden, adds to its bond, and takes part of it back.
-async fn bonds(client: &mut Client, payer: AccountId, config: &Config) -> Result<()> {
-    let key = EncryptionSecret::random(&mut OsRng);
-    let proof = share_key::prove(&[&config.program, payer.value()], &key, &mut OsRng);
-    let register = |bond| Instruction::Register { key: key.public().eighth(), proof, bond };
-    let me = Caller::Account(*payer.value());
-    ensure!(matches!(client.dry_run(me, &register(BOND - 1)).await, Err(Error::Bond)), "a bond under a seat's");
-    client.send("register", payer, register(BOND)).await?;
-    ensure!(client.escrowed(&config.asset).await? == BOND, "the bond is not in escrow");
-    client.send("add to the bond", payer, Instruction::AddBond { amount: 500 }).await?;
-    ensure!(client.escrowed(&config.asset).await? == BOND + 500, "the addition is not in escrow");
-    client.send("unbond", payer, Instruction::Unbond { amount: BOND }).await?;
-    let early = client.dry_run(me, &Instruction::CollectBond).await;
-    ensure!(matches!(early, Err(Error::WrongState)), "a bond collected early");
-    tokio::time::sleep(Duration::from_millis(UNBONDING_TIME)).await;
-    client.send("collect the bond", payer, Instruction::CollectBond).await?;
-    ensure!(client.escrowed(&config.asset).await? == 500, "the bond is still in escrow");
-    println!("bonds go in and out");
-    Ok(())
+async fn wait(ms: u64) {
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+}
+
+/// What a cohort's wardens know after a run.
+struct Generated {
+    run: u64,
+    round: Round,
+    qualified: Qualified,
+    transcript: Transcript,
 }
 
 impl Smoke {
+    /// The pool as the registrations have it.
+    async fn pool(&self) -> Result<Pool> {
+        let mut pool = Pool::default();
+        for (account, _) in &self.wardens {
+            let registration: Registration = self.client.read(account.value()).await?;
+            if let Some(place) = registration.place {
+                pool.set(place.slot, Some(pool::Leaf { warden: *account.value(), stake: place.stake }));
+            }
+        }
+        Ok(pool)
+    }
+
+    /// The proof for an account's place in the pool, or for an empty one.
+    async fn proof(&self, account: &AccountId) -> Result<Proof> {
+        let pool = self.pool().await?;
+        let known = self.wardens.iter().any(|(warden, _)| warden == account);
+        let place = match known {
+            true => self.client.read::<Registration>(account.value()).await?.place,
+            false => None,
+        };
+        let slot = place.map(|place| place.slot).or(pool.vacant()).ok_or(anyhow!("the pool is full"))?;
+        Ok(pool.prove(&[slot]).map_err(|e| anyhow!("{e:?}"))?.1.remove(0))
+    }
+
+    async fn join(&mut self, account: AccountId, bond: u128) -> Result<()> {
+        let key = EncryptionSecret::random(&mut OsRng);
+        let possession = share_key::prove(&[&self.config.program, account.value()], &key, &mut OsRng);
+        let proof = self.proof(&account).await?;
+        let register = Instruction::Register { key: key.public().eighth(), possession, bond, proof };
+        self.client.send("register", account, register).await?;
+        self.wardens.push((account, key));
+        Ok(())
+    }
+
+    /// The payer registers as a warden, adds to its bond, and takes it back.
+    async fn bonds(&mut self) -> Result<()> {
+        let (payer, least) = (self.payer, self.config.least_stake());
+        self.join(payer, least).await?;
+        ensure!(self.client.escrowed(&self.config.asset).await? == least, "the bond is not in escrow");
+        let proof = self.proof(&payer).await?;
+        self.client.send("add to the bond", payer, Instruction::AddBond { amount: 500, proof }).await?;
+        let (amount, proof) = (least + 500, self.proof(&payer).await?);
+        self.client.send("unbond", payer, Instruction::Unbond { amount, proof }).await?;
+        ensure!(self.pool().await?.vacant() == Some(0), "still in the pool");
+        let early = self.client.dry_run(Caller::Account(*payer.value()), &Instruction::CollectBond).await;
+        ensure!(matches!(early, Err(Error::WrongState)), "a bond collected early");
+        wait(UNBONDING_TIME).await;
+        self.client.send("collect the bond", payer, Instruction::CollectBond).await?;
+        ensure!(self.client.escrowed(&self.config.asset).await? == 0, "the bond is still in escrow");
+        println!("bonds go in and out");
+        Ok(())
+    }
+
+    /// Wardens with bond for two or three seats.
+    async fn register(&mut self, count: u16) -> Result<()> {
+        for (i, account) in (0..).zip(self.client.accounts(count.into())?) {
+            let bond = self.config.least_stake() * (2 + i % 2);
+            self.client.fund(&self.config.asset, account, bond).await?;
+            self.join(account, bond).await?;
+        }
+        println!("{count} wardens are in the pool");
+        Ok(())
+    }
+
+    /// A beacon value whose entropy is younger than anything before.
+    async fn beacon(&mut self) -> Result<u64> {
+        wait(BEACON_MARGIN + 1).await;
+        let post = Instruction::PostBeacon { entropy: rand::random(), made_at: now_ms()? - client::LAG };
+        self.client.send("post beacon", self.payer, post).await?;
+        self.beacons += 1;
+        Ok(self.beacons - 1)
+    }
+
+    /// Draws a cohort, which is then the one at work. Its last warden does not show up if `absent`.
+    async fn form(&mut self, absent: bool) -> Result<()> {
+        let (payer, n) = (self.payer, self.config.params.n());
+        let pool = self.pool().await?;
+        self.client.send("start a draw", payer, Instruction::StartDraw).await?;
+        let beacon = self.beacon().await?;
+        let number = self.client.read::<Head>(&()).await?.cohorts;
+        let seed = formation::seed(number, &self.client.read::<Beacon>(&beacon).await?.value);
+        let proofs = draw::prove(&pool, &seed, n).map_err(|e| anyhow!("{e:?}"))?;
+        let mut other = proofs.clone();
+        other.swap(0, 1);
+        let me = Caller::Account(*payer.value());
+        let result = self.client.dry_run(me, &Instruction::PostDraw { beacon, proofs: other }).await;
+        ensure!(matches!(result, Err(Error::WrongDraw)), "another draw: {result:?}");
+        self.client.send("post the draw", payer, Instruction::PostDraw { beacon, proofs }).await?;
+
+        let cohort: Cohort = self.client.read(&number).await?;
+        let known = |account: [u8; 32]| self.wardens.iter().find(|(warden, _)| *warden.value() == account).cloned();
+        self.cohort = number;
+        self.seats = cohort.seats.iter().filter_map(|warden| known(warden.account)).collect();
+        ensure!(self.seats.len() == n, "a warden nobody knows");
+        let here = n - usize::from(absent);
+        let drawn: Vec<_> = self.seats[..here].iter().map(|(account, _)| *account).collect();
+        for warden in drawn {
+            self.client.send("say ready", warden, Instruction::Ready { cohort: number }).await?;
+        }
+        if absent {
+            let Phase::Gathering { since } = cohort.phase else { bail!("{cohort:?}") };
+            wait((since + self.config.ready_time + client::LAG).saturating_sub(now_ms()?)).await;
+        }
+        let mut wardens = Vec::new();
+        for (i, (account, _)) in self.seats.iter().enumerate() {
+            wardens.push((*account.value(), self.client.read(account.value()).await?, i < here));
+        }
+        let proofs = formation::proofs(&self.config, &mut self.pool().await?, &wardens);
+        let form = Instruction::Form { proofs: proofs.map_err(|e| anyhow!("{e:?}"))? };
+        let outcome = self.client.send("form the cohort", payer, form).await?;
+        ensure!(outcome == Outcome::Formed(true), "{outcome:?}");
+        if absent {
+            self.rejoin(self.seats[n - 1].0).await?;
+        }
+        println!("cohort {number} has formed");
+        Ok(())
+    }
+
+    async fn rejoin(&mut self, account: AccountId) -> Result<()> {
+        ensure!(self.client.read::<Registration>(account.value()).await?.away, "a warden that was away is in the pool");
+        let proof = self.proof(&account).await?;
+        self.client.send("rejoin", account, Instruction::Rejoin { proof }).await?;
+        Ok(())
+    }
+
+    /// Requests `batch` secrets, which go to the cohort at work.
+    async fn request(&mut self, batch: u16) -> Result<()> {
+        let recipient = EncryptionSecret::random(&mut OsRng).public().eighth();
+        self.secrets.clear();
+        for i in 0..batch {
+            let mut context = [0; 32];
+            context[..2].copy_from_slice(&i.to_le_bytes());
+            let (extension, payer) = (self.extension, *self.payer.value());
+            let request = Request { extension, events: vec![0], recipient, value: 1_000, context, payer };
+            let outcome = self.client.send("request a secret", self.payer, Instruction::RequestSecret(request)).await?;
+            let Outcome::Id(id) = outcome else { bail!("{outcome:?}") };
+            self.secrets.push(id);
+        }
+        self.assign().await
+    }
+
+    async fn assign(&mut self) -> Result<()> {
+        // The capacities have not changed since the requests, so all share a snapshot.
+        let snapshot: Capacities = self.client.read(&()).await?;
+        let beacon = self.beacon().await?;
+        for secret in self.secrets.clone() {
+            let assign = Instruction::Assign { secret, beacon, snapshot: snapshot.clone() };
+            let outcome = self.client.send("assign a secret", self.payer, assign).await?;
+            ensure!(outcome == Outcome::Assigned(Some(self.cohort)), "not assigned: {outcome:?}");
+        }
+        Ok(())
+    }
+
     /// Starts a run and generates the batch, off chain, with something done to the deals before anyone looks.
-    async fn generate(
-        &mut self,
-        tamper: impl Fn(&mut Vec<wardens_threshold::Deal>),
-    ) -> Result<(u64, Round, Transcript)> {
-        let start = Instruction::StartRun { cohort: 0, secrets: self.secrets.clone() };
-        let Outcome::Number(run) = self.client.send("start run", self.wardens[0], start).await? else {
+    async fn generate(&mut self, tamper: impl Fn(&mut Vec<wardens_threshold::Deal>)) -> Result<Generated> {
+        let start = Instruction::StartRun { cohort: self.cohort, secrets: self.secrets.clone() };
+        let Outcome::Number(run) = self.client.send("start run", self.seats[0].0, start).await? else {
             bail!("no run number")
         };
-        let keys = self.keys.iter().map(EncryptionSecret::public).collect();
+        let keys = self.seats.iter().map(|(_, key)| key.public()).collect();
         let threshold = |e| anyhow!("{e:?}");
         let recipients = Recipients::new(self.config.params, keys).map_err(threshold)?;
-        let round =
-            Round::new(anchor::scope(&self.config, 0, run), self.secrets.clone(), recipients).map_err(threshold)?;
+        let scope = anchor::scope(&self.config, self.cohort, run);
+        let round = Round::new(scope, self.secrets.clone(), recipients).map_err(threshold)?;
         let deal = |seat| dkg::deal(&round, seat, &mut OsRng).map_err(threshold);
         let mut deals = self.config.params.seats().map(deal).collect::<Result<Vec<_>>>()?;
         tamper(&mut deals);
         let qualified = dkg::qualify(&round, &deals, &[]).map_err(threshold)?;
         let transcript = Transcript::new(self.config.params, self.secrets.len(), &qualified).ok_or(anyhow!("deals"))?;
-        Ok((run, round, transcript))
+        Ok(Generated { run, round, qualified, transcript })
     }
 
-    async fn accept(&mut self, run: u64, transcript: &Transcript) -> Result<()> {
-        for warden in self.wardens[..usize::from(self.config.quorum)].iter().copied() {
-            let accept = Instruction::Accept { cohort: 0, run, anchor: transcript.anchor() };
-            self.client.send("accept anchor", warden, accept).await?;
+    /// The first seats that are still there accept. Returns them.
+    async fn accept(&mut self, run: u64, transcript: &Transcript) -> Result<Vec<Seat>> {
+        let cohort: Cohort = self.client.read(&self.cohort).await?;
+        let seated = (1..).zip(&cohort.seats).filter(|(_, warden)| warden.standing == Standing::Seated);
+        let seats: Vec<Seat> = seated.map(|(seat, _)| seat).take(self.config.quorum.into()).collect();
+        for &seat in &seats {
+            let accept = Instruction::Accept { cohort: self.cohort, run, anchor: transcript.anchor() };
+            self.client.send("accept anchor", self.seats[usize::from(seat) - 1].0, accept).await?;
         }
-        Ok(())
+        Ok(seats)
     }
 
     fn find_fault(&self, run: u64, transcript: &Transcript) -> Result<Option<Challenge>> {
-        let scope = anchor::scope(&self.config, 0, run);
+        let scope = anchor::scope(&self.config, self.cohort, run);
         anchor::find_fault(&scope, &self.secrets, &transcript.anchor(), transcript).map_err(|e| anyhow!("{e:?}"))
     }
 
-    async fn wrong_key(&mut self, payer: AccountId) -> Result<()> {
-        let (run, _, mut transcript) = self.generate(|_| ()).await?;
+    async fn wrong_key(&mut self) -> Result<()> {
+        let Generated { run, mut transcript, .. } = self.generate(|_| ()).await?;
         transcript.keys[0] = *EncryptionSecret::random(&mut OsRng).public().as_bytes();
-        self.accept(run, &transcript).await?;
+        let accepted = self.accept(run, &transcript).await?;
         let challenge = self.find_fault(run, &transcript)?.ok_or(anyhow!("the wrong key goes unnoticed"))?;
         ensure!(matches!(challenge, Challenge::Key { .. }), "another fault: {challenge:?}");
-        let challenge = Instruction::Challenge { cohort: 0, run, challenge };
-        let outcome = self.client.send("challenge: wrong `P`", payer, challenge).await?;
-        ensure!(outcome == Outcome::Guilty((1..=self.config.quorum).collect()), "{outcome:?}");
+        let challenge = Instruction::Challenge { cohort: self.cohort, run, challenge };
+        let outcome = self.client.send("challenge: wrong `P`", self.payer, challenge).await?;
+        ensure!(outcome == Outcome::Guilty(accepted), "{outcome:?}");
+        println!("a wrong key is shown");
         Ok(())
     }
 
     async fn wrong_share(&mut self) -> Result<()> {
         let n = self.config.params.n();
-        let (run, round, transcript) =
-            self.generate(|deals| deals[1].secrets[0].shares[n - 1].0 += Scalar::ONE).await?;
+        // Seat 2 lost its seat, and seat `n` may have been away at first but is there now.
+        let Generated { run, round, transcript, .. } =
+            self.generate(|deals| deals[2].secrets[0].shares[n - 1].0 += Scalar::ONE).await?;
         ensure!(self.find_fault(run, &transcript)?.is_none(), "only the seat can see it");
         self.accept(run, &transcript).await?;
         let piece = |leaf| transcript.piece(leaf).ok_or(anyhow!("no such leaf"));
-        let (header, dealt) = (piece(Leaf::Header(1))?, piece(Leaf::Dealt(0, 1))?);
+        let (header, dealt) = (piece(Leaf::Header(2))?, piece(Leaf::Dealt(0, 2))?);
         let key = borsh::from_slice::<wardens_core::transcript::Header>(&header.contents)?.key;
         let key = wardens_threshold::Point::from_bytes(key).ok_or(anyhow!("ephemeral key"))?;
         let seat = n as Seat;
-        let opening = wardens_threshold::evidence::open(&round, 2, key, seat, &self.keys[n - 1], &mut OsRng)
+        let opening = wardens_threshold::evidence::open(&round, 3, key, seat, &self.seats[n - 1].1, &mut OsRng)
             .ok_or(anyhow!("not the seat's key"))?;
-        let challenge = Challenge::Share { secret: 0, dealer: 1, seat, header, dealt, opening };
-        let challenge = Instruction::Challenge { cohort: 0, run, challenge };
-        let outcome = self.client.send("challenge: wrong encrypted share", self.wardens[n - 1], challenge).await?;
-        ensure!(outcome == Outcome::Guilty(vec![2]), "{outcome:?}");
+        let challenge = Challenge::Share { secret: 0, dealer: 2, seat, header, dealt, opening };
+        let challenge = Instruction::Challenge { cohort: self.cohort, run, challenge };
+        let outcome = self.client.send("challenge: wrong encrypted share", self.seats[n - 1].0, challenge).await?;
+        ensure!(outcome == Outcome::Guilty(vec![3]), "{outcome:?}");
+        let cohort: Cohort = self.client.read(&self.cohort).await?;
+        ensure!(cohort.phase == Phase::Closed && cohort.seats[2].bond == cohort.held, "{:?}", cohort.seats[2]);
+        println!("a wrong share is shown, and its dealer pays");
         Ok(())
     }
 
-    async fn honest(&mut self, payer: AccountId) -> Result<()> {
-        let (run, _, transcript) = self.generate(|_| ()).await?;
+    /// The closed cohort's secrets go to a new one.
+    async fn move_on(&mut self) -> Result<()> {
+        for secret in self.secrets.clone() {
+            self.client.send("take a secret back", self.payer, Instruction::Reassign { secret }).await?;
+        }
+        self.form(false).await?;
+        // They wait for a cohort that was there when they were taken back, and there was none.
+        let none = Capacities::default();
+        let beacon = self.beacons - 1;
+        for secret in self.secrets.clone() {
+            let assign = Instruction::Assign { secret, beacon, snapshot: none.clone() };
+            let outcome = self.client.send("find no cohort", self.payer, assign).await?;
+            ensure!(outcome == Outcome::Assigned(None), "{outcome:?}");
+        }
+        self.assign().await
+    }
+
+    /// Returns each seat's shares of the secrets.
+    async fn honest(&mut self) -> Result<Vec<Vec<KeyPackage>>> {
+        let Generated { run, round, qualified, transcript } = self.generate(|_| ()).await?;
         ensure!(self.find_fault(run, &transcript)?.is_none(), "an honest transcript has a fault");
-        let accept = Instruction::Accept { cohort: 0, run, anchor: transcript.anchor() };
-        self.client.unsigned("an acceptance the warden did not sign", payer, self.wardens[0], accept.clone()).await?;
-        self.client
-            .forged("an acceptance on a forged record", self.wardens[0], accept, &store::key::<Run>(&(0, run)))
-            .await?;
+        let cohort = self.cohort;
+        let accept = Instruction::Accept { cohort, run, anchor: transcript.anchor() };
+        let (payer, first) = (self.payer, self.seats[0].0);
+        self.client.unsigned("an acceptance the warden did not sign", payer, first, accept.clone()).await?;
+        let key = store::key::<Run>(&(cohort, run));
+        self.client.forged("an acceptance on a forged record", first, accept, &key).await?;
         self.accept(run, &transcript).await?;
 
         let key = store::key::<Secret>(&self.secrets[0]);
@@ -230,18 +417,80 @@ impl Smoke {
         let write = Message::Apply { key: key.clone(), expect: held, write: Some(vec![]) };
         self.client.direct("a write that does not come from the root", payer, &key, write).await?;
 
-        let activate = Instruction::Activate { cohort: 0, run };
+        let activate = Instruction::Activate { cohort, run };
         let early = self.client.dry_run(Caller::Account(*payer.value()), &activate).await;
         ensure!(matches!(early, Err(Error::WrongState)), "active before the challenges are over");
-        let Stage::Anchored { since, .. } = self.client.read::<Run>(&(0, run)).await?.stage else { bail!("no anchor") };
-        let wait = (since + CHALLENGE_TIME + client::LAG).saturating_sub(now_ms()?);
-        tokio::time::sleep(Duration::from_millis(wait)).await;
+        let stage = self.client.read::<Run>(&(cohort, run)).await?.stage;
+        let Stage::Anchored { since, .. } = stage else { bail!("no anchor") };
+        wait((since + CHALLENGE_TIME + client::LAG).saturating_sub(now_ms()?)).await;
         self.client.send("activate", payer, activate).await?;
         for (item, id) in self.secrets.iter().enumerate() {
-            let expected = State::Active { cohort: 0, run, item: item as u16, key: transcript.keys[item] };
+            let expected = State::Active { cohort, run, item: item as u16, key: transcript.keys[item] };
             ensure!(self.client.read::<Secret>(id).await?.state == expected, "secret {item} is not active");
         }
         println!("{} secrets are active", self.secrets.len());
+
+        let publics = dkg::public_packages(&round, &qualified).map_err(|e| anyhow!("{e:?}"))?;
+        let mut shares = Vec::new();
+        for (seat, (_, key)) in (1..).zip(&self.seats) {
+            let packages = dkg::key_packages(&round, &qualified, &publics, seat, key, &mut OsRng);
+            shares.push(packages.map_err(|e| anyhow!("{e:?}"))?.map_err(|e| anyhow!("{e:?}"))?);
+        }
+        self.transcript = Some(transcript);
+        Ok(shares)
+    }
+
+    /// Seat 1 answers a summons and seat 2 does not. `held` is what each seat holds.
+    async fn summons(&mut self, held: &[Vec<KeyPackage>]) -> Result<()> {
+        let (payer, cohort) = (self.payer, self.cohort);
+        let asked = self.secrets.len().min(MAX_ASKED);
+        let secrets = self.secrets[..asked].to_vec();
+        let id = |seat| SummonsId { cohort, seat, by: *payer.value() };
+        let summon = Instruction::Summon { cohort, seat: 1, secrets: secrets.clone() };
+        self.client.send("summon a warden", payer, summon).await?;
+        let transcript = self.transcript.take().ok_or(anyhow!("no transcript"))?;
+        let since = self.client.read::<Summons>(&id(1)).await?.since;
+        let question = summons::question(&self.config, &id(1), since);
+        let answer = |seat: Seat| {
+            let shares: Vec<_> = secrets.iter().copied().zip(&held[usize::from(seat) - 1]).collect();
+            let proof = possession::prove(&question, &shares, &mut OsRng);
+            let shares = (0..asked as u16).filter_map(|item| transcript.piece(Leaf::Share(item, 1))).collect();
+            Instruction::Answer { summons: id(1), answer: Some(Answer { shares, proof }) }
+        };
+        let first = self.seats[0].0;
+        let wrong = self.client.dry_run(Caller::Account(*first.value()), &answer(2)).await;
+        ensure!(matches!(wrong, Err(Error::Invalid)), "an answer with another seat's shares: {wrong:?}");
+        self.client.send("answer a summons", first, answer(1)).await?;
+
+        let summon = Instruction::Summon { cohort, seat: 2, secrets: vec![] };
+        self.client.send("summon a warden", payer, summon).await?;
+        let (silent, since) = (self.seats[1].0, self.client.read::<Summons>(&id(2)).await?.since);
+        let lose = Instruction::LoseSeat { summons: id(2), proof: self.proof(&silent).await? };
+        let early = self.client.dry_run(Caller::Account(*payer.value()), &lose).await;
+        ensure!(matches!(early, Err(Error::WrongState)), "a seat lost early");
+        wait((since + ANSWER_TIME + client::LAG).saturating_sub(now_ms()?)).await;
+        self.client.send("lose a seat", payer, lose).await?;
+        let record: Cohort = self.client.read(&cohort).await?;
+        let standing: Vec<_> = record.seats[..2].iter().map(|warden| warden.standing).collect();
+        ensure!(standing == [Standing::Seated, Standing::Lost] && record.phase == Phase::Open, "{record:?}");
+        self.rejoin(silent).await?;
+        println!("a warden answers and keeps its seat, another does not and loses it");
+        Ok(())
+    }
+
+    /// What is in escrow is what the records say.
+    async fn check_escrow(&self) -> Result<()> {
+        let head: Head = self.client.read(&()).await?;
+        let mut owed = head.kept;
+        for (account, _) in &self.wardens {
+            owed += self.client.read::<Registration>(account.value()).await?.bond;
+        }
+        for number in 0..head.cohorts {
+            owed += self.client.read::<Cohort>(&number).await?.seats.iter().map(|warden| warden.bond).sum::<u128>();
+        }
+        let escrowed = self.client.escrowed(&self.config.asset).await?;
+        ensure!(escrowed == owed, "{escrowed} in escrow, for {owed}");
+        println!("the escrow holds what the records say: {owed}, of which the program keeps {}", head.kept);
         Ok(())
     }
 }

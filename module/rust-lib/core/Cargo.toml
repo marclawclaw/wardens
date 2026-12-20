@@ -12,10 +12,6 @@ borsh = { version = "1.5", default-features = false, features = ["derive"] }
 wardens-threshold = { path = "../threshold" }
 sha2 = { version = "0.10", default-features = false }
 
-[features]
-# Lets anyone seat a cohort without a draw. For tests and devnets.
-devnet = []
-
 [dev-dependencies]
 curve25519-dalek = { version = "4.1.3", default-features = false }
 rand = "0.8"

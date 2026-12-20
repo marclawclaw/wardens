@@ -1,8 +1,12 @@
-//! Wardens' registrations and bonds.
+//! Wardens' registrations, their bonds, and their places in the pool.
+//!
+//! A registered warden is in the pool while its bond is enough for a seat, so every change to a bond changes the pool in
+//! the same step. Seats take their bond with them: what a [`Registration`] holds is only what no seat has.
 use borsh::{BorshDeserialize, BorshSerialize};
 use wardens_threshold::{share_key, Point, Schnorr};
 
-use crate::program::{Caller, Error, Head};
+use crate::pool::{Leaf, Node, Pool, Proof};
+use crate::program::{Caller, Config, Error, Head};
 use crate::store::{Payment, Record, Store};
 use crate::AccountId;
 
@@ -11,11 +15,12 @@ use crate::AccountId;
 pub struct Registration {
     /// The key that shares are encrypted to, a point of the prime-order subgroup.
     pub share_key: [u8; 32],
-    /// All it has put up and not taken back, what it is about to take back included.
+    /// What it put up and no seat holds, what it is about to take back included.
     pub bond: u128,
-    /// The seats it holds. Each keeps [`crate::program::Config::seat_bond`] of its bond.
-    pub seats: u32,
     pub unbonding: Option<Unbonding>,
+    /// It was away when it was needed, and is in no draw until it says that it is back.
+    pub away: bool,
+    pub place: Option<Place>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -23,6 +28,13 @@ pub struct Unbonding {
     pub amount: u128,
     /// When it can be collected.
     pub ready: u64,
+}
+
+/// A warden's slot in the pool and the stake there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Place {
+    pub slot: u16,
+    pub stake: u128,
 }
 
 impl Record for Registration {
@@ -39,32 +51,95 @@ impl Record for KeyOwner {
     type Id = [u8; 32];
 }
 
+/// The root of the pool as it is now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct PoolRoot(pub Node);
+
+impl Record for PoolRoot {
+    const TAG: u8 = 11;
+    type Id = ();
+}
+
 impl Registration {
-    /// What no seat keeps.
-    fn free(&self, seat_bond: u128) -> Result<u128, Error> {
-        let kept = seat_bond.checked_mul(self.seats.into()).ok_or(Error::Corrupt)?;
-        Ok(self.bond.saturating_sub(kept))
+    /// What the warden is drawn by: nothing if it is away, or could not pay for a seat and then a fine.
+    pub fn stake(&self, config: &Config) -> u128 {
+        let stake = self.bond.saturating_sub(self.unbonding.map_or(0, |unbonding| unbonding.amount));
+        if self.away || stake < config.least_stake() {
+            0
+        } else {
+            stake
+        }
     }
 
-    /// What a draw made from now on may count on.
-    pub fn stake(&self, seat_bond: u128) -> Result<u128, Error> {
-        Ok(self.free(seat_bond)?.saturating_sub(self.unbonding.map_or(0, |unbonding| unbonding.amount)))
+    /// The warden was away when it was needed. Returns the fine it pays.
+    pub(crate) fn leave(&mut self, config: &Config) -> u128 {
+        let fine = config.fine.min(self.bond);
+        self.bond -= fine;
+        self.away = true;
+        fine
+    }
+
+    /// For clients: the proof that moves this warden, as it is after an instruction, to its place in `pool`, which it
+    /// also changes.
+    pub fn proof(&self, config: &Config, account: &AccountId, pool: &mut Pool) -> Result<Proof, Error> {
+        let slot = match self.place {
+            Some(place) => place.slot,
+            None => pool.vacant().ok_or(Error::Full)?,
+        };
+        let (_, mut proofs) = pool.prove(&[slot]).map_err(|_| Error::Invalid)?;
+        let stake = self.stake(config);
+        pool.set(slot, (stake > 0).then_some(Leaf { warden: *account, stake }));
+        Ok(proofs.remove(0))
     }
 }
 
-/// An account becomes a warden. `key` is its share key as [`Point::eighth`] gives it, and `proof` comes from
+/// Makes the pool hold what `registration` has at stake. `proof` is for the warden's slot or, if it has none, an empty one
+/// of its choice. Where the stake is the same, the proof is not looked at.
+pub(crate) fn place(
+    store: &mut Store,
+    config: &Config,
+    account: &AccountId,
+    registration: &mut Registration,
+    proof: &Proof,
+) -> Result<(), Error> {
+    let stake = registration.stake(config);
+    if registration.place.map_or(0, |place| place.stake) == stake {
+        return Ok(());
+    }
+    if registration.place.map_or(proof.leaf.is_some(), |place| place.slot != proof.slot) {
+        return Err(Error::WrongPlace);
+    }
+    let root = store.get::<PoolRoot>(&())?.0;
+    let leaf = (stake > 0).then_some(Leaf { warden: *account, stake });
+    store.put(&(), &PoolRoot(proof.replace(&root, leaf).map_err(|_| Error::WrongPlace)?))?;
+    registration.place = leaf.map(|leaf| Place { slot: proof.slot, stake: leaf.stake });
+    Ok(())
+}
+
+/// An account becomes a warden. `key` is its share key as [`Point::eighth`] gives it, and `possession` comes from
 /// [`share_key::prove`] for this account and the program's.
-pub fn register(store: &mut Store, caller: Caller, key: [u8; 32], proof: &Schnorr, bond: u128) -> Result<(), Error> {
+pub fn register(
+    store: &mut Store,
+    caller: Caller,
+    key: [u8; 32],
+    possession: &Schnorr,
+    bond: u128,
+    proof: &Proof,
+) -> Result<(), Error> {
     let account = caller.account()?;
     let config = store.get::<Head>(&())?.config;
-    if bond < config.seat_bond {
+    if bond < config.least_stake() {
         return Err(Error::Bond);
     }
     let key = Point::from_eighth(key).ok_or(Error::Invalid)?;
-    if !share_key::verify(&[&config.program, &account], &key, proof) {
+    if !share_key::verify(&[&config.program, &account], &key, possession) {
         return Err(Error::Invalid);
     }
-    let registration = Registration { share_key: *key.as_bytes(), bond, seats: 0, unbonding: None };
+    let mut registration = Registration { share_key: *key.as_bytes(), bond, unbonding: None, away: false, place: None };
+    if store.find::<Registration>(&account)?.is_some() {
+        return Err(Error::Exists);
+    }
+    place(store, &config, &account, &mut registration, proof)?;
     store.create(&account, &registration)?;
     // It stays after the warden leaves: shares encrypted to the key may still be around.
     store.create(key.as_bytes(), &KeyOwner(account))?;
@@ -72,197 +147,75 @@ pub fn register(store: &mut Store, caller: Caller, key: [u8; 32], proof: &Schnor
     Ok(())
 }
 
-pub fn add(store: &mut Store, caller: Caller, amount: u128) -> Result<(), Error> {
+/// Changes the caller's registration, and the pool with it.
+fn update<T>(
+    store: &mut Store,
+    caller: Caller,
+    proof: &Proof,
+    change: impl FnOnce(&Config, &mut Registration) -> Result<T, Error>,
+) -> Result<T, Error> {
     let account = caller.account()?;
+    let config = store.get::<Head>(&())?.config;
     let mut registration: Registration = store.get(&account)?;
-    if amount == 0 {
-        return Err(Error::Invalid);
-    }
-    registration.bond = registration.bond.checked_add(amount).ok_or(Error::Invalid)?;
+    let result = change(&config, &mut registration)?;
+    place(store, &config, &account, &mut registration, proof)?;
     store.put(&account, &registration)?;
-    store.pay(Payment::In { from: account, amount });
+    Ok(result)
+}
+
+pub fn add(store: &mut Store, caller: Caller, amount: u128, proof: &Proof) -> Result<(), Error> {
+    let from = caller.account()?;
+    update(store, caller, proof, |_, registration| {
+        if amount == 0 {
+            return Err(Error::Invalid);
+        }
+        registration.bond = registration.bond.checked_add(amount).ok_or(Error::Invalid)?;
+        Ok(())
+    })?;
+    store.pay(Payment::In { from, amount });
     Ok(())
 }
 
-/// A warden asks for some of its bond back. It counts for no pool from now on, but stays until every draw from the pools
-/// it was already in is made: who could take it at once could avoid a draw it has seen the beacon of.
-pub fn unbond(store: &mut Store, caller: Caller, now: u64, amount: u128) -> Result<(), Error> {
-    let account = caller.account()?;
-    let config = store.get::<Head>(&())?.config;
-    let mut registration: Registration = store.get(&account)?;
-    if registration.unbonding.is_some() {
-        return Err(Error::Exists);
-    }
-    if amount == 0 || amount > registration.free(config.seat_bond)? {
-        return Err(Error::Bond);
-    }
-    registration.unbonding = Some(Unbonding { amount, ready: now.saturating_add(config.unbonding_time) });
-    store.put(&account, &registration)
+/// A warden asks for some of its bond back. It leaves the pool at once, but stays here until every draw from a pool it
+/// was already in is made: who could take it at once could avoid a draw it has seen the beacon of.
+pub fn unbond(store: &mut Store, caller: Caller, now: u64, amount: u128, proof: &Proof) -> Result<(), Error> {
+    update(store, caller, proof, |config, registration| {
+        if registration.unbonding.is_some() {
+            return Err(Error::Exists);
+        }
+        if amount == 0 || amount > registration.bond {
+            return Err(Error::Bond);
+        }
+        registration.unbonding = Some(Unbonding { amount, ready: now.saturating_add(config.unbonding_time) });
+        Ok(())
+    })
 }
 
-/// Pays out what a warden asked for, less what seats it got since keep.
+/// A warden that was away is back.
+pub fn rejoin(store: &mut Store, caller: Caller, proof: &Proof) -> Result<(), Error> {
+    update(store, caller, proof, |_, registration| {
+        if !registration.away {
+            return Err(Error::WrongState);
+        }
+        registration.away = false;
+        Ok(())
+    })
+}
+
+/// Pays out what a warden asked for, less what a seat or a fine took since. The pool already does without it.
 pub fn collect(store: &mut Store, caller: Caller, now: u64) -> Result<(), Error> {
     let account = caller.account()?;
-    let config = store.get::<Head>(&())?.config;
     let mut registration: Registration = store.get(&account)?;
     let unbonding = registration.unbonding.take().ok_or(Error::NotFound)?;
     if now < unbonding.ready {
         return Err(Error::WrongState);
     }
-    let amount = unbonding.amount.min(registration.free(config.seat_bond)?);
+    let amount = unbonding.amount.min(registration.bond);
     registration.bond -= amount;
     store.put(&account, &registration)?;
-    if amount > 0 {
-        store.pay(Payment::Out { to: account, amount });
-    }
+    store.pay(Payment::Out { to: account, amount });
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use std::prelude::v1::*;
-    use std::vec;
-
-    use rand::SeedableRng;
-    use rand_chacha::ChaCha20Rng;
-    use wardens_threshold::{EncryptionSecret, Params};
-
-    use super::*;
-    use crate::program::{initialize, Config};
-    use crate::store::{dry_run, Key};
-
-    const PROGRAM: AccountId = [9; 32];
-    const ALICE: AccountId = [1; 32];
-    const BOB: AccountId = [2; 32];
-
-    /// Records, and what the escrow must hold.
-    struct Chain(std::collections::BTreeMap<Key, Vec<u8>>, u128);
-
-    impl Chain {
-        fn new() -> Self {
-            let mut chain = Chain(Default::default(), 0);
-            let config = Config {
-                program: PROGRAM,
-                params: Params::new(3, 2).unwrap(),
-                margin: 150,
-                asset: crate::tokens::Asset::Native,
-                seat_bond: 100,
-                beacon_source: Caller::Account(ALICE),
-                beacon_margin: 0,
-                unbonding_time: 50,
-                quorum: 2,
-                run_time: 1,
-                challenge_time: 1,
-            };
-            chain.run(|store| initialize(store, config.clone())).unwrap();
-            chain
-        }
-
-        /// Returns the payments. The escrow always holds the sum of the bonds.
-        fn run(&mut self, f: impl FnMut(&mut Store) -> Result<(), Error>) -> Result<Vec<Payment>, Error> {
-            let fetch = |key: &Key| Ok::<_, std::convert::Infallible>(self.0.get(key).cloned());
-            let (result, store) = dry_run(fetch, f).unwrap();
-            result?;
-            self.0.extend(store.written().clone());
-            for payment in store.payments() {
-                match payment {
-                    Payment::In { amount, .. } => self.1 += amount,
-                    Payment::Out { amount, .. } => self.1 -= amount,
-                }
-            }
-            let bonds = self.0.iter().filter(|(key, _)| key[0] == Registration::TAG);
-            let total: u128 = bonds.map(|(_, held)| Registration::try_from_slice(held).unwrap().bond).sum();
-            assert_eq!(total, self.1);
-            Ok(store.payments().to_vec())
-        }
-
-        fn register(&mut self, account: AccountId, key: &EncryptionSecret, bond: u128) -> Result<Vec<Payment>, Error> {
-            let proof = share_key::prove(&[&PROGRAM, &account], key, &mut ChaCha20Rng::seed_from_u64(1));
-            let key = key.public().eighth();
-            self.run(|store| register(store, Caller::Account(account), key, &proof, bond))
-        }
-
-        fn registration(&self, account: &AccountId) -> Registration {
-            Registration::try_from_slice(&self.0[&crate::store::key::<Registration>(account)]).unwrap()
-        }
-
-        /// Gives a warden seats, as a draw does.
-        fn seat(&mut self, account: AccountId, seats: u32) {
-            let registration = Registration { seats, ..self.registration(&account) };
-            self.run(|store| store.find::<Registration>(&account).and(store.put(&account, &registration))).unwrap();
-        }
-    }
-
-    fn key(seed: u8) -> EncryptionSecret {
-        EncryptionSecret::from_bytes([seed; 32].map(|byte| byte & 0x0f)).unwrap()
-    }
-
-    #[test]
-    fn a_warden_registers_once_with_a_key_of_its_own() {
-        let mut chain = Chain::new();
-        assert_eq!(chain.register(ALICE, &key(1), 99), Err(Error::Bond));
-        assert_eq!(chain.register(ALICE, &key(1), 100), Ok(vec![Payment::In { from: ALICE, amount: 100 }]));
-        assert_eq!(chain.registration(&ALICE).share_key, *key(1).public().as_bytes());
-        assert_eq!(chain.register(ALICE, &key(2), 100), Err(Error::Exists));
-        assert_eq!(chain.register(BOB, &key(1), 100), Err(Error::Exists));
-
-        // Another's proof, for its key or for this program's key elsewhere.
-        for owner in [[&PROGRAM, &ALICE], [&ALICE, &BOB]] {
-            let proof = share_key::prove(&owner, &key(2), &mut ChaCha20Rng::seed_from_u64(1));
-            let eighth = key(2).public().eighth();
-            let result = chain.run(|store| register(store, Caller::Account(BOB), eighth, &proof, 100));
-            assert_eq!(result, Err(Error::Invalid));
-        }
-        // The identity, whose private part everyone knows.
-        let proof = share_key::prove(&[&PROGRAM, &BOB], &key(2), &mut ChaCha20Rng::seed_from_u64(1));
-        let identity = core::array::from_fn(|i| u8::from(i == 0));
-        let result = chain.run(|store| register(store, Caller::Account(BOB), identity, &proof, 100));
-        assert_eq!(result, Err(Error::Invalid));
-
-        let program = Caller::Program(ALICE);
-        for result in [
-            chain.run(|store| add(store, program, 1)),
-            chain.run(|store| unbond(store, program, 0, 1)),
-            chain.run(|store| collect(store, program, 0)),
-        ] {
-            assert_eq!(result, Err(Error::Forbidden));
-        }
-    }
-
-    #[test]
-    fn a_bond_comes_back_after_a_while() {
-        let mut chain = Chain::new();
-        let alice = Caller::Account(ALICE);
-        chain.register(ALICE, &key(1), 250).unwrap();
-        chain.run(|store| add(store, alice, 50)).unwrap();
-        assert_eq!(chain.run(|store| add(store, alice, 0)), Err(Error::Invalid));
-        assert_eq!(chain.run(|store| add(store, alice, u128::MAX)), Err(Error::Invalid));
-        assert_eq!(chain.run(|store| collect(store, alice, 0)), Err(Error::NotFound));
-
-        for amount in [0, 301] {
-            assert_eq!(chain.run(|store| unbond(store, alice, 10, amount)), Err(Error::Bond));
-        }
-        assert_eq!(chain.run(|store| unbond(store, alice, 10, 300)), Ok(vec![]));
-        assert_eq!(chain.registration(&ALICE).stake(100), Ok(0));
-        assert_eq!(chain.run(|store| unbond(store, alice, 10, 1)), Err(Error::Exists));
-        assert_eq!(chain.run(|store| collect(store, alice, 59)), Err(Error::WrongState));
-        // A draw from a pool it was still in gave it a seat.
-        chain.seat(ALICE, 1);
-        let paid = chain.run(|store| collect(store, alice, 60));
-        assert_eq!(paid, Ok(vec![Payment::Out { to: ALICE, amount: 200 }]));
-        assert_eq!(chain.run(|store| collect(store, alice, 60)), Err(Error::NotFound));
-        assert_eq!(chain.run(|store| unbond(store, alice, 60, 1)), Err(Error::Bond));
-    }
-
-    #[test]
-    fn seats_keep_their_bond() {
-        let mut chain = Chain::new();
-        chain.register(ALICE, &key(1), 350).unwrap();
-        for (seats, stake) in [(0, 350), (1, 250), (3, 50), (4, 0)] {
-            chain.seat(ALICE, seats);
-            assert_eq!(chain.registration(&ALICE).stake(100), Ok(stake));
-            let alice = Caller::Account(ALICE);
-            assert_eq!(chain.run(|store| unbond(store, alice, 0, stake + 1)), Err(Error::Bond));
-        }
-    }
-}
+mod tests;
