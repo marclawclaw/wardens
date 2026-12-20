@@ -422,6 +422,10 @@ of the account.
   has to win that race every time, and answering costs less, unless it has lost its shares.
 - **Whoever sees a challenge before it is in a block can send it first** and take the reward.
 
+- **A warden that misses its first invitation to the group waits for the next group.** Logos Chat does not invite a member
+  twice, and cannot remove one. The warden makes a group itself when its turn comes, five minutes per seat, and the others
+  move there. Until then it misses batches, whose shares it asks for later, and it still answers summonses on LEZ.
+
 - **A dealer can withdraw to influence `P`.** In a Pedersen DKG, the last dealer to speak sees the others' commitments
   and can choose between dealing and not, so it picks among a few public keys. It learns nothing about the secret, and
   `P` is not used as randomness. A commit round before the deals would close it, at the cost of one more message each.

@@ -224,8 +224,8 @@ fn a_retired_secret_is_let_go() {
 fn wardens_that_give_nothing_lose_their_seats() {
     let (mut world, secrets) = World::holding();
     let event = world.raise(secrets[0], RELEASE, None);
-    for index in 2..6 {
-        world.wardens[index].node = None;
+    for warden in &mut world.wardens[2..6] {
+        warden.node = None;
     }
     let lost = |world: &World| {
         let cohort = world.cohort(0);
