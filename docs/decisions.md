@@ -141,6 +141,12 @@ hand out. Each seat may put forward its own anchor, so a bad one does not block 
 After a failed run the secrets stay with their cohort, which starts another run. **Nothing is slashed yet**: the program
 records the seats at fault.
 
+### A program's signature is not a call from it
+
+A program's id on LEZ is an account, and whoever deployed the program may hold that account's key. If the program took
+an id alone as the caller, the deployer of an extension's program could sign requests and events in its name. So every
+caller is marked as an account that signed or a program that sent the message, and one never stands for the other.
+
 ### An extension's id is its hash
 
 Nobody can change an extension that secrets depend on, or register another's id first.

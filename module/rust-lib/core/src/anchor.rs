@@ -10,7 +10,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use wardens_threshold::{evidence, Ephemeral, Opening, Operation, Params, Point, Scope, Seat, SecretId};
 
 use crate::hash::hash;
-use crate::program::{Config, Error, Head, Secret, State};
+use crate::program::{Caller, Config, Error, Head, Secret, State};
 use crate::store::{Record, Store};
 use crate::transcript::{Anchor, Bytes32, Dealt, Header, Layout, Leaf, Piece, Transcript};
 use crate::AccountId;
@@ -105,15 +105,9 @@ pub fn scope(config: &Config, cohort: u64, run: u64) -> Scope {
 }
 
 /// A warden starts a run over secrets assigned to its cohort. One run at a time.
-pub fn start_run(
-    store: &mut Store,
-    caller: AccountId,
-    now: u64,
-    cohort: u64,
-    secrets: &[SecretId],
-) -> Result<u64, Error> {
+pub fn start_run(store: &mut Store, caller: Caller, now: u64, cohort: u64, secrets: &[SecretId]) -> Result<u64, Error> {
     let mut record: Cohort = store.get(&cohort)?;
-    record.seat(&caller)?;
+    record.seat(&caller.account()?)?;
     if record.busy {
         return Err(Error::WrongState);
     }
@@ -138,14 +132,14 @@ pub fn start_run(
 /// run's.
 pub fn accept(
     store: &mut Store,
-    caller: AccountId,
+    caller: Caller,
     now: u64,
     cohort: u64,
     run: u64,
     anchor: &Anchor,
 ) -> Result<(), Error> {
     let config = store.get::<Head>(&())?.config;
-    let seat = store.get::<Cohort>(&cohort)?.seat(&caller)?;
+    let seat = store.get::<Cohort>(&cohort)?.seat(&caller.account()?)?;
     let mut record: Run = store.get(&(cohort, run))?;
     if !matches!(record.stage, Stage::Dealing { .. }) {
         return Err(Error::WrongState);

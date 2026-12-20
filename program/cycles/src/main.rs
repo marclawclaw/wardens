@@ -4,7 +4,7 @@ use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
 use risc0_zkvm::{default_executor, ExecutorEnv};
 use wardens_core::anchor::{self, Challenge, Cohort, Run, Stage, Warden, MAX_BATCH};
-use wardens_core::program::{Config, Head};
+use wardens_core::program::{Caller, Config, Head};
 use wardens_core::store::{key, Key};
 use wardens_core::transcript::{Leaf, Transcript};
 use wardens_core::{draw, pool, pool::Pool};
@@ -23,7 +23,7 @@ fn anchored(params: Params, rng: &mut ChaCha20Rng) -> (Vec<(Key, Option<Vec<u8>>
         params,
         margin: 150,
         seat_bond: 1,
-        beacon_source: [2; 32],
+        beacon_source: Caller::Account([2; 32]),
         beacon_margin: 0,
         quorum: params.t() as u16,
         run_time: 1,
