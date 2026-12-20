@@ -31,11 +31,12 @@ use wardens_core::message::{Instruction, Message, Outcome};
 use wardens_core::pool::{self, Pool, Proof};
 use wardens_core::program::{
     Action, Beacon, Caller, Capacities, Config, Error, EventType, Extension, Head, Request, Secret, State,
+    MAX_CLOCK_SKEW,
 };
 use wardens_core::store;
 use wardens_core::summons::{self, Answer, Summons, SummonsId, MAX_ASKED};
 use wardens_core::tokens::Asset;
-use wardens_core::transcript::{Leaf, Transcript};
+use wardens_core::transcript::{Leaf, SignedDeal, Transcript};
 use wardens_core::{draw, formation};
 use wardens_threshold::{
     dkg, possession, share_key, EncryptionSecret, KeyPackage, Params, Qualified, Recipients, Round, Seat, SecretId,
@@ -43,8 +44,9 @@ use wardens_threshold::{
 
 const CHALLENGE_TIME: u64 = 20_000;
 const BEACON_MARGIN: u64 = 1_000;
-const DRAW_TIME: u64 = 20_000;
-const UNBONDING_TIME: u64 = 21_000;
+/// Past the two minutes that a draw waits in any case.
+const DRAW_TIME: u64 = 300_000;
+const UNBONDING_TIME: u64 = DRAW_TIME + 1;
 const ANSWER_TIME: u64 = 15_000;
 const SEAT_BOND: u128 = 1_000_000;
 const FINE: u128 = 1_000;
@@ -111,6 +113,7 @@ async fn main() -> Result<()> {
         quorum,
         run_time: 600_000,
         challenge_time: CHALLENGE_TIME,
+        generation_time: 7_200_000,
     };
     let wrong = Config { program: [0; 32], ..config.clone() };
     client.refused("a configuration for another program", payer, Instruction::Initialize(wrong)).await?;
@@ -129,7 +132,7 @@ async fn main() -> Result<()> {
     let (wardens, seats, secrets) = (vec![], vec![], vec![]);
     let (cohort, beacons, transcript) = (0, 0, None);
     let mut smoke = Smoke { client, config, payer, extension, wardens, cohort, seats, secrets, beacons, transcript };
-    smoke.bonds().await?;
+    let unbonded = smoke.bonds().await?;
     smoke.register(n + SPARE).await?;
     smoke.form(n > smoke.config.ready_quorum).await?;
     smoke.request(batch).await?;
@@ -139,6 +142,7 @@ async fn main() -> Result<()> {
     smoke.wrong_share().await?;
     smoke.move_on().await?;
     smoke.wrong_key().await?;
+    smoke.collect(unbonded).await?;
     smoke.check_escrow().await?;
     smoke.client.report();
     Ok(())
@@ -191,8 +195,8 @@ impl Smoke {
         Ok(())
     }
 
-    /// The payer registers as a warden, adds to its bond, and takes it back.
-    async fn bonds(&mut self) -> Result<()> {
+    /// The payer registers as a warden, adds to its bond, and asks for it back. Returns when it did.
+    async fn bonds(&mut self) -> Result<u64> {
         let (payer, least) = (self.payer, self.config.least_stake());
         self.join(payer, least).await?;
         ensure!(self.client.escrowed(&self.config.asset).await? == least, "the bond is not in escrow");
@@ -203,10 +207,16 @@ impl Smoke {
         ensure!(self.pool().await?.vacant() == Some(0), "still in the pool");
         let early = self.client.dry_run(Caller::Account(*payer.value()), &Instruction::CollectBond).await;
         ensure!(matches!(early, Err(Error::WrongState)), "a bond collected early");
-        wait(UNBONDING_TIME).await;
-        self.client.send("collect the bond", payer, Instruction::CollectBond).await?;
-        ensure!(self.client.escrowed(&self.config.asset).await? == 0, "the bond is still in escrow");
-        println!("bonds go in and out");
+        now_ms()
+    }
+
+    async fn collect(&mut self, unbonded: u64) -> Result<()> {
+        wait((unbonded + UNBONDING_TIME + client::LAG).saturating_sub(now_ms()?)).await;
+        let before = self.client.escrowed(&self.config.asset).await?;
+        self.client.send("collect the bond", self.payer, Instruction::CollectBond).await?;
+        let paid = before - self.client.escrowed(&self.config.asset).await?;
+        ensure!(paid == self.config.least_stake() + 500, "{paid} came back");
+        println!("a bond comes back");
         Ok(())
     }
 
@@ -223,7 +233,7 @@ impl Smoke {
 
     /// A beacon value whose entropy is younger than anything before.
     async fn beacon(&mut self) -> Result<u64> {
-        wait(BEACON_MARGIN + 1).await;
+        wait(BEACON_MARGIN + MAX_CLOCK_SKEW + 1).await;
         let post = Instruction::PostBeacon { entropy: rand::random(), made_at: now_ms()? - client::LAG };
         self.client.send("post beacon", self.payer, post).await?;
         self.beacons += 1;
@@ -325,7 +335,13 @@ impl Smoke {
         let mut deals = self.config.params.seats().map(deal).collect::<Result<Vec<_>>>()?;
         tamper(&mut deals);
         let qualified = dkg::qualify(&round, &deals, &[]).map_err(threshold)?;
-        let transcript = Transcript::new(self.config.params, self.secrets.len(), &qualified).ok_or(anyhow!("deals"))?;
+        let sign = |deal: wardens_threshold::Deal| {
+            let key = &self.seats[usize::from(deal.dealer) - 1].1;
+            SignedDeal::new(&scope, &self.secrets, deal, key, &mut OsRng)
+        };
+        let signed = deals.into_iter().map(sign).collect::<Option<Vec<_>>>().ok_or(anyhow!("not a DKG's deals"))?;
+        let transcript = Transcript::new(self.config.params, self.secrets.len(), &qualified, &signed);
+        let transcript = transcript.ok_or(anyhow!("deals"))?;
         Ok(Generated { run, round, qualified, transcript })
     }
 
@@ -343,7 +359,9 @@ impl Smoke {
 
     fn find_fault(&self, run: u64, transcript: &Transcript) -> Result<Option<Challenge>> {
         let scope = anchor::scope(&self.config, self.cohort, run);
-        anchor::find_fault(&scope, &self.secrets, &transcript.anchor(), transcript).map_err(|e| anyhow!("{e:?}"))
+        let share_keys: Vec<_> = self.seats.iter().map(|(_, key)| *key.public().as_bytes()).collect();
+        anchor::find_fault(&scope, &self.secrets, &share_keys, &transcript.anchor(), transcript)
+            .map_err(|e| anyhow!("{e:?}"))
     }
 
     async fn wrong_key(&mut self) -> Result<()> {

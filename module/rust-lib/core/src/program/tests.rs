@@ -151,15 +151,17 @@ fn the_beacon_must_be_the_first_made_after_the_request() {
     assert_eq!(chain.assign(&id, 0, &snapshot), Err(Error::NotFound));
     // Posted after the request, but the source's clock could put it before.
     chain.now += 3 * HOUR;
-    for (number, made_at) in [requested - HOUR, requested + 1, requested + 2 * HOUR].into_iter().enumerate() {
+    for (number, made_at) in
+        [requested - HOUR, requested + 1, requested + 2 * HOUR + MAX_CLOCK_SKEW].into_iter().enumerate()
+    {
         chain.beacon(number as u8, made_at).unwrap();
         assert_eq!(chain.assign(&id, number as u64, &snapshot), Err(Error::WrongBeacon));
     }
-    chain.beacon(3, requested + 2 * HOUR + 1).unwrap();
+    chain.beacon(3, requested + 2 * HOUR + MAX_CLOCK_SKEW + 1).unwrap();
     chain.beacon(4, requested + 3 * HOUR).unwrap();
     assert_eq!(chain.assign(&id, 4, &snapshot), Err(Error::WrongBeacon));
     let cohort = chain.assign(&id, 3, &snapshot).unwrap().unwrap();
-    assert_eq!(chain.read::<Secret>(&id).state, State::Assigned { cohort });
+    assert_eq!(chain.read::<Secret>(&id).state, State::Assigned { cohort, since: chain.now, run: None });
     assert_eq!(chain.assign(&id, 3, &snapshot), Err(Error::WrongState));
 }
 
@@ -264,7 +266,7 @@ fn the_program_starts_once_with_a_sound_configuration() {
         Config { fee: MILLION + 1, ..config.clone() },
         Config { reward: 101, ..config.clone() },
         Config { draw_time: config.unbonding_time, ..config.clone() },
-        Config { draw_time: config.beacon_margin - 1, ..config.clone() },
+        Config { draw_time: config.beacon_margin + MAX_CLOCK_SKEW, ..config.clone() },
         Config { seat_bond: config.seat_bond + 1, ..config },
     ];
     for config in wrong {
@@ -314,46 +316,140 @@ fn a_part_is_rounded_down_and_never_overflows() {
     assert_eq!(part(u128::MAX, 100), u128::MAX);
 }
 
+fn run_record(stage: Stage) -> Run {
+    Run { starter: 1, secrets: vec![], stage }
+}
+
+impl Chain {
+    fn reassign(&mut self, id: &SecretId) -> Result<(), Error> {
+        let now = self.now;
+        self.run(|store| reassign(store, now, id))
+    }
+
+    /// Secrets assigned to the only cohort, and what they left it.
+    fn assigned(&mut self, values: &[u128]) -> Vec<SecretId> {
+        let snapshot = self.capacities();
+        let ids: Vec<_> = values.iter().map(|&value| self.request(value).unwrap()).collect();
+        self.now += 5 * HOUR;
+        let beacon = self.beacon(1, self.now).unwrap();
+        ids.iter().for_each(|id| assert!(self.assign(id, beacon, &snapshot).unwrap().is_some()));
+        ids
+    }
+
+    fn change_cohort(&mut self, f: impl Fn(&mut Cohort)) {
+        let mut cohort: Cohort = self.read(&0);
+        f(&mut cohort);
+        self.write(&0, &cohort);
+    }
+
+    /// Has a run of the cohort's try to make a secret.
+    fn tried(&mut self, id: &SecretId, stage: Stage) {
+        let mut secret: Secret = self.read(id);
+        let State::Assigned { run, .. } = &mut secret.state else { unreachable!() };
+        *run = Some(7);
+        self.write(id, &secret);
+        self.write(&(0, 7), &run_record(stage));
+    }
+
+    fn waits(&self, id: &SecretId) {
+        let waiting = State::Pending { since: self.now, capacities: self.capacities().digest() };
+        assert_eq!(self.read::<Secret>(id).state, waiting);
+    }
+}
+
 /// A cohort that closes takes no more secrets, and the ones it never made go elsewhere.
 #[test]
 fn a_closed_cohort_gives_back_what_it_did_not_make() {
     let mut chain = chain_with(1000);
     chain.cohorts(1);
     let snapshot = chain.capacities();
-    let ids = [chain.request(10).unwrap(), chain.request(20).unwrap()];
-    chain.now += 5 * HOUR;
-    let beacon = chain.beacon(1, chain.now).unwrap();
-    assert_eq!(chain.assign(&ids[0], beacon, &snapshot), Ok(Some(0)));
-    let reassign = |chain: &mut Chain, id: &SecretId| {
-        let now = chain.now;
-        chain.run(|store| reassign(store, now, id))
-    };
-    assert_eq!(reassign(&mut chain, &ids[0]), Err(Error::WrongState), "the cohort is open");
-    let mut cohort: Cohort = chain.read(&0);
-    (cohort.phase, cohort.busy) = (Phase::Closed, true);
-    chain.write(&0, &cohort);
+    let ids = chain.assigned(&[10, 20]);
+    let late = chain.request(30).unwrap();
+    assert_eq!(chain.reassign(&ids[0]), Err(Error::WrongState), "the cohort is open, and has time");
+    assert_eq!(chain.run(|store| retire_cohort(store, 0)), Err(Error::WrongState));
+    chain.change_cohort(|cohort| cohort.phase = Phase::Closed);
+    assert_eq!(chain.reassign(&late), Err(Error::WrongState), "it is with no cohort");
 
-    let mut other = chain.clone();
-    other.write(&0, &Cohort { busy: false, ..cohort.clone() });
-    reassign(&mut other, &ids[0]).unwrap();
-    assert_eq!(other.capacities(), Capacities::default());
+    let mut retired = chain.clone();
+    retired.run(|store| retire_cohort(store, 0)).unwrap();
+    assert_eq!(retired.capacities(), Capacities::default());
+
+    for stage in [Stage::Dealing { since: 0 }, Stage::Active { anchor: anchor() }] {
+        chain.tried(&ids[0], stage);
+        assert_eq!(chain.reassign(&ids[0]), Err(Error::WrongState), "the last run may make it");
+    }
+    chain.tried(&ids[0], Stage::Failed { guilty: vec![] });
+    chain.reassign(&ids[0]).unwrap();
+    assert_eq!(chain.capacities(), Capacities::default());
+    chain.waits(&ids[0]);
+    chain.reassign(&ids[1]).unwrap();
+    chain.waits(&ids[1]);
 
     // Drawn, but closed since.
-    assert_eq!(chain.assign(&ids[1], beacon, &snapshot), Ok(None));
-    assert_eq!(chain.capacities(), Capacities::default());
-    assert_eq!(reassign(&mut chain, &ids[1]), Err(Error::WrongState), "it is with no cohort");
-    assert_eq!(reassign(&mut chain, &ids[0]), Err(Error::WrongState), "the last run may make it");
-    cohort.busy = false;
-    chain.write(&0, &cohort);
-    reassign(&mut chain, &ids[0]).unwrap();
-    let waiting = State::Pending { since: chain.now, capacities: Capacities::default().digest() };
-    assert!(ids.iter().all(|id| chain.read::<Secret>(id).state == waiting));
-
+    let mut chain = chain_with(1000);
     chain.cohorts(1);
-    let snapshot = chain.capacities();
-    assert_eq!(chain.assign(&ids[0], beacon, &Capacities::default()), Err(Error::WrongBeacon), "by a new beacon");
     let id = chain.request(10).unwrap();
+    chain.change_cohort(|cohort| cohort.phase = Phase::Closed);
     chain.now += 5 * HOUR;
-    let beacon = chain.beacon(2, chain.now).unwrap();
-    assert_eq!(chain.assign(&id, beacon, &snapshot), Ok(Some(1)));
+    let beacon = chain.beacon(1, chain.now).unwrap();
+    assert!(!chain.read::<Head>(&()).short);
+    assert_eq!(chain.assign(&id, beacon, &snapshot), Ok(None));
+    assert!(chain.read::<Head>(&()).short);
+    assert_eq!(chain.capacities(), Capacities::default());
+    chain.waits(&id);
+    assert_eq!(chain.assign(&id, beacon, &Capacities::default()), Err(Error::WrongBeacon), "by a new beacon");
+}
+
+fn anchor() -> crate::transcript::Anchor {
+    crate::transcript::Anchor { dealers: vec![], keys: vec![], transcript: [0; 32], shares: [0; 32] }
+}
+
+/// Wardens that refuse every run cannot hold on to a secret.
+#[test]
+fn a_cohort_that_makes_nothing_closes() {
+    let mut chain = chain_with(1000);
+    chain.cohorts(1);
+    let ids = chain.assigned(&[700, 1400]);
+    let left = chain.capacities().0[0].free;
+    chain.tried(&ids[0], Stage::Failed { guilty: vec![] });
+    chain.now += 72 * HOUR - 1;
+    assert_eq!(chain.reassign(&ids[0]), Err(Error::WrongState));
+    chain.now += 1;
+    let mut busy = chain.clone();
+    chain.reassign(&ids[0]).unwrap();
+    assert_eq!(chain.read::<Cohort>(&0).phase, Phase::Closed);
+    assert_eq!(chain.capacities(), Capacities::default());
+    chain.waits(&ids[0]);
+
+    // One that made others meanwhile had too much to do: it goes on, with the room the secret took.
+    let made = busy.now - 72 * HOUR + 1;
+    busy.change_cohort(|cohort| cohort.made = made);
+    busy.reassign(&ids[0]).unwrap();
+    assert_eq!(busy.read::<Cohort>(&0).phase, Phase::Open);
+    let reservation = busy.read::<Secret>(&ids[0]).reservation;
+    assert_eq!(busy.capacities().0, vec![Capacity { cohort: 0, free: left + reservation }]);
+    busy.waits(&ids[0]);
+}
+
+/// Full cohorts cost an assignment nothing but a look at the list.
+#[test]
+fn an_assignment_does_not_load_full_cohorts() {
+    let mut chain = chain_with(1000);
+    chain.cohorts(20);
+    let full = chain.capacities().0.iter().map(|capacity| Capacity { free: 1, ..*capacity }).collect();
+    chain.write(&(), &Capacities(full));
+    let snapshot = chain.capacities();
+    let id = chain.request(7_333).unwrap();
+    chain.now += 5 * HOUR;
+    let beacon = chain.beacon(1, chain.now).unwrap();
+    let mut loaded = 0;
+    let now = chain.now;
+    chain
+        .run(|store| {
+            let result = assign(store, now, &id, beacon, &snapshot);
+            loaded = store.loaded().keys().filter(|key| key[0] == Cohort::TAG).count();
+            result
+        })
+        .unwrap();
+    assert_eq!(loaded, 0);
 }

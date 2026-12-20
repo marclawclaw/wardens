@@ -5,6 +5,7 @@
 use borsh::{BorshDeserialize, BorshSerialize};
 use wardens_threshold::{share_key, Point, Schnorr};
 
+use crate::formation::check_unfrozen;
 use crate::pool::{Leaf, Node, Pool, Proof};
 use crate::program::{Caller, Config, Error, Head};
 use crate::store::{Payment, Record, Store};
@@ -73,7 +74,17 @@ impl Registration {
 
     /// The warden was away when it was needed. Returns the fine it pays.
     pub(crate) fn leave(&mut self, config: &Config) -> u128 {
-        let fine = config.fine.min(self.bond);
+        self.leave_with(config, 0)
+    }
+
+    /// The same while a draw may count on the warden: the fine leaves it a seat's bond.
+    pub(crate) fn leave_before_draw(&mut self, config: &Config) -> u128 {
+        let unbonding = self.unbonding.map_or(0, |unbonding| unbonding.amount);
+        self.leave_with(config, config.seat_bond.saturating_add(unbonding))
+    }
+
+    fn leave_with(&mut self, config: &Config, untouched: u128) -> u128 {
+        let fine = config.fine.min(self.bond.saturating_sub(untouched));
         self.bond -= fine;
         self.away = true;
         fine
@@ -121,6 +132,7 @@ pub(crate) fn place(
 pub fn register(
     store: &mut Store,
     caller: Caller,
+    now: u64,
     key: [u8; 32],
     possession: &Schnorr,
     bond: u128,
@@ -128,6 +140,7 @@ pub fn register(
 ) -> Result<(), Error> {
     let account = caller.account()?;
     let config = store.get::<Head>(&())?.config;
+    check_unfrozen(store, &config, now)?;
     if bond < config.least_stake() {
         return Err(Error::Bond);
     }
@@ -151,11 +164,13 @@ pub fn register(
 fn update<T>(
     store: &mut Store,
     caller: Caller,
+    now: u64,
     proof: &Proof,
     change: impl FnOnce(&Config, &mut Registration) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let account = caller.account()?;
     let config = store.get::<Head>(&())?.config;
+    check_unfrozen(store, &config, now)?;
     let mut registration: Registration = store.get(&account)?;
     let result = change(&config, &mut registration)?;
     place(store, &config, &account, &mut registration, proof)?;
@@ -163,9 +178,9 @@ fn update<T>(
     Ok(result)
 }
 
-pub fn add(store: &mut Store, caller: Caller, amount: u128, proof: &Proof) -> Result<(), Error> {
+pub fn add(store: &mut Store, caller: Caller, now: u64, amount: u128, proof: &Proof) -> Result<(), Error> {
     let from = caller.account()?;
-    update(store, caller, proof, |_, registration| {
+    update(store, caller, now, proof, |_, registration| {
         if amount == 0 {
             return Err(Error::Invalid);
         }
@@ -179,7 +194,7 @@ pub fn add(store: &mut Store, caller: Caller, amount: u128, proof: &Proof) -> Re
 /// A warden asks for some of its bond back. It leaves the pool at once, but stays here until every draw from a pool it
 /// was already in is made: who could take it at once could avoid a draw it has seen the beacon of.
 pub fn unbond(store: &mut Store, caller: Caller, now: u64, amount: u128, proof: &Proof) -> Result<(), Error> {
-    update(store, caller, proof, |config, registration| {
+    update(store, caller, now, proof, |config, registration| {
         if registration.unbonding.is_some() {
             return Err(Error::Exists);
         }
@@ -192,8 +207,8 @@ pub fn unbond(store: &mut Store, caller: Caller, now: u64, amount: u128, proof: 
 }
 
 /// A warden that was away is back.
-pub fn rejoin(store: &mut Store, caller: Caller, proof: &Proof) -> Result<(), Error> {
-    update(store, caller, proof, |_, registration| {
+pub fn rejoin(store: &mut Store, caller: Caller, now: u64, proof: &Proof) -> Result<(), Error> {
+    update(store, caller, now, proof, |_, registration| {
         if !registration.away {
             return Err(Error::WrongState);
         }
@@ -205,6 +220,8 @@ pub fn rejoin(store: &mut Store, caller: Caller, proof: &Proof) -> Result<(), Er
 /// Pays out what a warden asked for, less what a seat or a fine took since. The pool already does without it.
 pub fn collect(store: &mut Store, caller: Caller, now: u64) -> Result<(), Error> {
     let account = caller.account()?;
+    let config = store.get::<Head>(&())?.config;
+    check_unfrozen(store, &config, now)?;
     let mut registration: Registration = store.get(&account)?;
     let unbonding = registration.unbonding.take().ok_or(Error::NotFound)?;
     if now < unbonding.ready {

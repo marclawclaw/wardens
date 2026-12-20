@@ -9,6 +9,10 @@
 //!
 //! One at a time, because a draw counts on bonds that are in the pool, and the pool changes to match the new seats only
 //! in the last step.
+//!
+//! From when the draw may be posted until the end, no registration and no place in the pool changes: see
+//! [`check_unfrozen`]. Steps 2 and 4 need those of every warden drawn as they are, so one that does not like the draw
+//! could otherwise keep changing its own until the draw is too late.
 use alloc::vec::Vec;
 
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -52,10 +56,26 @@ impl Record for Ready {
     type Id = (u64, Seat);
 }
 
-/// Anyone starts a draw, when the cohorts together have less room than [`Config::capacity_target`]. One that nobody
+/// Whether registrations may change now. They may not while a formation needs them as they are.
+pub(crate) fn check_unfrozen(store: &Store, config: &Config, now: u64) -> Result<(), Error> {
+    let frozen = match store.get::<Formation>(&())? {
+        Formation::None => false,
+        Formation::Waiting { since, .. } => {
+            (since.saturating_add(config.beacon_margin)..since.saturating_add(config.draw_time)).contains(&now)
+        }
+        Formation::Gathering { .. } => true,
+    };
+    if frozen {
+        return Err(Error::Frozen);
+    }
+    Ok(())
+}
+
+/// Anyone starts a draw, when the cohorts together have less room than [`Config::capacity_target`], or when a secret found
+/// none with enough. One that nobody
 /// could finish, because the pool is too small or no beacon value came, can be started over.
 pub fn start_draw(store: &mut Store, now: u64) -> Result<(), Error> {
-    let config = store.get::<Head>(&())?.config;
+    let Head { config, short, .. } = store.get(&())?;
     match store.get::<Formation>(&())? {
         Formation::None => {}
         Formation::Waiting { since, .. } if now >= since.saturating_add(config.draw_time) => {}
@@ -65,7 +85,7 @@ pub fn start_draw(store: &mut Store, now: u64) -> Result<(), Error> {
     if capacities.0.len() >= MAX_COHORTS {
         return Err(Error::Full);
     }
-    if capacities.0.iter().map(|capacity| capacity.free).sum::<u128>() >= config.capacity_target {
+    if !short && capacities.0.iter().map(|capacity| capacity.free).sum::<u128>() >= config.capacity_target {
         return Err(Error::WrongState);
     }
     let pool = store.get::<PoolRoot>(&())?.0;
@@ -92,7 +112,7 @@ pub fn post_draw(store: &mut Store, now: u64, beacon: u64, proofs: &[Proof]) -> 
     let mut seats = Vec::with_capacity(drawn.len());
     for account in drawn {
         let mut registration: Registration = store.get(&account)?;
-        // The pool had no warden without it, and `unbonding_time` keeps it there until the draw is over.
+        // The pool had no warden without it, and nothing takes it before the draw is over: not `unbonding_time`, and no fine.
         registration.bond = registration.bond.checked_sub(config.seat_bond).ok_or(Error::Bond)?;
         store.put(&account, &registration)?;
         seats.push(Warden {
@@ -100,10 +120,11 @@ pub fn post_draw(store: &mut Store, now: u64, beacon: u64, proofs: &[Proof]) -> 
             share_key: registration.share_key,
             bond: config.seat_bond,
             standing: Standing::Seated,
+            stalled: false,
         });
     }
     let phase = Phase::Gathering { since: now };
-    store.create(&cohort, &Cohort { seats, pool, beacon, phase, held: 0, runs: 0, busy: false })?;
+    store.create(&cohort, &Cohort { seats, pool, beacon, phase, held: 0, runs: 0, busy: false, made: now })?;
     store.put(&(), &Formation::Gathering { cohort })?;
     head.cohorts += 1;
     store.put(&(), &head)?;
@@ -170,7 +191,9 @@ pub fn form(store: &mut Store, now: u64, proofs: &[Proof]) -> Result<bool, Error
         let mut capacities: Capacities = store.get(&())?;
         capacities.0.push(Capacity { cohort, free: config.seat_bond });
         store.put(&(), &capacities)?;
+        head.short = false;
     }
+    record.made = now;
     record.phase = if formed { Phase::Open } else { Phase::Void };
     store.put(&cohort, &record)?;
     store.put(&(), &Formation::None)?;

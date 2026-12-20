@@ -7,7 +7,7 @@ use wardens_core::anchor::{self, Challenge, Run, Stage, MAX_BATCH};
 use wardens_core::cohort::{Cohort, Phase, Standing, Warden};
 use wardens_core::program::{Caller, Config, Head};
 use wardens_core::store::{key, Key};
-use wardens_core::transcript::{Leaf, Transcript};
+use wardens_core::transcript::{Leaf, SignedDeal, Transcript};
 use wardens_core::{draw, pool, pool::Pool};
 use wardens_cycles_methods::CYCLES_ELF;
 use wardens_threshold::derive::Derivation;
@@ -40,6 +40,7 @@ fn anchored(params: Params, rng: &mut ChaCha20Rng) -> (Vec<(Key, Option<Vec<u8>>
         quorum: params.t() as u16,
         run_time: 1,
         challenge_time: 1,
+        generation_time: 1,
     };
     let keys: Vec<_> = params.seats().map(|_| EncryptionSecret::random(rng)).collect();
     let warden = |(seat, key): (u16, &EncryptionSecret)| Warden {
@@ -47,6 +48,7 @@ fn anchored(params: Params, rng: &mut ChaCha20Rng) -> (Vec<(Key, Option<Vec<u8>>
         share_key: *key.public().as_bytes(),
         bond: 1,
         standing: Standing::Seated,
+        stalled: false,
     };
     let seats = params.seats().zip(&keys).map(warden).collect();
     let secrets: Vec<_> = (0..MAX_BATCH).map(|i| [i as u8; 32]).collect();
@@ -54,16 +56,21 @@ fn anchored(params: Params, rng: &mut ChaCha20Rng) -> (Vec<(Key, Option<Vec<u8>>
     let round = Round::new(anchor::scope(&config, 0, 0), secrets.clone(), recipients).unwrap();
     let deals: Vec<_> = params.seats().map(|seat| dkg::deal(&round, seat, rng).unwrap()).collect();
     let qualified = dkg::qualify(&round, &deals, &[]).unwrap();
-    let transcript = Transcript::new(params, MAX_BATCH, &qualified).unwrap();
+    let sign = |deal: &wardens_threshold::Deal| {
+        let key = &keys[usize::from(deal.dealer) - 1];
+        SignedDeal::new(&anchor::scope(&config, 0, 0), &secrets, deal.clone(), key, rng).unwrap()
+    };
+    let signed: Vec<_> = deals.iter().map(sign).collect();
+    let transcript = Transcript::new(params, MAX_BATCH, &qualified, &signed).unwrap();
 
     let stage = Stage::Anchored { since: 0, anchor: transcript.anchor(), accepted: params.seats().collect() };
     let (pool, phase) = (pool::Node::empty(), Phase::Open);
-    let cohort = Cohort { seats, pool, beacon: 0, phase, held: 0, runs: 1, busy: true };
-    let head = Head { config, beacons: 0, requests: 0, cohorts: 1, kept: 0 };
+    let cohort = Cohort { seats, pool, beacon: 0, phase, held: 0, runs: 1, busy: true, made: 0 };
+    let head = Head { config, beacons: 0, requests: 0, cohorts: 1, kept: 0, short: false };
     let records = vec![
         (key::<Head>(&()), Some(borsh::to_vec(&head).unwrap())),
         (key::<Cohort>(&0), Some(borsh::to_vec(&cohort).unwrap())),
-        (key::<Run>(&(0, 0)), Some(borsh::to_vec(&Run { secrets, stage }).unwrap())),
+        (key::<Run>(&(0, 0)), Some(borsh::to_vec(&Run { starter: 1, secrets: secrets.clone(), stage }).unwrap())),
     ];
 
     let piece = |leaf| transcript.piece(leaf).unwrap();
@@ -75,6 +82,10 @@ fn anchored(params: Params, rng: &mut ChaCha20Rng) -> (Vec<(Key, Option<Vec<u8>>
         ("malformed leaf", Challenge::Malformed { leaf: Leaf::Dealt(0, 0), piece: dealt.clone() }),
         ("bad point", Challenge::Point { leaf: Leaf::Dealt(0, 0), piece: dealt.clone(), place: 0 }),
         ("ephemeral key not proven", Challenge::Ephemeral { dealer: 0, header: header.clone() }),
+        (
+            "deal not signed",
+            Challenge::Signature { secret: 0, dealer: 0, header: header.clone(), dealt: dealt.clone() },
+        ),
         ("constant term not proven", Challenge::Constant { secret: 0, dealer: 0, dealt: dealt.clone() }),
         ("wrong sum", Challenge::Sum { secret: 0, k: 0, dealt: all, sums: sums.clone() }),
         ("wrong `P`", Challenge::Key { secret: 0, sums: sums.clone() }),

@@ -12,6 +12,7 @@ use wardens_threshold::{possession, Point, Schnorr, Seat, SecretId};
 use crate::anchor::{Run, Stage};
 use crate::bond::{self, Registration};
 use crate::cohort::{Cohort, Phase, Standing};
+use crate::formation::{check_unfrozen, Formation};
 use crate::hash::hash;
 use crate::pool::Proof;
 use crate::program::{part, Caller, Config, Error, Head, Secret, State};
@@ -138,7 +139,7 @@ pub fn answer(
 }
 
 /// Anyone closes a summons that the warden did not answer in time. Its seat is lost. `proof` is for its place in the pool,
-/// which it leaves.
+/// which it leaves. There is no hurry, so this waits while registrations may not change.
 pub fn lose_seat(store: &mut Store, now: u64, id: &SummonsId, proof: &Proof) -> Result<(), Error> {
     let mut head: Head = store.get(&())?;
     let config = head.config.clone();
@@ -156,7 +157,11 @@ pub fn lose_seat(store: &mut Store, now: u64, id: &SummonsId, proof: &Proof) -> 
         cohort.lose(id.seat, &config)?;
         store.put(&id.cohort, &cohort)?;
         let mut registration: Registration = store.get(&warden.account)?;
-        let fine = registration.leave(&config);
+        check_unfrozen(store, &config, now)?;
+        let fine = match store.get(&())? {
+            Formation::Waiting { .. } => registration.leave_before_draw(&config),
+            _ => registration.leave(&config),
+        };
         bond::place(store, &config, &warden.account, &mut registration, proof)?;
         store.put(&warden.account, &registration)?;
         reward = part(fine, config.reward);

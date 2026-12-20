@@ -501,6 +501,7 @@ dependencies = [
  "curve25519-dalek",
  "rand",
  "rand_chacha",
+ "rand_core",
  "sha2",
  "wardens-threshold",
 ]

@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use borsh::{BorshDeserialize, BorshSerialize};
 use wardens_threshold::{Params, Point, SecretId};
 
+use crate::anchor::{Run, Stage};
 use crate::bond::PoolRoot;
 use crate::cohort::{Cohort, Phase};
 use crate::draw::point;
@@ -19,6 +20,9 @@ use crate::AccountId;
 
 /// Cohorts that can hold secrets at a time. Their capacities are one record, which every assignment reads.
 pub const MAX_COHORTS: usize = 256;
+/// How far a block's time may be past a message's `now`, in milliseconds. A program cannot read the time, so it makes the
+/// transaction valid only for blocks in `now..now + MAX_CLOCK_SKEW`.
+pub const MAX_CLOCK_SKEW: u64 = 120_000;
 /// Callers an extension lets request secrets, and event types it declares.
 pub const MAX_DECLARED: usize = 16;
 
@@ -40,6 +44,8 @@ pub enum Error {
     Full,
     /// The bond is too small, or not free.
     Bond,
+    /// A cohort is being drawn, and registrations do not change until that is over.
+    Frozen,
     /// The secret is past the state this instruction is for.
     WrongState,
     /// Not the first beacon value that came into being after the request.
@@ -88,8 +94,8 @@ pub struct Config {
     /// New cohorts are drawn while the cohorts together have less of their seats' bonds free than this, counting one seat
     /// for each.
     pub capacity_target: u128,
-    /// How long a draw may take from its start, the wait for the beacon included, in milliseconds. Shorter than
-    /// `unbonding_time`.
+    /// How long a draw may take from its start, the wait for the beacon included, in milliseconds. Longer than
+    /// `beacon_margin`, and shorter than `unbonding_time`.
     pub draw_time: u64,
     /// How long drawn wardens have to say that they are here, in milliseconds.
     pub ready_time: u64,
@@ -121,6 +127,9 @@ pub struct Config {
     pub run_time: u64,
     /// How long an anchor can be challenged, in milliseconds.
     pub challenge_time: u64,
+    /// How long a cohort has to start the run that makes a secret, from its assignment, in milliseconds. Long enough for a
+    /// few runs to fail.
+    pub generation_time: u64,
 }
 
 impl Config {
@@ -137,7 +146,8 @@ impl Config {
             && self.seat_bond.checked_add(self.fine).is_some()
             && (t..=n).contains(&self.quorum.into())
             && (n.min(t + 2).max(self.quorum.into())..=n).contains(&self.ready_quorum.into())
-            && (self.beacon_margin..self.unbonding_time).contains(&self.draw_time)
+            && self.beacon_margin.saturating_add(MAX_CLOCK_SKEW) < self.draw_time
+            && self.draw_time < self.unbonding_time
             && self.fee <= MILLION
             && self.reward <= 100
     }
@@ -160,6 +170,8 @@ pub struct Head {
     pub cohorts: u64,
     /// What the program keeps of fees, fines and bonds. Nothing spends it yet.
     pub kept: u128,
+    /// A secret found no cohort with room since the last one formed.
+    pub short: bool,
 }
 
 impl Head {
@@ -282,8 +294,8 @@ impl Record for Secret {
 pub enum State {
     /// Waiting for a beacon value. `capacities` is the digest of [`Capacities`] at `since`, which the assignment goes by.
     Pending { since: u64, capacities: [u8; 32] },
-    /// Reserved at a cohort, which has yet to generate it.
-    Assigned { cohort: u64 },
+    /// Reserved at a cohort `since` then, which has yet to generate it. `run` is the last that tried.
+    Assigned { cohort: u64, since: u64, run: Option<u64> },
     /// Held by the cohort since this run, in this position of its batch. `key` is `P`.
     Active { cohort: u64, run: u64, item: u16, key: [u8; 32] },
 }
@@ -293,7 +305,7 @@ pub fn initialize(store: &mut Store, config: Config) -> Result<(), Error> {
     if !config.sound() {
         return Err(Error::Invalid);
     }
-    store.create(&(), &Head { config, beacons: 0, requests: 0, cohorts: 0, kept: 0 })?;
+    store.create(&(), &Head { config, beacons: 0, requests: 0, cohorts: 0, kept: 0, short: false })?;
     store.create(&(), &Capacities::default())?;
     store.create(&(), &PoolRoot(Node::empty()))?;
     store.create(&(), &Formation::None)
@@ -340,9 +352,10 @@ pub fn post_beacon(
 }
 
 /// The beacon value `number`, if it is the first whose entropy cannot have existed at `since`. A source waits until its
-/// entropy is final, and anyone may have seen it by then, so the first value posted after `since` would not do.
+/// entropy is final, and anyone may have seen it by then, so the first value posted after `since` would not do. And
+/// `since` is what a message said the time was, which may be [`MAX_CLOCK_SKEW`] ago.
 pub(crate) fn first_beacon_after(store: &Store, config: &Config, number: u64, since: u64) -> Result<Beacon, Error> {
-    let after = since.saturating_add(config.beacon_margin);
+    let after = since.saturating_add(config.beacon_margin).saturating_add(MAX_CLOCK_SKEW);
     let beacon: Beacon = store.get(&number)?;
     let earlier = number.checked_sub(1).map(|earlier| store.get::<Beacon>(&earlier)).transpose()?;
     if beacon.made_at <= after || earlier.is_some_and(|earlier| earlier.made_at > after) {
@@ -404,8 +417,8 @@ pub fn request_secret(store: &mut Store, caller: Caller, now: u64, request: &Req
 ///   beacon is known.
 ///
 /// A cohort drawn that has filled up or closed since is left out and the draw goes on. Whoever wants to force that pays the
-/// fee for as much capacity, or a seat's bond. If no cohort has room, the secret waits as if requested now, and the result
-/// is `None`.
+/// fee for as much capacity, or loses enough seats to close the cohort. If no cohort has room, the secret waits as if
+/// requested now, and the result is `None`.
 pub fn assign(
     store: &mut Store,
     now: u64,
@@ -413,7 +426,7 @@ pub fn assign(
     beacon: u64,
     snapshot: &Capacities,
 ) -> Result<Option<u64>, Error> {
-    let head: Head = store.get(&())?;
+    let mut head: Head = store.get(&())?;
     let mut secret: Secret = store.get(id)?;
     let State::Pending { since, capacities } = secret.state else {
         return Err(Error::WrongState);
@@ -441,41 +454,81 @@ pub fn assign(
         });
         let drawn = candidates.remove(drawn.ok_or(Error::Corrupt)?);
         let Some(position) = current.0.iter().position(|capacity| capacity.cohort == drawn.cohort) else { continue };
+        // First what needs no other record: there can be many full cohorts.
+        if current.0[position].free < secret.reservation {
+            continue;
+        }
         if store.get::<Cohort>(&drawn.cohort)?.phase != Phase::Open {
             // Whatever closed it left it in the list, so as not to depend on a record that changes all the time.
             current.0.remove(position);
             continue;
         }
-        let cohort = &mut current.0[position];
-        if cohort.free >= secret.reservation {
-            cohort.free -= secret.reservation;
-            secret.state = State::Assigned { cohort: cohort.cohort };
-            store.put(&(), &current)?;
-            store.put(id, &secret)?;
-            return Ok(Some(drawn.cohort));
-        }
+        current.0[position].free -= secret.reservation;
+        secret.state = State::Assigned { cohort: drawn.cohort, since: now, run: None };
+        store.put(&(), &current)?;
+        store.put(id, &secret)?;
+        return Ok(Some(drawn.cohort));
     }
+    head.short = true;
+    store.put(&(), &head)?;
     store.put(&(), &current)?;
     secret.state = State::Pending { since: now, capacities: current.digest() };
     store.put(id, &secret)?;
     Ok(None)
 }
 
-/// Anyone has a secret that a closed cohort never generated wait for another, as if requested now.
+/// Anyone has a secret that its cohort did not make wait for another, as if requested now: if the cohort is closed, or if it
+/// let [`Config::generation_time`] pass.
+///
+/// A cohort that made no other secrets in that time either closes. One that did only had too much to do, which whoever
+/// requests many secrets can bring about.
 pub fn reassign(store: &mut Store, now: u64, id: &SecretId) -> Result<(), Error> {
+    let config = store.get::<Head>(&())?.config;
     let mut secret: Secret = store.get(id)?;
-    let State::Assigned { cohort } = secret.state else { return Err(Error::WrongState) };
-    let holder: Cohort = store.get(&cohort)?;
-    // Its last run may yet make the secret.
-    if holder.phase != Phase::Closed || holder.busy {
-        return Err(Error::WrongState);
+    let State::Assigned { cohort, since, run } = secret.state else { return Err(Error::WrongState) };
+    let mut holder: Cohort = store.get(&cohort)?;
+    if let Some(run) = run {
+        // It may yet make the secret.
+        if !matches!(store.get::<Run>(&(cohort, run))?.stage, Stage::Failed { .. }) {
+            return Err(Error::WrongState);
+        }
     }
-    // What room it had left does not count any more, for this secret's next draw or for starting another cohort's.
+    if holder.phase != Phase::Closed {
+        if now < since.saturating_add(config.generation_time) {
+            return Err(Error::WrongState);
+        }
+        if now >= holder.made.saturating_add(config.generation_time) {
+            holder.close();
+            store.put(&cohort, &holder)?;
+        }
+    }
+    let capacities = if holder.phase == Phase::Closed {
+        unlist(store, cohort)?
+    } else {
+        let mut capacities: Capacities = store.get(&())?;
+        let own = capacities.0.iter_mut().find(|capacity| capacity.cohort == cohort).ok_or(Error::Corrupt)?;
+        own.free = own.free.checked_add(secret.reservation).ok_or(Error::Corrupt)?;
+        store.put(&(), &capacities)?;
+        capacities
+    };
+    secret.state = State::Pending { since: now, capacities: capacities.digest() };
+    store.put(id, &secret)
+}
+
+/// What room a closed cohort had left does not count any more.
+fn unlist(store: &mut Store, cohort: u64) -> Result<Capacities, Error> {
     let mut capacities: Capacities = store.get(&())?;
     capacities.0.retain(|capacity| capacity.cohort != cohort);
     store.put(&(), &capacities)?;
-    secret.state = State::Pending { since: now, capacities: capacities.digest() };
-    store.put(id, &secret)
+    Ok(capacities)
+}
+
+/// Anyone takes a closed cohort off the list of capacities, where it keeps the place of another.
+pub fn retire_cohort(store: &mut Store, cohort: u64) -> Result<(), Error> {
+    if store.get::<Cohort>(&cohort)?.phase != Phase::Closed {
+        return Err(Error::WrongState);
+    }
+    unlist(store, cohort).map(|_| ())
 }
 
 #[cfg(test)]

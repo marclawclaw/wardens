@@ -33,6 +33,7 @@ It deploys the program and takes it through all it can do: wardens put up bonds 
 that does not show up; the cohort makes a batch of secrets; one warden answers a summons and another loses its seat for
 not answering; a dealer cheats in the next batch, is shown to, and its cohort's secrets go to a new one; that one claims a
 wrong key and is shown to. At the end the escrow must hold what the records say. On the way it sends four messages that
-the program must refuse. The default is 2 secrets at 3 of 6.
+the program must refuse. The default is 2 secrets at 3 of 6. It takes some 15 minutes, most of it waiting: the beacon for a
+draw or an assignment is at least two minutes younger than what it decides.
 
 `cycles/` measures single checks without a sequencer. [docs/cycles.md](../docs/cycles.md) has the numbers.
