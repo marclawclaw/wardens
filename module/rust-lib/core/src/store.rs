@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use borsh::{BorshDeserialize, BorshSerialize};
 
 use crate::program::Error;
+use crate::AccountId;
 
 /// A record's kind, then its id.
 pub type Key = Vec<u8>;
@@ -25,16 +26,26 @@ pub fn key<R: Record>(id: &R::Id) -> Key {
     key
 }
 
+/// The bond asset moved by a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Payment {
+    /// From the account that calls into the program's escrow.
+    In { from: AccountId, amount: u128 },
+    /// From the escrow.
+    Out { to: AccountId, amount: u128 },
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Store {
     loaded: BTreeMap<Key, Option<Vec<u8>>>,
     written: BTreeMap<Key, Vec<u8>>,
+    payments: Vec<Payment>,
 }
 
 impl Store {
     /// The records a message carries, `None` for one that does not exist.
     pub fn new(records: impl IntoIterator<Item = (Key, Option<Vec<u8>>)>) -> Self {
-        Self { loaded: records.into_iter().collect(), written: BTreeMap::new() }
+        Self { loaded: records.into_iter().collect(), ..Self::default() }
     }
 
     pub fn find<R: Record>(&self, id: &R::Id) -> Result<Option<R>, Error> {
@@ -68,6 +79,14 @@ impl Store {
         self.put(id, record)
     }
 
+    pub fn pay(&mut self, payment: Payment) {
+        self.payments.push(payment);
+    }
+
+    pub fn payments(&self) -> &[Payment] {
+        &self.payments
+    }
+
     /// The records carried, in key order.
     pub fn loaded(&self) -> &BTreeMap<Key, Option<Vec<u8>>> {
         &self.loaded
@@ -87,7 +106,7 @@ pub fn dry_run<T, E>(
 ) -> Result<(Result<T, Error>, Store), E> {
     let mut loaded = BTreeMap::new();
     loop {
-        let mut store = Store { loaded, written: BTreeMap::new() };
+        let mut store = Store { loaded, ..Store::default() };
         match f(&mut store) {
             Err(Error::NotLoaded(key)) if !store.loaded.contains_key(&key) => {
                 let record = fetch(&key)?;

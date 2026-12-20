@@ -2,12 +2,14 @@
 use alloc::vec::Vec;
 
 use borsh::{BorshDeserialize, BorshSerialize};
-use wardens_threshold::{Seat, SecretId};
+use wardens_threshold::{Schnorr, Seat, SecretId};
 
 use crate::anchor::{self, Challenge};
+use crate::bond;
 use crate::hash::hash;
 use crate::program::{self, Caller, Capacities, Config, Error, Extension, Head, Request};
-use crate::store::{self, Key, Store};
+use crate::store::{self, Key, Payment, Store};
+use crate::tokens::Asset;
 use crate::transcript::Anchor;
 
 /// How far a block's time may be past a message's `now`, in milliseconds. A program cannot read the time, so it makes the
@@ -64,6 +66,18 @@ pub enum Instruction {
         cohort: u64,
         run: u64,
     },
+    Register {
+        key: [u8; 32],
+        proof: Schnorr,
+        bond: u128,
+    },
+    AddBond {
+        amount: u128,
+    },
+    Unbond {
+        amount: u128,
+    },
+    CollectBond,
     #[cfg(feature = "devnet")]
     OpenCohort {
         seats: Vec<anchor::Warden>,
@@ -104,6 +118,10 @@ pub fn execute(store: &mut Store, caller: Caller, now: u64, instruction: &Instru
         }
         Instruction::Expire { cohort, run } => anchor::expire(store, now, *cohort, *run).map(done),
         Instruction::Activate { cohort, run } => anchor::activate(store, now, *cohort, *run).map(done),
+        Instruction::Register { key, proof, bond } => bond::register(store, caller, *key, proof, *bond).map(done),
+        Instruction::AddBond { amount } => bond::add(store, caller, *amount).map(done),
+        Instruction::Unbond { amount } => bond::unbond(store, caller, now, *amount).map(done),
+        Instruction::CollectBond => bond::collect(store, caller, now).map(done),
         #[cfg(feature = "devnet")]
         Instruction::OpenCohort { seats } => program::open_cohort(store, seats).map(Outcome::Number),
     }
@@ -119,15 +137,26 @@ pub fn seed(key: &Key) -> [u8; 32] {
     hash("record", &[key])
 }
 
-/// The root's part of [`Message::Execute`]: runs the instruction on the claims. Returns the new [`Head`], if it changed,
-/// and the [`Message::Apply`] for each claim, with the key of its record.
+/// What the root does after a run.
+#[derive(Debug)]
+pub struct Effects {
+    /// The new [`Head`], if it changed.
+    pub head: Option<Vec<u8>>,
+    /// The [`Message::Apply`] for each claim.
+    pub applies: Vec<Message>,
+    /// To be made in [`Config::asset`].
+    pub payments: Vec<Payment>,
+    pub asset: Asset,
+}
+
+/// The root's part of [`Message::Execute`]: runs the instruction on the claims.
 pub fn run_root(
     held: &[u8],
     caller: Caller,
     now: u64,
     instruction: &Instruction,
     claims: Vec<Claim>,
-) -> Result<(Option<Vec<u8>>, Vec<Message>), Error> {
+) -> Result<Effects, Error> {
     let root = root_key();
     // In order, so that none comes twice, and after the root's own, so that none stands in for it.
     let mut last = &root;
@@ -146,7 +175,13 @@ pub fn run_root(
         expect: expect.clone(),
         write: store.written().get(key).cloned(),
     };
-    Ok((store.written().get(&root).cloned(), others.map(apply).collect()))
+    let asset = store.get::<Head>(&())?.config.asset;
+    Ok(Effects {
+        head: store.written().get(&root).cloned(),
+        applies: others.map(apply).collect(),
+        payments: store.payments().to_vec(),
+        asset,
+    })
 }
 
 /// A record's part of [`Message::Apply`], once it knows that the root sent it. Returns what to store, if anything, or
@@ -170,9 +205,11 @@ mod tests {
             program: [9; 32],
             params: Params::new(3, 2).unwrap(),
             margin: 150,
+            asset: crate::tokens::Asset::Native,
             seat_bond: 1000,
             beacon_source: Caller::Account([1; 32]),
             beacon_margin: 0,
+            unbonding_time: 50,
             quorum: 2,
             run_time: 1,
             challenge_time: 1,
@@ -183,7 +220,8 @@ mod tests {
     fn send(records: &mut BTreeMap<Key, Vec<u8>>, instruction: &Instruction, claims: Vec<Claim>) -> Result<(), Error> {
         let mut next = records.clone();
         let held = |key: &Key| records.get(key).cloned().unwrap_or_default();
-        let (head, applies) = run_root(&held(&root_key()), Caller::Account([1; 32]), 0, instruction, claims)?;
+        let Effects { head, applies, .. } =
+            run_root(&held(&root_key()), Caller::Account([1; 32]), 0, instruction, claims)?;
         next.extend(head.map(|head| (root_key(), head)));
         for message in applies {
             let Message::Apply { key, expect, write } = message else { unreachable!() };

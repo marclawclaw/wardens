@@ -31,6 +31,7 @@ pub mod refresh;
 pub mod release;
 pub mod repair;
 pub mod reshare;
+pub mod share_key;
 #[cfg(test)]
 mod tests;
 

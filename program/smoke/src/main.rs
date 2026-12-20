@@ -9,6 +9,9 @@
 //! ```text
 //! LEE_WALLET_HOME_DIR=<wallet> wardens-smoke <payer> [<seats> <threshold> <secrets>]
 //! ```
+//!
+//! Bonds are in LEZ's native token. With `TOKEN_BIN` and `HOLDINGS_BIN`, the token and ATA programs of `lez-programs`, they
+//! are in a new token of those.
 mod client;
 
 use std::time::Duration;
@@ -22,11 +25,14 @@ use wardens_core::anchor::{self, Challenge, Run, Stage, Warden};
 use wardens_core::message::{Instruction, Message, Outcome};
 use wardens_core::program::{Action, Caller, Capacities, Config, Error, EventType, Extension, Request, Secret, State};
 use wardens_core::store;
+use wardens_core::tokens::Asset;
 use wardens_core::transcript::{Leaf, Transcript};
-use wardens_threshold::{dkg, EncryptionSecret, Params, Recipients, Round, Seat, SecretId};
+use wardens_threshold::{dkg, share_key, EncryptionSecret, Params, Recipients, Round, Seat, SecretId};
 
 const CHALLENGE_TIME: u64 = 20_000;
 const BEACON_MARGIN: u64 = 1_000;
+const UNBONDING_TIME: u64 = 8_000;
+const BOND: u128 = 1_000_000;
 
 struct Smoke {
     client: Client,
@@ -47,15 +53,22 @@ async fn main() -> Result<()> {
         _ => bail!("give all three sizes or none"),
     };
     let payer: AccountId = payer.trim_start_matches("Public/").parse().map_err(|e| anyhow!("payer: {e:?}"))?;
-    let mut client = Client::deploy(wardens_methods::WARDENS_ELF, payer).await?;
+    let mut client = Client::new(payer).await?;
+    client.program = client.deploy("wardens", wardens_methods::WARDENS_ELF).await?;
+    let asset = match (std::env::var("TOKEN_BIN"), std::env::var("HOLDINGS_BIN")) {
+        (Ok(token), Ok(holdings)) => client.token(&std::fs::read(token)?, &std::fs::read(holdings)?, BOND * 10).await?,
+        _ => Asset::Native,
+    };
     let me = Caller::Account(*payer.value());
     let config = Config {
         program: *client.program.value(),
         params: Params::new(n, t).map_err(|e| anyhow!("{e:?}"))?,
         margin: 150,
-        seat_bond: 1_000_000,
+        asset,
+        seat_bond: BOND,
         beacon_source: me,
         beacon_margin: BEACON_MARGIN,
+        unbonding_time: UNBONDING_TIME,
         quorum: (n + t).div_ceil(2),
         run_time: 600_000,
         challenge_time: CHALLENGE_TIME,
@@ -65,6 +78,8 @@ async fn main() -> Result<()> {
     client.send("initialize", payer, Instruction::Initialize(config.clone())).await?;
     let again = client.dry_run(me, &Instruction::Initialize(config.clone())).await;
     ensure!(matches!(again, Err(Error::Exists)), "started twice");
+
+    bonds(&mut client, payer, &config).await?;
 
     let events = vec![EventType { action: Action::Release, raiser: me }];
     let extension = Extension { requesters: vec![me], events };
@@ -108,6 +123,27 @@ async fn main() -> Result<()> {
     smoke.wrong_share().await?;
     smoke.honest(payer).await?;
     smoke.client.report();
+    Ok(())
+}
+
+/// The payer registers as a warden, adds to its bond, and takes part of it back.
+async fn bonds(client: &mut Client, payer: AccountId, config: &Config) -> Result<()> {
+    let key = EncryptionSecret::random(&mut OsRng);
+    let proof = share_key::prove(&[&config.program, payer.value()], &key, &mut OsRng);
+    let register = |bond| Instruction::Register { key: key.public().eighth(), proof, bond };
+    let me = Caller::Account(*payer.value());
+    ensure!(matches!(client.dry_run(me, &register(BOND - 1)).await, Err(Error::Bond)), "a bond under a seat's");
+    client.send("register", payer, register(BOND)).await?;
+    ensure!(client.escrowed(&config.asset).await? == BOND, "the bond is not in escrow");
+    client.send("add to the bond", payer, Instruction::AddBond { amount: 500 }).await?;
+    ensure!(client.escrowed(&config.asset).await? == BOND + 500, "the addition is not in escrow");
+    client.send("unbond", payer, Instruction::Unbond { amount: BOND }).await?;
+    let early = client.dry_run(me, &Instruction::CollectBond).await;
+    ensure!(matches!(early, Err(Error::WrongState)), "a bond collected early");
+    tokio::time::sleep(Duration::from_millis(UNBONDING_TIME)).await;
+    client.send("collect the bond", payer, Instruction::CollectBond).await?;
+    ensure!(client.escrowed(&config.asset).await? == 500, "the bond is still in escrow");
+    println!("bonds go in and out");
     Ok(())
 }
 

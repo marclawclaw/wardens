@@ -14,9 +14,10 @@ use lee_core::{program::PdaSeed, signing_key::KeyType};
 use program_loader_core::MAX_SEGMENT_DATA_LEN;
 use sequencer_service_rpc::RpcClient as _;
 use wallet::{max_fee_for, program_facades::program_loader::ProgramLoader, WalletCore};
-use wardens_core::message::{execute, root_key, seed, Claim, Instruction, Message, Outcome};
+use wardens_core::message::{execute, root_key, run_root, seed, Claim, Instruction, Message, Outcome};
 use wardens_core::program::{Caller, Error};
-use wardens_core::store::{key, Key, Record, Store};
+use wardens_core::store::{key, Key, Payment, Record, Store};
+use wardens_core::tokens::{self, plan, Asset, Plan};
 
 /// How far `now` is put behind this machine's clock, so that the next block's time is in the window.
 pub const LAG: u64 = 5_000;
@@ -25,6 +26,10 @@ const GAS_LIMIT: u64 = 10_000_000;
 
 pub fn now_ms() -> Result<u64> {
     Ok(u64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis())?)
+}
+
+fn derive(program: &[u8; 32], seed: &[u8; 32]) -> [u8; 32] {
+    *AccountId::for_public_pda(&AccountId::new(*program), &PdaSeed::new(*seed)).value()
 }
 
 /// The largest transaction of a kind.
@@ -46,17 +51,22 @@ pub struct Client {
 }
 
 impl Client {
-    pub async fn deploy(bytecode: &[u8], payer: AccountId) -> Result<Self> {
-        let mut wallet = WalletCore::from_env()?;
+    pub async fn new(payer: AccountId) -> Result<Self> {
+        let wallet = WalletCore::from_env()?;
+        let program = AccountId::new([0; 32]);
+        Ok(Self { wallet, payer, program, new: BTreeSet::new(), started: false, costs: BTreeMap::new() })
+    }
+
+    pub async fn deploy(&mut self, name: &str, bytecode: &[u8]) -> Result<AccountId> {
         let binary = risc0_binfmt::ProgramBinary::decode(bytecode).map_err(|e| anyhow!("program binary: {e}"))?;
         let count = binary.user_elf.len().div_ceil(MAX_SEGMENT_DATA_LEN);
-        let header = wallet.create_new_account_public(None).0;
-        let segments: Vec<_> = (0..count).map(|_| wallet.create_new_account_public(None).0).collect();
-        wallet.store_persistent_data()?;
-        let loader = ProgramLoader(&wallet);
-        let program = loader.deploy(header, &segments, bytecode.to_vec(), true, Some(payer)).await?;
-        println!("deployed at {program} in {count} segments");
-        Ok(Self { wallet, payer, program, new: BTreeSet::new(), started: false, costs: BTreeMap::new() })
+        let header = self.wallet.create_new_account_public(None).0;
+        let segments: Vec<_> = (0..count).map(|_| self.wallet.create_new_account_public(None).0).collect();
+        self.wallet.store_persistent_data()?;
+        let loader = ProgramLoader(&self.wallet);
+        let program = loader.deploy(header, &segments, bytecode.to_vec(), true, Some(self.payer)).await?;
+        println!("{name} deployed at {program} in {count} segments");
+        Ok(program)
     }
 
     pub fn accounts(&mut self, count: usize) -> Result<Vec<AccountId>> {
@@ -169,6 +179,17 @@ impl Client {
         self.check_refused(what, success)
     }
 
+    /// The calls an instruction makes to the token programs.
+    async fn payments(&self, message: &Message) -> Result<Plan> {
+        let Message::Execute { caller, now, instruction, claims } = message else { return Ok(Plan::default()) };
+        let held = self.fetch(&root_key()).await?.unwrap_or_default();
+        // A message that is to be refused pays nothing.
+        Ok(match run_root(&held, *caller, *now, instruction, claims.clone()) {
+            Ok(effects) => plan(self.program.value(), &effects.asset, &effects.payments, &derive),
+            Err(_) => Plan::default(),
+        })
+    }
+
     async fn submit(&mut self, what: &str, signer: AccountId, message: &Message, to: Option<Actor>) -> Result<bool> {
         let root = self.record(&root_key());
         let to = to.unwrap_or(root);
@@ -178,13 +199,49 @@ impl Client {
             records = claims.len();
             actors.extend(claims.iter().map(|(key, _)| (self.record(key), Authority::None)));
         }
+        let plan = self.payments(message).await?;
+        let outside = |actor: &tokens::Actor| Actor::new(AccountId::new(actor.account), AccountId::new(actor.program));
+        for call in &plan.calls {
+            let signed = call.authority == tokens::Authority::Signed;
+            actors.push((outside(&call.to), if signed { Authority::Signer } else { Authority::None }));
+        }
+        actors.extend(plan.reached.iter().map(|actor| (outside(actor), Authority::None)));
         let mut evidence = Vec::new();
         if !self.started {
             // The root has no account yet, and nothing in the program to vouch for it.
             evidence.push(PublicAccountEvidence::Pda { program: self.program, seed: PdaSeed::new(seed(&root_key())) });
         }
+        let receipt = self.transact(what, to, borsh::to_vec(message)?, actors, &[signer], evidence).await?;
+        if let Some((cycles, bytes)) = receipt {
+            let cost = self.costs.entry(what.into()).or_default();
+            cost.cycles = cost.cycles.max(cycles);
+            cost.bytes = cost.bytes.max(bytes);
+            cost.records = cost.records.max(records);
+        }
+        Ok(receipt.is_some())
+    }
+
+    /// Sends a transaction. Returns its cycles and bytes if it succeeds.
+    async fn transact(
+        &mut self,
+        what: &str,
+        to: Actor,
+        message: Vec<u8>,
+        declared: Vec<(Actor, Authority)>,
+        signers: &[AccountId],
+        mut evidence: Vec<PublicAccountEvidence>,
+    ) -> Result<Option<(u64, u64)>> {
+        // Each actor once, as a signer if it is one anywhere.
+        let mut actors: Vec<(Actor, Authority)> = Vec::new();
+        for (actor, authority) in declared {
+            match actors.iter_mut().find(|(known, _)| *known == actor) {
+                Some((_, known)) if matches!(authority, Authority::Signer) => *known = authority,
+                Some(_) => {}
+                None => actors.push((actor, authority)),
+            }
+        }
         let mut accounts = vec![self.payer];
-        accounts.extend(Some(signer).filter(|signer| *signer != self.payer));
+        accounts.extend(signers.iter().filter(|signer| **signer != self.payer));
         let nonces = self.wallet.get_accounts_nonces(&accounts).await?;
         let mut keys = Vec::new();
         for (account, nonce) in accounts.iter().zip(&nonces) {
@@ -197,7 +254,7 @@ impl Client {
         }
         let fee = FeeDeclaration::new(self.payer, GAS_LIMIT, 0, max_fee_for(GAS_LIMIT));
         let nonces = accounts.iter().copied().zip(nonces).collect();
-        let message = TxMessage::new(to, borsh::to_vec(message)?, actors, nonces, Some(fee), evidence);
+        let message = TxMessage::new(to, message, actors, nonces, Some(fee), evidence);
         let witness = WitnessSet::sign(&message, &self.wallet.zone().await?, &keys);
         let transaction = LeeTransaction::Public(PublicTransaction::new(message, witness));
         let client = self.wallet.client_owned();
@@ -209,15 +266,66 @@ impl Client {
                 continue;
             };
             if receipt.success {
-                self.new.remove(&signer);
-                let cost = self.costs.entry(what.into()).or_default();
-                cost.cycles = cost.cycles.max(receipt.fee.gas_exec);
-                cost.bytes = cost.bytes.max(receipt.fee.gas_stor);
-                cost.records = cost.records.max(records);
+                self.new.retain(|account| !signers.contains(account));
             }
-            return Ok(receipt.success);
+            return Ok(receipt.success.then_some((receipt.fee.gas_exec, receipt.fee.gas_stor)));
         }
         bail!("{what}: not included")
+    }
+
+    /// Deploys the token programs, and gives the payer `supply` of a new token.
+    pub async fn token(&mut self, token: &[u8], holdings: &[u8], supply: u128) -> Result<Asset> {
+        let program = self.deploy("token program", token).await?;
+        let holdings = self.deploy("holdings program", holdings).await?;
+        let [definition, first] = self.accounts(2)?[..] else { unreachable!() };
+        let new = token_core::Message::NewDefinition {
+            name: "bond".into(),
+            total_supply: supply,
+            mint_authority: None,
+            holding: first,
+        };
+        let at = |account| Actor::new(account, program);
+        let actors = vec![(at(definition), Authority::Signer), (at(first), Authority::Signer)];
+        let signers = [definition, first];
+        let done = self.transact("new token", at(definition), borsh::to_vec(&new)?, actors, &signers, vec![]).await?;
+        ensure!(done.is_some(), "new token: reverted");
+
+        let asset =
+            Asset::Token { program: *program.value(), holdings: *holdings.value(), definition: *definition.value() };
+        // A payment out makes the payer's holding, so use one, from the first holding in place of the escrow.
+        let payment = Payment::Out { to: *self.payer.value(), amount: supply };
+        let plan = plan(self.program.value(), &asset, &[payment], &derive);
+        let mine = AccountId::new(plan.reached[0].account);
+        let create = plan.calls[0].clone();
+        let owner = Actor::new(self.payer, holdings);
+        let actors = vec![(owner, Authority::None), (at(mine), Authority::None), (at(definition), Authority::None)];
+        let done = self.transact("new holding", owner, create.message, actors, &[], vec![]).await?;
+        ensure!(done.is_some(), "new holding: reverted");
+        let actors = vec![(at(first), Authority::Signer), (at(mine), Authority::None)];
+        let transfer = plan.calls[1].message.clone();
+        let done = self.transact("fund", at(first), transfer, actors, &[first], vec![]).await?;
+        ensure!(done.is_some(), "fund: reverted");
+        Ok(asset)
+    }
+
+    /// What the program holds of bonds.
+    pub async fn escrowed(&self, asset: &Asset) -> Result<u128> {
+        let escrow = AccountId::new(tokens::escrow(self.program.value(), &derive));
+        let client = self.wallet.client_owned();
+        let actor = match asset {
+            Asset::Native => Actor::native_balance(escrow),
+            Asset::Token { program, .. } => Actor::new(escrow, AccountId::new(*program)),
+        };
+        let Some(view) = client.get_account_view(actor).await.map_err(|e| anyhow!("{e}"))? else { return Ok(0) };
+        match asset {
+            Asset::Native => view.data.native_balance().map_err(|e| anyhow!("{e}")),
+            Asset::Token { program, .. } => {
+                match token_core::TokenState::decode(view.data.actor_state(AccountId::new(*program))) {
+                    Some(token_core::TokenState::Holding(holding)) => Ok(holding.balance),
+                    _ => bail!("the escrow is no holding"),
+                }
+            }
+        }
     }
 
     pub fn report(&self) {

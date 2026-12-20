@@ -6,9 +6,10 @@ use lee_core::{
     account::{AccountId, Actor},
     program::{PdaSeed, ReceiveInput, Response, SyncMessage},
 };
-use wardens_core::message::{root_key, run_record, run_root, seed, Instruction, Message, MAX_CLOCK_SKEW};
+use wardens_core::message::{root_key, run_record, run_root, seed, Effects, Instruction, Message, MAX_CLOCK_SKEW};
 use wardens_core::program::Caller;
 use wardens_core::store::Key;
+use wardens_core::tokens::{plan, Authority};
 
 lee_core::actor_entrypoint!(handle_message);
 
@@ -26,13 +27,31 @@ fn handle_message(input: &ReceiveInput, message: Message) -> Response {
             if let Instruction::Initialize(config) = &instruction {
                 assert_eq!(config.program, *program.value(), "wardens: another program's configuration");
             }
-            let (head, applies) = run_root(&input.pre_state, caller, now, &instruction, claims)
-                .unwrap_or_else(|error| panic!("wardens: {error:?}"));
+            let Effects { head, applies, payments, asset } =
+                run_root(&input.pre_state, caller, now, &instruction, claims)
+                    .unwrap_or_else(|error| panic!("wardens: {error:?}"));
             let mut response = head.map_or_else(Response::keep_state, Response::set_state);
             for message in applies {
                 let Message::Apply { key, .. } = &message else { unreachable!() };
                 let to = SyncMessage::new(record(program, key), &message);
                 response = response.send(to.with_pda_seeds(vec![PdaSeed::new(seed(key))]));
+            }
+            let derive = |program: &[u8; 32], seed: &[u8; 32]| {
+                *AccountId::for_public_pda(&AccountId::new(*program), &PdaSeed::new(*seed)).value()
+            };
+            for call in plan(program.value(), &asset, &payments, &derive).calls {
+                let to = Actor::new(AccountId::new(call.to.account), AccountId::new(call.to.program));
+                let (pda_seeds, grants) = match call.authority {
+                    Authority::None => (vec![], vec![]),
+                    Authority::Seed(seed) => (vec![PdaSeed::new(seed)], vec![]),
+                    Authority::Signed => {
+                        assert!(caller == Caller::Account(call.to.account), "wardens: only the caller pays");
+                        assert!(input.grants.contains(&to), "wardens: the caller signs the payment too");
+                        (vec![], vec![to])
+                    }
+                };
+                let (pda_seeds, grants) = (pda_seeds.into_iter().collect(), grants.into_iter().collect());
+                response = response.send(SyncMessage { to, message: call.message, pda_seeds, grants });
             }
             response.try_timestamp_window(now..now.saturating_add(MAX_CLOCK_SKEW)).expect("wardens: time window")
         }

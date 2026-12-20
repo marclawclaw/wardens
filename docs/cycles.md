@@ -31,6 +31,24 @@ Challenges to the anchor of a full batch of 64 secrets, reading the records incl
 | A public share | 927,753 | 1,717,842 | 1.5 KB |
 | An encrypted share | 4,005,559 | 4,845,812 | 2.8 KB |
 
+## Whole transactions
+
+On a local LEZ v0.4.1 sequencer (`program/smoke`), with every record's account included. A batch is 64 secrets. The
+bond rows are at 3 of 5 with a native bond; the others were measured just before bonds were added, which costs each
+transaction about 10,000 cycles more.
+
+| Transaction | 11 of 16 | 22 of 32 | Bytes, 22 of 32 |
+| --- | ---: | ---: | ---: |
+| Request a secret | 171,729 | 171,729 | 1,057 |
+| Assign a secret | 117,632 | 117,608 | 1,160 |
+| Start a run over a batch | 2,311,453 | 2,369,579 | 23,171 |
+| Accept an anchor | 468,895 | 513,476 | 9,691 |
+| Challenge a wrong `P` | 387,560 | 460,608 | 8,209 |
+| Challenge a wrong encrypted share | 4,420,500 | 5,459,279 | 10,171 |
+| Activate a batch | 2,829,261 | 2,903,202 | 25,154 |
+| Register as a warden | 885,176 | 885,176 | 1,000 |
+| Unbond, then collect | 111,072 | 111,072 | 1,594 |
+
 ## What follows for the `wardens` program
 
 - **The prime-order check is the largest cost, and avoidable.** Decoding multiplies by the group order, which costs more

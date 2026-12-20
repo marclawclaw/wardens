@@ -7,6 +7,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod anchor;
+pub mod bond;
 pub mod draw;
 mod hash;
 pub mod merkle;
@@ -14,6 +15,7 @@ pub mod message;
 pub mod pool;
 pub mod program;
 pub mod store;
+pub mod tokens;
 pub mod transcript;
 
 /// A LEZ account.

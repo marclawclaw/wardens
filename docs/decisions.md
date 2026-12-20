@@ -147,6 +147,18 @@ A program's id on LEZ is an account, and whoever deployed the program may hold t
 an id alone as the caller, the deployer of an extension's program could sign requests and events in its name. So every
 caller is marked as an account that signed or a program that sent the message, and one never stands for the other.
 
+### A bond leaves slowly
+
+A warden asks for its bond back and collects it after `unbonding_time`. From the request on it counts for no new pool,
+but it still backs draws from the pools it was already in. If it could leave at once, a warden that has seen the beacon
+could avoid the draw. **`unbonding_time` must be longer than a pool is drawn from.** If the warden gets a seat in the
+meantime, that seat's part stays.
+
+### All bonds are in one account
+
+The program's records say whose is what, and the tests check that they add up to what went in. The asset is fixed when
+the program starts: LEZ's native token, or a token of `lez-programs`, such as a liquid staking token.
+
 ### An extension's id is its hash
 
 Nobody can change an extension that secrets depend on, or register another's id first.

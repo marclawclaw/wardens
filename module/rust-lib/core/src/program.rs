@@ -11,6 +11,7 @@ use crate::anchor::{Cohort, Warden};
 use crate::draw::point;
 use crate::hash::hash;
 use crate::store::{Key, Record, Store};
+use crate::tokens::Asset;
 use crate::AccountId;
 
 /// Cohorts that can hold secrets at a time. Their capacities are one record, which every assignment reads.
@@ -34,6 +35,8 @@ pub enum Error {
     TooMuch,
     /// Every cohort place is taken.
     Full,
+    /// The bond is too small, or not free.
+    Bond,
     /// The secret is past the state this instruction is for.
     WrongState,
     /// Not the first beacon value that came into being after the request.
@@ -71,12 +74,17 @@ pub struct Config {
     pub params: Params,
     /// `m`, how much more than the value at risk colluders lose, in percent. Above 100.
     pub margin: u16,
+    /// What bonds are made of.
+    pub asset: Asset,
     /// What each seat of a cohort puts up from its warden's bond. It covers that cohort's secrets and nothing else.
     pub seat_bond: u128,
     /// Who brings entropy for the beacon. A program, except on a devnet.
     pub beacon_source: Caller,
     /// How far ahead of real time the source's timestamps can be, in milliseconds. Two hours for Monero's blocks.
     pub beacon_margin: u64,
+    /// How long a bond stays after its warden asks for it back, in milliseconds. Longer than any draw that can count on it
+    /// takes to be made.
+    pub unbonding_time: u64,
     /// The acceptances that make an anchor a run's. At least `t`, so that one is from an honest warden while fewer than
     /// `t` collude.
     pub quorum: u16,
