@@ -323,6 +323,12 @@ impl Node {
         }
     }
 
+    /// Deletes a batch's deals.
+    pub(crate) fn drop_batch(&self, cohort: u64, number: u64, run: &Run) -> Result<()> {
+        let (Stage::Active { anchor } | Stage::Anchored { anchor, .. }) = &run.stage else { return Ok(()) };
+        self.vault.remove(&batch_file(cohort, number, &anchor::digest(anchor)))
+    }
+
     /// Saves a batch's deals.
     fn keep_batch(&self, cohort: u64, run: u64, digest: &[u8; 32], deals: &[SignedDeal]) -> Result<()> {
         self.vault.save(&batch_file(cohort, run, digest), &borsh::to_vec(deals).map_err(failed)?)

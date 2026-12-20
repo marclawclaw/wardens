@@ -14,6 +14,7 @@ use crate::formation::Formation;
 use crate::message::run_list;
 use crate::pool::{Node, Pool, Proof};
 use crate::program::{initialize, Caller, Capacities, Capacity, Config, Error, Head};
+use crate::release::{Event, Gift};
 use crate::store::{dry_run, key, Key, List, Payment, Record, Store};
 use crate::summons::{inbox, Summons, SummonsId};
 use crate::tokens::Asset;
@@ -49,6 +50,8 @@ pub fn config(n: u16, t: u16) -> Config {
         challenge_time: 24 * HOUR,
         generation_time: 72 * HOUR,
         release_time: HOUR,
+        event_time: HOUR / 10,
+        event_fee: 3,
     }
 }
 
@@ -145,7 +148,14 @@ impl Chain {
             let listed: List = borsh::from_slice(&self.records[&inbox(cohort, seat)]).unwrap();
             assert_eq!(listed.0.contains(&by), !summons.over);
         }
-        let owed = bonds + seats + open as u128 * config.summons_fee + self.read::<Head>(&()).kept;
+        let events = self.all::<Event>().into_iter().filter(|(_, event)| event.done.is_none());
+        let given = |(id, _): &(Vec<u8>, Event)| {
+            let number = u64::from_le_bytes(id[..].try_into().unwrap());
+            config.params.seats().filter(|&seat| self.find::<Gift>(&(number, seat)).is_some()).count()
+        };
+        let parts: usize = events.map(|event| config.params.n() - given(&event)).sum();
+        let fees = open as u128 * config.summons_fee + parts as u128 * config.event_fee;
+        let owed = bonds + seats + fees + self.read::<Head>(&()).kept;
         assert_eq!(owed, self.escrow);
 
         assert_eq!(self.pool().prove(&[]).unwrap().0, self.read::<PoolRoot>(&()).0);
@@ -161,6 +171,10 @@ impl Chain {
         }
         for (_, cohort) in cohorts {
             for warden in cohort.seats.iter().filter(|_| !matches!(cohort.phase, Phase::Void)) {
+                if warden.standing == Standing::Excluded {
+                    assert!(warden.bond <= cohort.held, "a seat at fault keeps only what covers active secrets");
+                    continue;
+                }
                 assert!(warden.bond >= cohort.held, "the active secrets are covered by every seat");
             }
         }
@@ -219,8 +233,18 @@ impl Chain {
                 store.pay(Payment::In { from: warden.account, amount: warden.bond });
             }
             let (seats, pool) = (seats.clone(), Node::empty());
-            let record =
-                Cohort { seats, pool, started: 0, beacon: 0, phase: Phase::Open, held: 0, runs: 0, busy: false, made };
+            let record = Cohort {
+                seats,
+                pool,
+                started: 0,
+                beacon: 0,
+                phase: Phase::Open,
+                held: 0,
+                runs: 0,
+                busy: false,
+                made,
+                due: 0,
+            };
             store.create(&cohort, &record)?;
             let mut capacities: Capacities = store.get(&())?;
             capacities.0.push(Capacity { cohort, free: head.config.seat_bond });

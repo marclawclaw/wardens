@@ -1,9 +1,15 @@
 //! What cohorts do about events.
+use wardens_core::anchor::MAX_BATCH;
 use wardens_core::release::{scope, Event, Gift, Given};
+use wardens_core::store::key;
 use wardens_threshold::derive::Derivation;
 use wardens_threshold::release::Release;
+use wardens_threshold::{Seat, WireScalar};
 
+use super::audits::recipient;
 use super::*;
+use crate::audit::{audit, open_release, Dossier, Finding};
+use crate::release::Duty;
 
 pub(super) const RELEASE: u8 = 0;
 pub(super) const DERIVE: u8 = 1;
@@ -20,7 +26,7 @@ impl World {
     }
 
     pub(super) fn raise(&self, secret: SecretId, kind: u8, point: Option<[u8; 32]>) -> u64 {
-        let Outcome::Number(number) = self.user(Instruction::RaiseEvent { secret, kind, point }) else {
+        let Outcome::Number(number) = self.user(Instruction::RaiseEvent { secret, kind, point, payer: USER }) else {
             unreachable!()
         };
         number
@@ -115,7 +121,7 @@ fn a_cohort_releases_a_secret_on_its_event_and_no_other() {
     for warden in &world.wardens {
         let status = warden.node.as_ref().unwrap().status();
         assert_eq!(status.cohorts[0].active, 1);
-        assert!(warden.node.as_ref().unwrap().cohorts[&0].duties.is_empty());
+        assert!(warden.node.as_ref().unwrap().cohorts[&0].duties.values().all(Duty::is_over));
     }
     assert!(world.active(&secrets[1..]));
     assert!((1..=6).all(|seat| world.cohort(0).warden(seat).unwrap().standing == Standing::Seated));
@@ -234,10 +240,150 @@ fn wardens_that_give_nothing_lose_their_seats() {
     world.until("the two that are on give theirs", 10, |world| world.gifts(event).len() == 2);
     assert_eq!(lost(&world), 0);
     world.until("the others lose their seats", 120, |world| lost(world) == 4);
-    assert!(world.get::<Event>(&event).since + world.get::<Head>(&()).config.release_time <= world.now);
+    assert!(world.get::<Event>(&event).due <= world.now);
 
     // One of them comes back. The secret still depends on it, and it helps.
     world.start(3);
     world.until("the release is over", 60, |world| world.done(event));
     assert_eq!(times_base(&world.open(event)), world.key(&secrets[0]));
+}
+
+fn givers(world: &World, event: u64) -> Vec<Seat> {
+    (1..=6).filter(|seat| Reader(&world.lez).find::<Gift>(&(event, *seat)).unwrap().is_some()).collect()
+}
+
+fn lost(world: &World) -> usize {
+    world.cohort(0).seats.iter().filter(|warden| warden.standing == Standing::Lost).count()
+}
+
+#[test]
+fn wardens_held_back_have_time_after_a_late_complaint() {
+    let (mut world, secrets) = World::holding();
+    let mut head: Head = world.get(&());
+    head.config.challenge_time = 24 * 60 * MINUTE;
+    world.lez.0.borrow_mut().insert(key::<Head>(&()), borsh::to_vec(&head).unwrap());
+    let dossier = world.wardens[0].node.as_ref().unwrap().dossier(&world.lez, &secrets[0]).unwrap();
+    let event = world.raise(secrets[0], RELEASE, None);
+    world.until("shares", 10, |world| givers(world, event).len() >= 3);
+    let gave = givers(&world, event);
+    let mut gift: Gift = world.get(&(event, gave[0]));
+    let Given::Share(share) = &mut gift.given else { unreachable!() };
+    share.share = WireScalar(share.share.0 + share.share.0);
+    world.lez.0.borrow_mut().insert(key::<Gift>(&(event, gave[0])), borsh::to_vec(&gift).unwrap());
+    let end = world.now + 90 * MINUTE;
+    while world.now < end {
+        world.step();
+    }
+    let found = open_release(&world.lez, &secrets[0], Some(&dossier), &recipient()).unwrap();
+    assert_eq!(found.wrong.len(), 1);
+    for (_, complaint) in found.wrong {
+        world.user(complaint);
+    }
+    world.until("another share", 30, |world| givers(world, event).len() >= 4);
+    let found = open_release(&world.lez, &secrets[0], Some(&dossier), &recipient()).unwrap();
+    assert!(found.secret.is_some());
+    assert_eq!(lost(&world), 0);
+}
+
+#[test]
+fn an_event_in_a_replaced_block_gives_way_to_the_new_one() {
+    let (mut world, secrets) = World::holding();
+    let records = world.lez.0.borrow().clone();
+    let point = EncryptionSecret::random(&mut ChaCha20Rng::seed_from_u64(8)).public();
+    let event = world.raise(secrets[0], DERIVE, Some(point.eighth()));
+    world.until("served", 10, |world| world.done(event));
+    // LEZ had shown it for long enough, and takes it back all the same.
+    *world.lez.0.borrow_mut() = records;
+    world.settle();
+    assert_eq!(world.raise(secrets[1], RELEASE, None), event);
+    world.until("the new one is served", 20, |world| givers(world, event).len() >= 3);
+    assert_eq!(lost(&world), 0);
+}
+
+#[test]
+fn shares_of_a_run_go_with_its_last_secret() {
+    let (mut world, secrets) = World::holding();
+    let files = |world: &World| {
+        let count =
+            |warden: &Warden| warden.drawer.0.lock().unwrap().keys().filter(|name| name.starts_with("batch-")).count();
+        world.wardens.iter().map(count).collect::<Vec<_>>()
+    };
+    let wait = |world: &mut World| {
+        let end = world.now + timing().keep + 10 * MINUTE;
+        while world.now < end {
+            world.step();
+        }
+    };
+    world.raise(secrets[0], RETIRE, None);
+    wait(&mut world);
+    assert_eq!(files(&world), [1; 6], "the other secret needs them");
+    world.raise(secrets[1], RETIRE, None);
+    world.settle();
+    assert_eq!(files(&world), [1; 6], "the block may still be replaced");
+    wait(&mut world);
+    assert_eq!(files(&world), [0; 6]);
+}
+
+#[test]
+fn a_secret_retired_under_an_event_is_nobodys_duty() {
+    let (mut world, secrets) = World::holding();
+    let point = EncryptionSecret::random(&mut ChaCha20Rng::seed_from_u64(8)).public();
+    let event = world.raise(secrets[0], DERIVE, Some(point.eighth()));
+    world.raise(secrets[0], RETIRE, None);
+    world.until("it is closed", 20, |world| world.done(event));
+    assert!(givers(&world, event).is_empty());
+    let audit = audit(&world.lez, &secrets[0], None, None).unwrap();
+    assert!(audit.checks.iter().all(|check| check.finding != Finding::Failed), "{audit:?}");
+}
+
+/// LEZ, with a release that is closed while someone reads.
+struct Closing<'a> {
+    lez: &'a Lez,
+    before: BTreeMap<Key, Vec<u8>>,
+    secret: Key,
+    reads: std::cell::Cell<usize>,
+}
+
+impl Ledger for Closing<'_> {
+    fn read(&self, key: &Key) -> Result<Option<Vec<u8>>> {
+        if self.reads.replace(self.reads.get() + usize::from(*key == self.secret)) == 0 {
+            return Ok(self.before.get(key).cloned());
+        }
+        self.lez.read(key)
+    }
+    fn submit(&self, _: &AccountId, _: &Message) -> Result<()> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn an_audit_goes_by_one_moment() {
+    let (mut world, secrets) = World::holding();
+    let dossier = world.wardens[0].node.as_ref().unwrap().dossier(&world.lez, &secrets[0]).unwrap();
+    let event = world.raise(secrets[0], RELEASE, None);
+    let mut before = world.lez.0.borrow().clone();
+    while !world.done(event) {
+        before = world.lez.0.borrow().clone();
+        world.step();
+    }
+    let lez = Closing { lez: &world.lez, before, secret: key::<Secret>(&secrets[0]), reads: Default::default() };
+    let audit = audit(&lez, &secrets[0], Some(&dossier), None).unwrap();
+    assert_eq!(audit.finding, Finding::Passed, "{audit:?}");
+    assert!(lez.reads.get() > 2);
+}
+
+#[test]
+fn a_dossier_made_to_take_long_is_refused() {
+    let (world, secrets) = World::holding();
+    let good = world.wardens[0].node.as_ref().unwrap().dossier(&world.lez, &secrets[0]).unwrap();
+    let most = Dossier::most(&world.get::<Head>(&()).config);
+    assert!((borsh::to_vec(&good).unwrap().len() as u64) < most);
+    // One with all the secrets that a run takes is larger in proportion.
+    let deals: u64 = good.deals.iter().map(|deal| borsh::to_vec(deal).unwrap().len() as u64).sum();
+    assert!(deals / secrets.len() as u64 * MAX_BATCH as u64 + borsh::to_vec(&good.draw).unwrap().len() as u64 <= most);
+    assert!(Dossier::most(&config(32, 22)) < 8 << 20);
+    let mut repeated = good.clone();
+    repeated.deals.push(good.deals[0].clone());
+    let audit = audit(&world.lez, &secrets[0], Some(&repeated), None).unwrap();
+    assert_eq!(audit.finding, Finding::Unknown);
 }

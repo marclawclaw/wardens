@@ -130,7 +130,7 @@ pub fn post_draw(store: &mut Store, now: u64, beacon: u64, proofs: &[Proof]) -> 
     let phase = Phase::Gathering { since: now };
     store.create(
         &cohort,
-        &Cohort { seats, pool, started: since, beacon, phase, held: 0, runs: 0, busy: false, made: now },
+        &Cohort { seats, pool, started: since, beacon, phase, held: 0, runs: 0, busy: false, made: now, due: 0 },
     )?;
     store.put(&(), &Formation::Gathering { cohort })?;
     head.cohorts += 1;

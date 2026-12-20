@@ -1,11 +1,12 @@
 //! Giving parts for the events that LEZ shows, and for nothing else.
 use std::collections::BTreeMap;
 
+use wardens_core::anchor::Run;
 use wardens_core::bond::Registration;
 use wardens_core::cohort::Standing;
 use wardens_core::message::Instruction;
-use wardens_core::program::{Action, Head};
-use wardens_core::release::{scope, Event, Gift, Given};
+use wardens_core::program::{Action, Head, Secret, State};
+use wardens_core::release::{deadline, scope, Event, Gift, Given};
 use wardens_core::transcript::Leaf;
 use wardens_threshold::derive::Derivation;
 use wardens_threshold::release::Release;
@@ -21,33 +22,59 @@ pub(crate) struct Sighting {
     since: u64,
 }
 
-/// An event that the cohort has to give parts for.
+/// An event that the cohort has to give parts for, or had to.
 pub(crate) struct Duty {
     event: Event,
     /// Since when it is over.
     over: Option<u64>,
 }
 
+#[cfg(test)]
+impl Duty {
+    pub(crate) fn is_over(&self) -> bool {
+        self.over.is_some()
+    }
+}
+
+/// Whether LEZ shows the same event as before. It may have been closed since.
+fn same(now: &Event, before: &Event) -> bool {
+    Event { done: None, ..now.clone() } == Event { done: None, ..before.clone() }
+}
+
 impl Node {
     /// Finds new events. A block that is not final can be replaced, and an event with it, while what was given for it
-    /// cannot be taken back. So each is looked at again until LEZ has shown it for long enough.
+    /// cannot be taken back. So each is looked at again until LEZ has shown it for long enough, and later too: should an
+    /// even older block be replaced, the cohort owes its parts for what is there now.
     pub(crate) fn follow_events(&mut self, reader: &Reader, head: &Head, now: u64) -> Result<()> {
         self.unsettled.split_off(&head.events);
         self.events_read = self.events_read.min(head.events);
         let settle = self.timing.settle;
+        for member in self.cohorts.values_mut() {
+            member.duties.split_off(&head.events);
+            for number in member.duties.keys().copied().collect::<Vec<_>>() {
+                let event: Event = reader.get(&number)?;
+                if !same(&event, &member.duties[&number].event) {
+                    member.duties.remove(&number);
+                    self.unsettled.insert(number, Sighting { event, since: now });
+                }
+            }
+        }
         for number in self.unsettled.keys().copied().collect::<Vec<_>>() {
             let event: Event = reader.get(&number)?;
             let sighting = self.unsettled.get_mut(&number).expect("it is there");
-            if sighting.event != event {
+            if !same(&event, &sighting.event) {
                 *sighting = Sighting { event, since: now };
+            } else {
+                sighting.event = event;
             }
         }
         while self.events_read < head.events {
             let event: Event = reader.get(&self.events_read)?;
-            // There is nothing to do for one that has long been over.
-            let long_over = event.done.is_some() && now >= event.since.saturating_add(2 * settle);
-            let since = if long_over { event.since } else { now };
-            self.unsettled.insert(self.events_read, Sighting { event, since });
+            // There is nothing to do for a value that was derived long ago.
+            let old = now >= event.since.saturating_add(self.timing.keep);
+            if !(old && event.done.is_some() && event.action == Action::Derive) {
+                self.unsettled.insert(self.events_read, Sighting { event, since: now });
+            }
             self.events_read += 1;
         }
         let settled = |sighting: &Sighting| now >= sighting.since.max(sighting.event.since).saturating_add(settle);
@@ -55,21 +82,23 @@ impl Node {
             self.unsettled.iter().filter(|(_, sighting)| settled(sighting)).map(|(n, _)| *n).collect();
         for number in numbers {
             let Sighting { event, .. } = self.unsettled.remove(&number).expect("it is there");
-            if event.done.is_some() {
-                self.forget(&event, None);
-            } else if let Some(member) = self.cohorts.get_mut(&event.cohort) {
+            self.changed.insert(event.secret);
+            if let Some(member) = self.cohorts.get_mut(&event.cohort) {
                 member.duties.insert(number, Duty { event, over: None });
             }
         }
         Ok(())
     }
 
-    /// The event is over, and its secret may be too. Shares of others in its run are opened again when they are needed.
-    fn forget(&mut self, event: &Event, member: Option<&mut Membership>) {
-        self.changed.insert(event.secret);
-        if let Some(member) = member.or_else(|| self.cohorts.get_mut(&event.cohort)) {
-            member.batches.remove(&event.run);
+    /// The event is over, and its secret may be too. If all of its run are, the run's file goes: nobody should find shares in it that no warden answers for any more.
+    fn forget(&self, reader: &Reader, cohort: u64, event: &Event) -> Result<()> {
+        let run: Run = reader.get(&(cohort, event.run))?;
+        for id in &run.secrets {
+            if !matches!(reader.get::<Secret>(id)?.state, State::Over { .. }) {
+                return Ok(());
+            }
         }
+        self.drop_batch(cohort, event.run, &run)
     }
 
     /// Does this warden's part for each event.
@@ -103,15 +132,22 @@ impl Node {
         let event: Event = reader.get(&number)?;
         let duty = member.duties.get_mut(&number).ok_or("it is not this cohort's")?;
         if event.done.is_some() {
-            if now >= duty.over.get_or_insert(now).saturating_add(self.timing.settle) {
+            if duty.over.is_none() {
+                duty.over = Some(now);
+                member.batches.remove(&event.run);
+                self.changed.insert(event.secret);
+            }
+            // As long as a block could be replaced after it was taken for final.
+            if duty.over.is_some_and(|over| now >= over.saturating_add(self.timing.keep)) {
+                self.forget(reader, cohort, &event)?;
                 member.duties.remove(&number);
-                self.forget(&event, Some(member));
             }
             return Ok(());
         }
         duty.over = None;
-        if duty.event != event {
-            return Err("it is another than the one that was final".into());
+        if matches!(reader.get::<Secret>(&event.secret)?.state, State::Over { .. }) {
+            // It was retired, so nobody has to give anything.
+            return self.close(reader, member, number, Vec::new(), now);
         }
 
         let mut given = BTreeMap::new();
@@ -121,7 +157,7 @@ impl Node {
             }
         }
         let mut good: Vec<(u64, Seat)> =
-            given.iter().filter(|(_, gift)| !gift.bad).map(|(seat, gift)| (gift.at, *seat)).collect();
+            given.iter().filter(|(_, gift)| gift.bad.is_none()).map(|(seat, gift)| (gift.at, *seat)).collect();
         good.sort_unstable();
         let t = head.config.params.t();
         if good.len() >= t {
@@ -138,7 +174,7 @@ impl Node {
                 return self.give_part(reader, head, cohort, member, number, &event, now);
             }
         }
-        if standing != Standing::Seated || now < event.since.saturating_add(head.config.release_time) {
+        if standing != Standing::Seated || now < deadline(&head.config, &event, given.values()) {
             return Ok(());
         }
         let missing: Vec<_> = member.seated().filter(|seat| !given.contains_key(seat)).collect();
@@ -204,14 +240,19 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         let last = first.last().map_or(now, |(at, _)| *at);
-        let what = format!("close event {number}");
-        if event.action.releases() && now < last.saturating_add(head.config.challenge_time)
-            || !self.my_turn(&what, usize::from(member.seat) - 1, member.seats(), self.timing.turn, now)
-        {
+        if event.action.releases() && now < last.saturating_add(head.config.challenge_time) {
             return Ok(());
         }
         let mut seats: Vec<_> = first.iter().map(|(_, seat)| *seat).collect();
         seats.sort_unstable();
+        self.close(reader, member, number, seats, now)
+    }
+
+    fn close(&mut self, reader: &Reader, member: &Membership, number: u64, seats: Vec<Seat>, now: u64) -> Result<()> {
+        let what = format!("close event {number}");
+        if !self.my_turn(&what, usize::from(member.seat) - 1, member.seats(), self.timing.turn, now) {
+            return Ok(());
+        }
         self.act(reader.0, now, &what, Instruction::Complete { event: number, seats }).map(drop)
     }
 }

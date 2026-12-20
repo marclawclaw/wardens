@@ -192,6 +192,19 @@ Item {
             }
         }
 
+        function test_an_unfinished_id_names_no_secret() {
+            setUp()
+            view.page = 2
+            backend.secretId = root.id
+            backend.secretJson = JSON.stringify(secret)
+            verify(item("raise").visible && item("raise").enabled)
+            // Another id, of which a digit is missing.
+            type("secret", "99".repeat(31) + "9")
+            verify(!item("raise").visible && !item("raise").enabled && !item("openRelease").enabled)
+            type("secret", root.id)
+            verify(item("raise").visible && item("raise").enabled)
+        }
+
         function test_an_event_is_raised_only_after_a_question() {
             setUp()
             view.page = 2

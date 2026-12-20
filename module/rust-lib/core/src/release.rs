@@ -19,6 +19,7 @@ use crate::program::{part, Action, Caller, Capacities, Config, Error, Extension,
 use crate::store::{Payment, Record, Store};
 use crate::summons;
 use crate::transcript::{Bytes32, Layout, Leaf, Piece};
+use crate::AccountId;
 
 /// Something that the policy of a secret allows, raised by whom it names. By its number, which counts all events.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -37,7 +38,11 @@ pub struct Event {
     pub cohort: u64,
     pub run: u64,
     pub item: u16,
-    /// The seats whose parts count, once there are `t`.
+    /// Who paid for the parts, and gets back what nobody earned.
+    pub payer: AccountId,
+    /// When a warden that gave nothing is late. See [`deadline`].
+    pub due: u64,
+    /// The seats whose parts count, once there are `t`. None do if the secret was retired first.
     pub done: Option<Vec<Seat>>,
 }
 
@@ -70,8 +75,8 @@ impl Given {
 pub struct Gift {
     pub given: Given,
     pub at: u64,
-    /// The recipient showed that it is not the seat's share.
-    pub bad: bool,
+    /// When the recipient showed that it is not the seat's share.
+    pub bad: Option<u64>,
 }
 
 impl Record for Gift {
@@ -88,6 +93,11 @@ pub fn scope(config: &Config, event: u64, record: &Event) -> Scope {
 
 /// The program that the secret's policy names raises an event. `point` is a point that the event type leaves to it, as
 /// [`Point::eighth`] gives it.
+///
+/// `payer` pays [`Config::event_fee`] for every seat, which goes to the wardens that give their parts. Each event also
+/// gives the cohort [`Config::event_time`] more for those after it. So nobody can raise so many that honest wardens are
+/// late with some, and none has to wait until others are over.
+#[allow(clippy::too_many_arguments)]
 pub fn raise(
     store: &mut Store,
     caller: Caller,
@@ -95,6 +105,7 @@ pub fn raise(
     id: &SecretId,
     kind: u8,
     point: Option<Bytes32>,
+    payer: AccountId,
 ) -> Result<u64, Error> {
     let mut head: Head = store.get(&())?;
     let mut secret: Secret = store.get(id)?;
@@ -124,6 +135,14 @@ pub fn raise(
     let number = head.events;
     head.events += 1;
     let retires = declared.action == Action::Retire;
+    let mut holder: Cohort = store.get(&cohort)?;
+    let due = if retires {
+        now
+    } else {
+        store.pay(Payment::In { from: payer, amount: fees(&head.config, 0)? });
+        holder.due = holder.due.max(now).saturating_add(head.config.event_time);
+        holder.due.saturating_add(head.config.release_time)
+    };
     let event = Event {
         secret: *id,
         kind,
@@ -134,24 +153,44 @@ pub fn raise(
         cohort,
         run,
         item,
+        payer,
+        due,
         done: retires.then(Vec::new),
     };
     store.create(&number, &event)?;
     secret.last = Some(number);
     if retires {
         secret.state = State::Over { cohort, run, item, key };
-        free(store, cohort, &secret)?;
+        free(store, &mut head, &mut holder, cohort, &secret)?;
     }
+    store.put(&cohort, &holder)?;
     store.put(id, &secret)?;
     store.put(&(), &head)?;
     Ok(number)
 }
 
-/// The secret needs no cover any more.
-fn free(store: &mut Store, cohort: u64, secret: &Secret) -> Result<(), Error> {
-    let mut holder: Cohort = store.get(&cohort)?;
+/// What the seats that have yet to give their parts could earn, of an event that `given` gave theirs for.
+fn fees(config: &Config, given: usize) -> Result<u128, Error> {
+    let left = config.params.n().saturating_sub(given);
+    config.event_fee.checked_mul(left as u128).ok_or(Error::TooMuch)
+}
+
+/// When a warden that gave nothing for an event is late. After a share is shown wrong, the others have the whole time
+/// again: they could not know that theirs is needed.
+pub fn deadline<'a>(config: &Config, event: &Event, gifts: impl Iterator<Item = &'a Gift>) -> u64 {
+    let again = gifts.filter_map(|gift| gift.bad).max().map_or(0, |at| at.saturating_add(config.release_time));
+    event.due.max(again)
+}
+
+/// The secret needs no cover any more. The caller stores `head` and `holder`.
+fn free(store: &mut Store, head: &mut Head, holder: &mut Cohort, cohort: u64, secret: &Secret) -> Result<(), Error> {
     holder.held = holder.held.checked_sub(secret.reservation).ok_or(Error::Corrupt)?;
-    store.put(&cohort, &holder)?;
+    // What was left to a seat at fault, because it covered this secret too.
+    for warden in holder.seats.iter_mut().filter(|warden| warden.standing == Standing::Excluded) {
+        let taken = warden.bond.saturating_sub(holder.held);
+        warden.bond -= taken;
+        head.keep(taken);
+    }
     if holder.phase != Phase::Open {
         return Ok(());
     }
@@ -174,7 +213,12 @@ fn share_key(store: &Store, config: &Config, event: &Event, seat: Seat, piece: &
     piece.contents[..].try_into().ok().and_then(Point::from_vetted).ok_or(Error::Corrupt)
 }
 
-/// A warden gives its part. `share` is its `Y_i`, which a part of a derived value is checked against.
+/// Whether the event's secret is nobody's duty any more.
+fn is_over(store: &Store, event: &Event) -> Result<bool, Error> {
+    Ok(matches!(store.get::<Secret>(&event.secret)?.state, State::Over { .. }))
+}
+
+/// A warden gives its part, and gets the fee for it. `share` is its `Y_i`, which a part of a derived value is checked against.
 ///
 /// A warden that lost its seat can still do so: the secret may depend on it. One that was at fault cannot.
 pub fn give(
@@ -188,7 +232,7 @@ pub fn give(
     let account = caller.account()?;
     let config = store.get::<Head>(&())?.config;
     let record: Event = store.get(&event)?;
-    if record.done.is_some() {
+    if record.done.is_some() || is_over(store, &record)? {
         return Err(Error::WrongState);
     }
     let seat = given.seat();
@@ -211,15 +255,19 @@ pub fn give(
     if !good {
         return Err(Error::Invalid);
     }
-    store.create(&(event, seat), &Gift { given: *given, at: now, bad: false })
+    store.create(&(event, seat), &Gift { given: *given, at: now, bad: None })?;
+    store.pay(Payment::Out { to: account, amount: config.event_fee });
+    Ok(())
 }
 
-/// The recipient shows that a share is wrong. Its warden loses its seat's bond, but for what covers other secrets.
+/// The recipient shows that a share is wrong. Its warden loses its seat's bond, but for what covers other secrets. That
+/// follows as they are released.
 ///
 /// This makes the scalar that the warden sent public, so the recipient should only do it for one that is wrong.
 pub fn complain(
     store: &mut Store,
     caller: Caller,
+    now: u64,
     event: u64,
     seat: Seat,
     share: &Piece,
@@ -230,7 +278,7 @@ pub fn complain(
     let record: Event = store.get(&event)?;
     let mut gift: Gift = store.get(&(event, seat))?;
     let Given::Share(given) = gift.given else { return Err(Error::WrongState) };
-    if record.done.is_some() || gift.bad {
+    if record.done.is_some() || gift.bad.is_some() {
         return Err(Error::WrongState);
     }
     let public = share_key(store, &head.config, &record, seat, share)?;
@@ -240,10 +288,11 @@ pub fn complain(
         Ok(Verdict::Upheld(_)) => {}
         _ => return Err(Error::Unfounded),
     }
-    gift.bad = true;
+    gift.bad = Some(now);
     store.put(&(event, seat), &gift)?;
     let mut holder: Cohort = store.get(&record.cohort)?;
-    let taken = holder.exclude(seat)?;
+    let others = holder.held.checked_sub(store.get::<Secret>(&record.secret)?.reservation).ok_or(Error::Corrupt)?;
+    let taken = holder.exclude(seat, others)?;
     store.put(&record.cohort, &holder)?;
     let reward = part(taken, head.config.reward);
     store.pay(Payment::Out { to, amount: reward });
@@ -252,20 +301,23 @@ pub fn complain(
 }
 
 /// Anyone closes an event that has its `t` parts, once the time to show a wrong share is over. After a release the secret
-/// is the recipient's, and needs no cover any more.
+/// is the recipient's, and needs no cover any more. Where the secret was retired before its event had its parts, `seats`
+/// is empty. What nobody earned of the fees goes back.
 pub fn complete(store: &mut Store, now: u64, event: u64, seats: &[Seat]) -> Result<(), Error> {
-    let config = store.get::<Head>(&())?.config;
+    let mut head: Head = store.get(&())?;
+    let config = head.config.clone();
     let mut record: Event = store.get(&event)?;
     if record.done.is_some() {
         return Err(Error::WrongState);
     }
-    if seats.len() != config.params.t() || !seats.windows(2).all(|pair| pair[0] < pair[1]) {
+    let dropped = seats.is_empty() && is_over(store, &record)?;
+    if !dropped && (seats.len() != config.params.t() || !seats.windows(2).all(|pair| pair[0] < pair[1])) {
         return Err(Error::Invalid);
     }
     let releases = record.action.releases();
     for &seat in seats {
         let gift: Gift = store.get(&(event, seat))?;
-        if gift.bad || releases && now < gift.at.saturating_add(config.challenge_time) {
+        if gift.bad.is_some() || releases && now < gift.at.saturating_add(config.challenge_time) {
             return Err(Error::WrongState);
         }
     }
@@ -273,11 +325,23 @@ pub fn complete(store: &mut Store, now: u64, event: u64, seats: &[Seat]) -> Resu
         let mut secret: Secret = store.get(&record.secret)?;
         let State::Active { cohort, run, item, key } = secret.state else { return Err(Error::Corrupt) };
         secret.state = State::Over { cohort, run, item, key };
-        free(store, cohort, &secret)?;
+        let (mut holder, kept) = (store.get::<Cohort>(&cohort)?, head.kept);
+        free(store, &mut head, &mut holder, cohort, &secret)?;
+        store.put(&cohort, &holder)?;
         store.put(&record.secret, &secret)?;
+        // Only then, so as not to get in the way of everything else.
+        if head.kept != kept {
+            store.put(&(), &head)?;
+        }
     }
+    let gifts = gifts(store, &config, event)?.len();
+    store.pay(Payment::Out { to: record.payer, amount: fees(&config, gifts)? });
     record.done = Some(seats.to_vec());
     store.put(&event, &record)
+}
+
+fn gifts(store: &Store, config: &Config, event: u64) -> Result<Vec<Gift>, Error> {
+    config.params.seats().filter_map(|seat| store.find(&(event, seat)).transpose()).collect()
 }
 
 /// Anyone takes the seat of a warden that gave nothing in time, if too few others did. `proof` is for its place in the
@@ -286,16 +350,14 @@ pub fn miss(store: &mut Store, caller: Caller, now: u64, event: u64, seat: Seat,
     let to = caller.account()?;
     let config = store.get::<Head>(&())?.config;
     let record: Event = store.get(&event)?;
-    if record.done.is_some() || now < record.since.saturating_add(config.release_time) {
+    if record.done.is_some() || is_over(store, &record)? {
         return Err(Error::WrongState);
     }
-    let mut good = 0;
-    for other in config.params.seats() {
-        match store.find::<Gift>(&(event, other))? {
-            Some(_) if other == seat => return Err(Error::WrongState),
-            Some(gift) if !gift.bad => good += 1,
-            _ => {}
-        }
+    let gifts = gifts(store, &config, event)?;
+    let good = gifts.iter().filter(|gift| gift.bad.is_none()).count();
+    let gave = gifts.iter().any(|gift| gift.given.seat() == seat);
+    if gave || now < deadline(&config, &record, gifts.iter()) {
+        return Err(Error::WrongState);
     }
     if good >= config.params.t() || store.get::<Cohort>(&record.cohort)?.warden(seat)?.standing != Standing::Seated {
         return Err(Error::WrongState);

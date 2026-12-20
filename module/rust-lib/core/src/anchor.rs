@@ -403,8 +403,9 @@ pub fn challenge(
         Guilty::Accepted => accepted,
     };
     let mut taken = 0u128;
+    let covers = holder.held;
     for &seat in &guilty {
-        taken = taken.checked_add(holder.exclude(seat)?).ok_or(Error::Corrupt)?;
+        taken = taken.checked_add(holder.exclude(seat, covers)?).ok_or(Error::Corrupt)?;
     }
     let reward = part(taken, config.reward);
     store.pay(Payment::Out { to, amount: reward });

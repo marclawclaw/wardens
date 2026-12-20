@@ -84,6 +84,9 @@ pub struct Timing {
     pub group: u64,
     /// How long LEZ must have shown an event before this warden gives its part. Longer than a block takes to be final.
     pub settle: u64,
+    /// How long this warden still looks after an event that is over, should LEZ replace its block after all. Then it
+    /// deletes its shares of a run of which no secret is left.
+    pub keep: u64,
 }
 
 impl Default for Timing {
@@ -100,6 +103,7 @@ impl Default for Timing {
             silence: 60 * MINUTE,
             group: 15 * MINUTE,
             settle: 10 * MINUTE,
+            keep: 24 * 60 * MINUTE,
         }
     }
 }

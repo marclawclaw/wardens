@@ -11,7 +11,9 @@ Page {
     id: page
 
     readonly property string secretId: app && app.backend ? app.backend.secretId : ""
-    readonly property var secret: app ? app.secret : null
+    // What the field names. While an id is being typed, the page has nothing to say about the one before.
+    readonly property bool named: secretId !== "" && field.text.trim().toLowerCase() === secretId
+    readonly property var secret: app && named ? app.secret : null
     readonly property var raised: app ? Format.job(app.jobs, "raiseEvent", secretId) : null
     readonly property var opened: app ? Format.job(app.jobs, "openRelease", secretId) : null
     readonly property var result: opened && opened.state === "done" ? opened.result : null
@@ -19,9 +21,9 @@ Page {
     LogosFormField {
         Layout.fillWidth: true
         label: qsTr("Secret")
-        error: secret.text === "" || Format.isId(secret.text) ? "" : qsTr("An id is 64 hex digits.")
+        error: field.text === "" || Format.isId(field.text) ? "" : qsTr("An id is 64 hex digits.")
         LogosTextField {
-            id: secret
+            id: field
             objectName: "secret"
             text: page.secretId
             onTextChanged: if (Format.isId(text)) page.app.backend.openSecret(text.trim().toLowerCase())
@@ -152,7 +154,8 @@ Page {
         id: confirm
         objectName: "confirm"
         title: qsTr("Raise this event?")
-        message: qsTr("It cannot be taken back. After a release the secret is its recipient's.")
+        message: qsTr("Event %1 of secret %2. It cannot be taken back, and you pay the wardens for it. After a release the secret is its recipient's.")
+                     .arg(page.secret ? page.secret.events[kind.currentIndex] : "").arg(page.secretId)
         leftActions: [
             LogosButton {
                 text: qsTr("Cancel")

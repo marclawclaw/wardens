@@ -8,7 +8,7 @@ use wardens_core::program::{Action, Caller, EventType, Extension, Head, Request,
 use wardens_core::release::{Event, Gift};
 use wardens_core::tokens::Asset;
 use wardens_core::AccountId;
-use wardens_node::audit::action;
+use wardens_node::audit::{action, shown};
 
 use crate::bytes32;
 
@@ -34,7 +34,7 @@ pub fn secret(secret: &Secret) -> Value {
         "requester": caller(&secret.requester),
         "extension": hex::encode(secret.extension),
         "events": secret.events,
-        "recipient": hex::encode(secret.recipient),
+        "recipient": shown(&secret.recipient),
         "value": secret.value.to_string(),
         "context": hex::encode(secret.context),
         "state": state,
@@ -193,21 +193,23 @@ struct RaiseJson {
 }
 
 /// `{ "secret": hex, "event": position, "point"?: hex }`.
-pub fn raise(text: &str) -> Result<Instruction, String> {
+pub fn raise(text: &str, payer: AccountId) -> Result<Instruction, String> {
     let read: RaiseJson = serde_json::from_str(text).map_err(|error| format!("not an event: {error}"))?;
     let point = read.point.as_deref().map(bytes32).transpose()?;
-    Ok(Instruction::RaiseEvent { secret: bytes32(&read.secret)?, kind: read.event, point })
+    Ok(Instruction::RaiseEvent { secret: bytes32(&read.secret)?, kind: read.event, point, payer })
 }
 
 /// An event and the parts given for it.
 pub fn event(event: &Event, gifts: &[Gift]) -> Value {
-    let parts = gifts.iter().map(|gift| json!({ "seat": gift.given.seat(), "at": gift.at, "wrong": gift.bad }));
+    let parts =
+        gifts.iter().map(|gift| json!({ "seat": gift.given.seat(), "at": gift.at, "wrong": gift.bad.is_some() }));
     json!({
         "secret": hex::encode(event.secret),
         "event": event.kind,
         "action": action(event.action),
-        "point": hex::encode(event.point),
+        "point": shown(&event.point),
         "since": event.since,
+        "due": event.due,
         "previous": event.previous,
         "cohort": event.cohort,
         "parts": parts.collect::<Vec<_>>(),
@@ -238,9 +240,15 @@ mod tests {
         assert_eq!((read.value, read.payer, read.recipient), (u128::MAX, [3; 32], [2; 32]));
         assert!(request(&text.replace("3402", "-402"), [3; 32]).is_err());
         let text = format!(r#"{{ "secret": "{one}", "event": 2 }}"#);
-        assert_eq!(raise(&text), Ok(Instruction::RaiseEvent { secret: [1; 32], kind: 2, point: None }));
+        assert_eq!(
+            raise(&text, [3; 32]),
+            Ok(Instruction::RaiseEvent { secret: [1; 32], kind: 2, point: None, payer: [3; 32] })
+        );
         let text = format!(r#"{{ "secret": "{one}", "event": 2, "point": "{two}" }}"#);
-        assert_eq!(raise(&text), Ok(Instruction::RaiseEvent { secret: [1; 32], kind: 2, point: Some([2; 32]) }));
-        assert!(raise(&text.replace("point", "key")).is_err());
+        assert_eq!(
+            raise(&text, [3; 32]),
+            Ok(Instruction::RaiseEvent { secret: [1; 32], kind: 2, point: Some([2; 32]), payer: [3; 32] })
+        );
+        assert!(raise(&text.replace("point", "key"), [3; 32]).is_err());
     }
 }

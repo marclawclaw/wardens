@@ -51,6 +51,7 @@ use wardens_threshold::{
 const CHALLENGE_TIME: u64 = 20_000;
 /// How long a cohort has to release a secret.
 const RELEASE_TIME: u64 = 60_000;
+const EVENT_FEE: u128 = 11;
 const BEACON_MARGIN: u64 = 1_000;
 /// Past the two minutes that a draw waits in any case.
 const DRAW_TIME: u64 = 300_000;
@@ -129,6 +130,8 @@ async fn main() -> Result<()> {
         challenge_time: CHALLENGE_TIME,
         generation_time: 7_200_000,
         release_time: RELEASE_TIME,
+        event_time: 10_000,
+        event_fee: EVENT_FEE,
     };
     let wrong = Config { program: [0; 32], ..config.clone() };
     client.refused("a configuration for another program", payer, Instruction::Initialize(wrong)).await?;
@@ -492,8 +495,8 @@ impl Smoke {
 
     /// Raises an event of secret `item`. Returns its number, its record, and what its messages are bound to.
     async fn raise(&mut self, item: usize, kind: u8, point: Option<Point>) -> Result<(u64, Event, Scope)> {
-        let raise =
-            Instruction::RaiseEvent { secret: self.secrets[item], kind, point: point.map(|point| point.eighth()) };
+        let (secret, payer) = (self.secrets[item], *self.payer.value());
+        let raise = Instruction::RaiseEvent { secret, kind, point: point.map(|point| point.eighth()), payer };
         let what = ["raise a release", "raise a derivation", "retire a secret"][usize::from(kind)];
         let outcome = self.client.send(what, self.payer, raise).await?;
         let Outcome::Number(number) = outcome else { bail!("{outcome:?}") };
@@ -589,7 +592,8 @@ impl Smoke {
         self.wait_for_complaints(event, &seats).await?;
         self.complete(event, seats).await?;
         ensure!(self.is_over(0).await?, "a released secret is not over");
-        let retire = Instruction::RaiseEvent { secret: self.secrets[0], kind: RETIRE, point: None };
+        let retire =
+            Instruction::RaiseEvent { secret: self.secrets[0], kind: RETIRE, point: None, payer: *self.payer.value() };
         let late = self.client.dry_run(me, &retire).await;
         ensure!(matches!(late, Err(Error::WrongState)), "an event of a secret that is over: {late:?}");
 
@@ -604,7 +608,7 @@ impl Smoke {
         let payer = self.payer;
         let base = EncryptionSecret::random(&mut OsRng).public();
         let (event, record, _) = self.raise(0, DERIVE, Some(base)).await?;
-        wait((record.since + RELEASE_TIME + client::LAG).saturating_sub(now_ms()?)).await;
+        wait((record.due + client::LAG).saturating_sub(now_ms()?)).await;
         let silent = self.seats[1].0;
         let miss = Instruction::Miss { event, seat: 2, proof: self.proof(&silent).await? };
         self.client.send("lose a seat for a missing part", payer, miss).await?;
@@ -680,6 +684,15 @@ impl Smoke {
         }
         for number in 0..head.cohorts {
             owed += self.client.read::<Cohort>(&number).await?.seats.iter().map(|warden| warden.bond).sum::<u128>();
+        }
+        // What the wardens can still earn with events that are not over.
+        for number in 0..head.events {
+            if self.client.read::<Event>(&number).await?.done.is_none() {
+                for seat in self.config.params.seats() {
+                    let gave = self.client.find::<Gift>(&(number, seat)).await?.is_some();
+                    owed += if gave { 0 } else { EVENT_FEE };
+                }
+            }
         }
         let escrowed = self.client.escrowed(&self.config.asset).await?;
         ensure!(escrowed == owed, "{escrowed} in escrow, for {owed}");

@@ -28,6 +28,10 @@ pub fn write_new(path: &Path, contents: &[u8]) -> Result<()> {
 
 /// Reads a file that a caller names, if it is no larger than `most` bytes.
 pub fn read(path: &Path, most: u64) -> Result<Vec<u8>> {
+    // Something else, a pipe for one, may never come to an end.
+    if !fs::metadata(path).map_err(at(path))?.is_file() {
+        return Err(format!("{}: it is not a file", path.display()));
+    }
     let mut contents = Vec::new();
     let mut read = || File::open(path)?.take(most + 1).read_to_end(&mut contents);
     let length = read().map_err(at(path))?;
@@ -91,6 +95,22 @@ mod tests {
         files.remove("key").unwrap();
         files.remove("key").unwrap();
         assert_eq!(files.load("key"), Ok(None));
+        fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn only_files_of_a_fair_size_are_read() {
+        let path = std::env::temp_dir().join(format!("wardens-read-{}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        let (file, pipe) = (path.join("file"), path.join("pipe"));
+        write_new(&file, b"12345").unwrap();
+        assert_eq!(read(&file, 5), Ok(b"12345".to_vec()));
+        assert!(read(&file, 4).is_err());
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        // Nobody writes to it, so opening it would wait for ever.
+        for other in [&pipe, &path, &path.join("none")] {
+            assert!(read(other, 5).is_err());
+        }
         fs::remove_dir_all(&path).unwrap();
     }
 }

@@ -14,6 +14,8 @@ use crate::Result;
 pub trait Ledger {
     /// What the account of a record holds, `None` if there is no such record.
     fn read(&self, key: &Key) -> Result<Option<Vec<u8>>>;
+    /// Forgets what it may remember of earlier reads.
+    fn refresh(&self) {}
     /// Sends a message to the program's root, signed by `account`, and waits until it took effect.
     fn submit(&self, account: &AccountId, message: &Message) -> Result<()>;
 }
