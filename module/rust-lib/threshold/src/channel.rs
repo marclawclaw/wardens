@@ -56,7 +56,7 @@ impl Scope {
 
 /// The private half of an encryption key: a seat's share key or a recipient key.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
-pub struct EncryptionSecret(Scalar);
+pub struct EncryptionSecret(pub(crate) Scalar);
 
 impl EncryptionSecret {
     pub fn random<R: RngCore + CryptoRng>(rng: &mut R) -> Self {

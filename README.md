@@ -14,7 +14,7 @@ value.**
 | Part | Where | State |
 | --- | --- | --- |
 | Threshold engine | [`module/rust-lib/threshold`](module/rust-lib/threshold) | DKG, release, derivation, handover, repair, refresh, reshare |
-| Program rules | [`module/rust-lib/core`](module/rust-lib/core) | Started: the stake pool, the cohort draw, extensions, the beacon, secret requests and their assignment, DKG anchors and fraud proofs |
+| Program rules | [`module/rust-lib/core`](module/rust-lib/core) | Started: the stake pool, the cohort draw, extensions, the beacon, secret requests and their assignment, DKG anchors and fraud proofs, registration and bonds |
 | `wardens` LEZ program | [`program/`](program) | Runs the rules above on a local LEZ v0.4.1 sequencer. Cohorts are seated without a draw, so for devnets only |
 | `wardens_module`, the Logos Core module | `module/` | To do |
 | `wardens_ui`, the Basecamp app | `ui/` | To do |
