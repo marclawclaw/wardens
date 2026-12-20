@@ -13,7 +13,7 @@ use wardens_core::message::Instruction;
 use wardens_core::program::{Config, Head, State};
 use wardens_core::transcript::{Anchor, Leaf, SignedDeal, Transcript};
 use wardens_threshold::{
-    dkg, Complaint, EncryptionSecret, KeyPackage, Point, Recipients, Round, Scope, Seat, SecretId,
+    dkg, Complaint, EncryptionSecret, KeyPackage, Point, PublicKeyPackage, Recipients, Round, Scope, Seat, SecretId,
 };
 
 use crate::cohorts::Membership;
@@ -24,8 +24,9 @@ use crate::{rank, Chat, Node, Result, RunStatus};
 /// A batch this warden has its shares of.
 pub(crate) struct Batch {
     pub transcript: Transcript,
-    /// Its share of each secret.
+    /// Its share of each secret, and what is public about all shares.
     pub keys: Vec<KeyPackage>,
+    pub publics: Vec<PublicKeyPackage>,
 }
 
 /// An offer that this warden has checked and accepts.
@@ -79,7 +80,13 @@ fn failed(error: impl std::fmt::Debug) -> String {
     format!("{error:?}")
 }
 
-fn round(config: &Config, cohort: u64, run: u64, record: &Cohort, secrets: &[SecretId]) -> Result<(Scope, Round)> {
+pub(crate) fn round(
+    config: &Config,
+    cohort: u64,
+    run: u64,
+    record: &Cohort,
+    secrets: &[SecretId],
+) -> Result<(Scope, Round)> {
     let keys = record.seats.iter().map(|warden| Point::from_bytes(warden.share_key));
     let keys = keys.collect::<Option<Vec<_>>>().ok_or("a share key is no point")?;
     let scope = anchor::scope(config, cohort, run);
@@ -114,7 +121,7 @@ fn open(
     };
     let params = *round.recipients().params();
     let transcript = Transcript::new(params, round.secrets().len(), &qualified, deals).ok_or("not a DKG's deals")?;
-    Ok(Opened::Sound(Batch { transcript, keys }))
+    Ok(Opened::Sound(Batch { transcript, keys, publics }))
 }
 
 impl Work {
@@ -225,7 +232,7 @@ fn deal_file(cohort: u64, run: u64) -> String {
 }
 
 /// Named by the anchor: a warden may accept several in a run, and only one counts.
-fn batch_file(cohort: u64, run: u64, digest: &[u8; 32]) -> String {
+pub(crate) fn batch_file(cohort: u64, run: u64, digest: &[u8; 32]) -> String {
     format!("batch-{cohort}-{run}-{}", hex::encode(&digest[..8]))
 }
 

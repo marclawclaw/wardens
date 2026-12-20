@@ -48,8 +48,9 @@ pub enum Phase {
 pub struct Cohort {
     /// In the order drawn. A seat never goes to another warden because its own is away.
     pub seats: Vec<Warden>,
-    /// The pool it was drawn from, and the number of the beacon value that drew it.
+    /// The pool it was drawn from, as it was when the draw was started, and the number of the beacon value that drew it.
     pub pool: Node,
+    pub started: u64,
     pub beacon: u64,
     pub phase: Phase,
     /// What its active secrets reserve of each seat's bond.

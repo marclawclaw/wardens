@@ -243,6 +243,7 @@ fn timing() -> Timing {
         check_in: 5 * MINUTE,
         silence: 20 * MINUTE,
         group: 8 * MINUTE,
+        settle: 2 * MINUTE,
     }
 }
 
@@ -362,8 +363,9 @@ impl World {
     }
 
     fn request_from(&self, first: usize, count: usize) -> Vec<SecretId> {
-        let event = EventType { action: Action::Release, raiser: Caller::Account(USER) };
-        let extension = Extension { requesters: vec![Caller::Account(USER)], events: vec![event] };
+        let event = |action| EventType { action, raiser: Caller::Account(USER) };
+        let events = [Action::Release, Action::Derive, Action::Retire].map(event).to_vec();
+        let extension = Extension { requesters: vec![Caller::Account(USER)], events };
         let known = prepare(&self.lez, Caller::Account(USER), 0, Instruction::RegisterExtension(extension.clone()));
         if let Ok((_, message)) = known {
             self.lez.submit(&USER, &message).unwrap();
@@ -372,8 +374,14 @@ impl World {
         let extension = self.lez.0.borrow().keys().find(|key| key[0] == id[0]).unwrap()[1..].try_into().unwrap();
         let recipient = EncryptionSecret::random(&mut ChaCha20Rng::seed_from_u64(7)).public().eighth();
         let request = |i| {
-            let request =
-                Request { extension, events: vec![0], recipient, value: 1000, context: [i as u8; 32], payer: USER };
+            let request = Request {
+                extension,
+                events: vec![0, 1, 2],
+                recipient,
+                value: 1000,
+                context: [i as u8; 32],
+                payer: USER,
+            };
             let Outcome::Id(id) = self.user(Instruction::RequestSecret(request)) else { unreachable!() };
             id
         };
@@ -646,3 +654,5 @@ fn a_warden_that_missed_a_run_gets_its_shares() {
 }
 
 mod attacks;
+mod audits;
+mod releases;

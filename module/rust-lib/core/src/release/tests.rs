@@ -90,6 +90,7 @@ impl World {
                 context: [0; 32],
                 reservation: RESERVED,
                 state: State::Active { cohort, run: 0, item: item as u16, key },
+                drawn: None,
                 last: None,
             };
             chain.write(id, &secret);

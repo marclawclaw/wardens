@@ -567,9 +567,11 @@ dependencies = [
  "rand_chacha",
  "rand_core",
  "serde",
+ "serde_json",
  "sha2",
  "wardens-core",
  "wardens-threshold",
+ "zeroize",
 ]
 
 [[package]]

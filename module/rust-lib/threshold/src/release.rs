@@ -78,6 +78,34 @@ pub fn judge_share(
     }
 }
 
+/// Opens a released secret from its first `needed` contributions, for who knows no more of it than its `P`. `None` if one of
+/// them is wrong: it takes every `Y_i` to tell which.
+pub fn open_right_shares(
+    scope: &Scope,
+    secret: &SecretId,
+    public: &Point,
+    needed: usize,
+    contributions: &[Contribution],
+    key: &EncryptionSecret,
+) -> Result<Option<Zeroizing<Scalar>>, Error> {
+    if scope.operation != Operation::Release {
+        return Err(Error::WrongOperation);
+    }
+    let sound: Vec<_> = contributions.iter().filter(|share| proven(scope, secret, share)).take(needed).collect();
+    if needed == 0 || sound.len() < needed {
+        return Err(Error::NotEnough { needed, have: sound.len(), faults: Vec::new() });
+    }
+    let seats: Vec<_> = sound.iter().map(|share| share.seat).collect();
+    let mut opened = Zeroizing::new(Scalar::ZERO);
+    for (contribution, coefficient) in sound.iter().zip(lagrange(&seats, None)?) {
+        let context = scope.context(contribution.seat, secret);
+        let (key_sent, seat) = (contribution.ephemeral.key, contribution.seat);
+        let channel = Channel { context, key: key_sent, receiver: key.public(), seat };
+        *opened += coefficient * *channel.unseal(secret, &channel.receive(key), &contribution.share);
+    }
+    Ok((Point::base(&opened) == *public).then_some(opened))
+}
+
 impl<'a> Release<'a> {
     pub fn new(scope: Scope, secret: SecretId, public: &'a PublicKeyPackage, recipient: Point) -> Result<Self, Error> {
         if !matches!(scope.operation, Operation::Release | Operation::Handover) {
