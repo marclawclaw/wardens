@@ -7,6 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
+sha2 = { version = "0.10", default-features = false }
 wardens-core = { path = "../../../../module/rust-lib/core" }
 wardens-threshold = { path = "../../../../module/rust-lib/threshold" }
 frost-core = { version = "=3.0.0", default-features = false, features = ["serialization"] }

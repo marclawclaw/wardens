@@ -94,6 +94,11 @@ pub struct Assembly(BTreeMap<Address, Vec<Unfinished>>);
 type Unfinished = ([u8; 32], Vec<Option<Vec<u8>>>);
 
 impl Assembly {
+    #[cfg(test)]
+    pub fn senders(&self) -> usize {
+        self.0.len()
+    }
+
     /// Takes in a chat message. Returns the message it completes.
     pub fn take(&mut self, from: Address, text: &str) -> Option<Talk> {
         let frame = Frame::try_from_slice(&STANDARD.decode(text.strip_prefix(PREFIX)?).ok()?).ok()?;

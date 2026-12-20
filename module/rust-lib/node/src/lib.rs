@@ -13,7 +13,7 @@ pub mod talk;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
@@ -107,8 +107,8 @@ pub struct Event {
 
 /// Events kept for whoever asks.
 const MAX_EVENTS: usize = 200;
-/// Messages kept for later, because they are about a run that this node has not seen on LEZ yet.
-const MAX_WAITING: usize = 512;
+/// Messages of each seat kept for later, because they are about a run that this node has not seen on LEZ yet.
+const MAX_EARLY: usize = 8;
 /// Pools kept, for a draw that goes by an earlier one.
 const MAX_POOLS: usize = 4;
 
@@ -130,7 +130,7 @@ pub struct Node {
     /// The latest pools, by their roots.
     pools: VecDeque<(Root, Pool)>,
     assembly: Assembly,
-    heard: VecDeque<(Address, Talk)>,
+    early: VecDeque<(Address, Talk)>,
     /// When something was first seen to be due, and when it was last tried.
     due: BTreeMap<String, u64>,
     tried: BTreeMap<String, u64>,
@@ -184,21 +184,35 @@ impl Node {
             secrets: BTreeMap::new(),
             pools: VecDeque::new(),
             assembly: Assembly::default(),
-            heard: VecDeque::new(),
+            early: VecDeque::new(),
             due: BTreeMap::new(),
             tried: BTreeMap::new(),
             events: VecDeque::new(),
         })
     }
 
-    /// Takes in a message from Logos Chat. `from` is the sender, which Logos Chat vouches for.
-    pub fn hear(&mut self, from: Address, text: &str) {
-        if from == self.chat || self.heard.len() >= MAX_WAITING {
+    /// Takes in a message from Logos Chat. `from` is the sender, which Logos Chat vouches for, and `group` where it came.
+    ///
+    /// Anyone can write to this warden. Only who has a seat with it is listened to, and no seat can take up the room of
+    /// another.
+    pub fn hear(&mut self, from: Address, group: &str, text: &str, now: u64) {
+        if from == self.chat || !self.cohorts.values().any(|member| member.has_seat(&from)) {
             return;
         }
-        if let Some(talk) = self.assembly.take(from, text) {
-            self.heard.push_back((from, talk));
+        let Some(talk) = self.assembly.take(from, text) else { return };
+        let Some(member) = self.cohorts.get_mut(&talk.cohort) else { return };
+        member.hear_in(&from, group, now);
+        if let Some(talk) = member.hear(&from, talk, now) {
+            let known = self.early.iter().filter(|(other, early)| *other == from && early.cohort == talk.cohort);
+            if known.count() < MAX_EARLY {
+                self.early.push_back((from, talk));
+            }
         }
+    }
+
+    /// Whose messages this node takes in.
+    pub fn wardens(&self) -> BTreeSet<Address> {
+        self.cohorts.values().flat_map(Membership::addresses).filter(|address| *address != self.chat).collect()
     }
 
     /// Looks at everything once, and does what is due.
@@ -214,7 +228,7 @@ impl Node {
         let own: Option<Registration> = reader.find(&self.account)?;
         self.follow_cohorts(&reader, &head, now)?;
         self.follow_requests(&reader, &head)?;
-        self.listen(chat, now);
+        self.listen(now);
         // One thing that fails must not keep the others from being done.
         let steps = [
             self.join_in(&reader, &head, own.as_ref(), now),
@@ -367,8 +381,9 @@ pub struct CohortStatus {
     pub phase: String,
     /// The chat this warden uses, if there is one.
     pub group: Option<String>,
-    /// Seats in that group, this one included.
+    /// Seats in that group, this one included, and those of them that were heard there lately.
     pub in_group: usize,
+    pub heard_in_group: usize,
     /// When each seat was last heard, by seat. `None` for this one and for seats never heard.
     pub heard: BTreeMap<u16, Option<u64>>,
     /// The run under way.

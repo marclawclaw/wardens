@@ -8,6 +8,7 @@ use wardens_core::formation::{self, Formation, Ready};
 use wardens_core::message::Instruction;
 use wardens_core::pool::Pool;
 use wardens_core::program::{Capacities, Head, Requested, Secret, State};
+use wardens_threshold::SecretId;
 
 use crate::ledger::{in_time, Reader};
 use crate::{Node, Result, MAX_POOLS};
@@ -145,32 +146,54 @@ impl Node {
         let waiting: Vec<_> = self.secrets.iter().map(|(&number, (id, secret))| (number, *id, secret.state)).collect();
         let mut phases = BTreeMap::new();
         let mut assigned = 0;
+        let mut failed = Ok(());
         for (number, id, state) in waiting {
-            match state {
-                State::Pending { since, .. } if assigned < ASSIGNED_AT_ONCE => {
-                    let Some((beacon, _)) = reader.beacon_for(head, since)? else { continue };
-                    // Whoever has the turn at one goes on with the next.
-                    let what = format!("assign secret {number}, requested at {since}");
-                    if assigned == 0 && !self.my_turn_in_pool(&what, head, own, now) {
-                        return Ok(());
-                    }
-                    self.act(reader.0, now, &what, Instruction::Assign { secret: id, beacon })?;
-                    assigned += 1;
-                }
-                State::Assigned { cohort, since, .. } => {
-                    let phase = match phases.get(&cohort) {
-                        Some(phase) => *phase,
-                        None => *phases.entry(cohort).or_insert(reader.get::<Cohort>(&cohort)?.phase),
-                    };
-                    let what = format!("take secret {number} back from cohort {cohort}");
-                    let given_up = phase == Phase::Closed || !in_time(&head.config, since, now);
-                    if given_up && self.my_turn_in_pool(&what, head, own, now) {
-                        // The last run may still make it. Then the program refuses.
-                        self.act(reader.0, now, &what, Instruction::Reassign { secret: id })?;
-                    }
-                }
-                _ => {}
+            // One secret that cannot be placed must not hold up the others.
+            if let Err(error) = self.place(reader, head, own, number, id, state, &mut phases, &mut assigned, now) {
+                failed = Err(error);
             }
+        }
+        failed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place(
+        &mut self,
+        reader: &Reader,
+        head: &Head,
+        own: Option<&Registration>,
+        number: u64,
+        id: SecretId,
+        state: State,
+        phases: &mut BTreeMap<u64, Phase>,
+        assigned: &mut usize,
+        now: u64,
+    ) -> Result<()> {
+        match state {
+            State::Pending { since, .. } if *assigned < ASSIGNED_AT_ONCE => {
+                let Some((beacon, _)) = reader.beacon_for(head, since)? else { return Ok(()) };
+                // Whoever has the turn at one goes on with the next.
+                let what = format!("assign secret {number}, requested at {since}");
+                if *assigned == 0 && !self.my_turn_in_pool(&what, head, own, now) {
+                    *assigned = ASSIGNED_AT_ONCE;
+                    return Ok(());
+                }
+                *assigned += 1;
+                self.act(reader.0, now, &what, Instruction::Assign { secret: id, beacon })?;
+            }
+            State::Assigned { cohort, since, .. } => {
+                let phase = match phases.get(&cohort) {
+                    Some(phase) => *phase,
+                    None => *phases.entry(cohort).or_insert(reader.get::<Cohort>(&cohort)?.phase),
+                };
+                let what = format!("take secret {number} back from cohort {cohort}");
+                let given_up = phase == Phase::Closed || !in_time(&head.config, since, now);
+                if given_up && self.my_turn_in_pool(&what, head, own, now) {
+                    // The last run may still make it. Then the program refuses.
+                    self.act(reader.0, now, &what, Instruction::Reassign { secret: id })?;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }

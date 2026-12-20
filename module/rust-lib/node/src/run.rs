@@ -36,15 +36,15 @@ struct Built {
 }
 
 /// Deals of a batch that another warden is asked for.
-#[derive(Default)]
 pub(crate) struct Fetch {
     from: Seat,
+    dealers: Vec<Seat>,
     deals: BTreeMap<Seat, SignedDeal>,
 }
 
 impl Fetch {
     pub fn hear(&mut self, seat: Seat, deal: SignedDeal) {
-        if seat == self.from {
+        if seat == self.from && self.dealers.contains(&deal.deal.dealer) {
             self.deals.insert(deal.deal.dealer, deal);
         }
     }
@@ -143,6 +143,9 @@ impl Work {
                 self.verdicts.insert(seat);
                 // Each seat may have one about each other.
                 for complaint in complaints.into_iter().filter(|complaint| complaint.seat == seat) {
+                    if cohort.warden(complaint.accused).is_err() {
+                        continue;
+                    }
                     let known = |known: &Complaint| (known.seat, known.accused) == (seat, complaint.accused);
                     if !self.complaints.iter().any(known) {
                         self.complain(complaint);
@@ -198,24 +201,22 @@ impl Work {
         }
         let Ok(dealer) = cohort.warden(id.0) else { return };
         let Some(key) = Point::from_bytes(dealer.share_key) else { return };
-        // A dealer makes one. More are kept only if someone says that they count.
+        // A dealer makes one. A second shows that it plays tricks, and more are kept only if someone says that they count.
         let known = self.deals.keys().filter(|(known, _)| *known == id.0).count();
         let offered = self.offers.values().flatten().flatten().any(|offered| *offered == id);
         if dealer.standing == Standing::Seated
-            && (known == 0 || offered && known < MAX_DEALS)
+            && (known < 2 || offered && known < MAX_DEALS)
             && deal.holds(&self.scope, &self.record.secrets, &key)
         {
             self.deals.insert(id, deal);
         }
     }
 
-    /// One deal of each dealer.
+    /// The deals of those who made one. Who signed several may have given each warden another, so that no two wardens
+    /// would agree on which counts.
     fn chosen(&self) -> Vec<SignedDeal> {
-        let mut chosen: BTreeMap<Seat, &SignedDeal> = BTreeMap::new();
-        for ((dealer, _), deal) in &self.deals {
-            chosen.entry(*dealer).or_insert(deal);
-        }
-        chosen.into_values().cloned().collect()
+        let several = |dealer: Seat| self.deals.keys().filter(|(other, _)| *other == dealer).count() > 1;
+        self.deals.iter().filter(|((dealer, _), _)| !several(*dealer)).map(|(_, deal)| deal.clone()).collect()
     }
 }
 
@@ -341,7 +342,7 @@ impl Node {
         }
         if self.try_again(&format!("fetch run {run} of cohort {cohort}"), 5 * self.timing.again, now) {
             let Some((from, address)) = self.any_other(member) else { return Ok(None) };
-            member.fetches.insert(run, Fetch { from, deals: BTreeMap::new() });
+            member.fetches.insert(run, Fetch { from, dealers: anchor.dealers.clone(), deals: BTreeMap::new() });
             tell(chat, &address, cohort, About::Lost { run })?;
         }
         Ok(None)
@@ -369,6 +370,8 @@ impl Node {
                 tell(chat, &address, cohort, About::Kept { run, deal })?;
             }
             self.note(now, format!("gave seat {seat} the deals of run {run} of cohort {cohort}"));
+            // A few bytes ask for a lot. The next one waits for the next look.
+            return Ok(());
         }
         Ok(())
     }
@@ -446,7 +449,7 @@ impl Node {
     fn start(&mut self, reader: &Reader, head: &Head, number: u64, member: &mut Membership, now: u64) -> Result<()> {
         let stalled = member.record.warden(member.seat).map_err(failed)?.stalled;
         // Without a quorum to talk to, it would come to nothing.
-        if member.record.phase != Phase::Open || stalled || member.in_group.len() < head.config.quorum.into() {
+        if member.record.phase != Phase::Open || stalled || member.present < head.config.quorum.into() {
             return Ok(());
         }
         let mut oldest = u64::MAX;
