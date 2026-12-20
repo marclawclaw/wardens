@@ -22,11 +22,11 @@ Challenges to the anchor of a full batch of 64 secrets, reading the records incl
 
 | What is wrong | 11 of 16 | 22 of 32 | Message, 22 of 32 |
 | --- | ---: | ---: | ---: |
-| A leaf is malformed | 158,061 | 215,641 | 2.2 KB |
-| A point is outside the subgroup | 1,182,774 | 1,240,354 | 2.2 KB |
+| A leaf is malformed | 158,061 | 215,641 | 2.3 KB |
+| A point is outside the subgroup | 1,182,774 | 1,240,354 | 2.3 KB |
 | An ephemeral key is not proven | 909,886 | 922,770 | 0.5 KB |
-| A dealer did not sign its deal | 1,051,652 | 1,107,382 | 2.6 KB |
-| A constant term is not proven | 951,143 | 1,013,868 | 2.2 KB |
+| A dealer did not sign its deal | 1,051,652 | 1,107,382 | 2.8 KB |
+| A constant term is not proven | 951,143 | 1,013,868 | 2.3 KB |
 | A sum over the dealers | 2,312,996 | 5,769,123 | 73 KB |
 | `P` is not the sum | 118,506 | 144,525 | 1.1 KB |
 | A public share | 935,134 | 1,728,607 | 1.5 KB |
@@ -34,21 +34,37 @@ Challenges to the anchor of a full batch of 64 secrets, reading the records incl
 
 ## Whole transactions
 
-On a local LEZ v0.4.1 sequencer (`program/smoke`), with every record's account included. A batch is 64 secrets. The
-bond rows are at 3 of 5 with a native bond; the others were measured just before bonds were added, which costs each
-transaction about 10,000 cycles more.
+On a local LEZ v0.4.1 sequencer (`program/smoke`), with every record's account included, a native bond and batches of 64
+secrets. Each is the largest of its kind in the run. With a bond in a token of `lez-programs`, a transaction that moves it
+costs some 65,000 to 90,000 cycles more.
 
 | Transaction | 11 of 16 | 22 of 32 | Bytes, 22 of 32 |
 | --- | ---: | ---: | ---: |
-| Request a secret | 171,729 | 171,729 | 1,057 |
-| Assign a secret | 117,632 | 117,608 | 1,160 |
-| Start a run over a batch | 2,311,453 | 2,369,579 | 23,171 |
-| Accept an anchor | 468,895 | 513,476 | 9,691 |
-| Challenge a wrong `P` | 387,560 | 460,608 | 8,209 |
-| Challenge a wrong encrypted share | 4,420,500 | 5,459,279 | 10,171 |
-| Activate a batch | 2,829,261 | 2,903,202 | 25,154 |
-| Register as a warden | 885,176 | 885,176 | 1,000 |
-| Unbond, then collect | 111,072 | 111,072 | 1,594 |
+| Register as a warden | 1,050,294 | 1,055,856 | 2,220 |
+| Add to a bond | 215,785 | 215,785 | 1,896 |
+| Ask for a bond back | 205,282 | 205,282 | 1,766 |
+| Collect it | 82,451 | 82,451 | 940 |
+| Rejoin after being away | 203,070 | 203,146 | 1,897 |
+| Start a draw | 96,606 | 96,606 | 830 |
+| Post a beacon value | 79,666 | 79,666 | 794 |
+| Post the draw | 2,044,791 | 4,678,460 | 32,989 |
+| Say READY | 129,813 | 183,875 | 3,663 |
+| Form the cohort | 2,754,764 | 5,394,734 | 38,595 |
+| Request a secret | 194,466 | 194,466 | 1,219 |
+| Assign a secret | 233,119 | 285,911 | 4,084 |
+| Find no cohort with room | 144,621 | 144,621 | 1,259 |
+| Take a secret back from a closed cohort | 279,136 | 332,906 | 5,939 |
+| Start a run over a batch | 2,789,606 | 2,863,382 | 24,337 |
+| Accept an anchor | 484,171 | 534,075 | 10,275 |
+| Activate a batch | 2,956,298 | 3,052,709 | 26,893 |
+| Challenge a wrong `P` | 403,169 | 498,991 | 8,990 |
+| Challenge a wrong encrypted share | 5,245,502 | 6,330,585 | 10,949 |
+| Summon a warden over four secrets | 283,543 | 337,313 | 5,034 |
+| Answer it | 2,773,235 | 2,830,360 | 11,259 |
+| Take the seat of one that did not answer | 346,863 | 420,444 | 4,853 |
+
+A wrong sum was not sent to a sequencer. Its check is the largest above, 5.8M cycles, and the records around it cost some
+0.4M to 0.7M more, as for the other challenges.
 
 ## What follows for the `wardens` program
 
@@ -64,4 +80,5 @@ transaction about 10,000 cycles more.
   for checking that public shares interpolate to `P`.
 - **Anything wrong in a DKG can be shown in one public transaction,** because the transcript carries sums that split the
   one check that would be too large.
-- **A whole cohort is drawn in one public transaction,** with room for the records it creates.
+- **A whole cohort is drawn in one public transaction, and formed in another.** Forming it changes every warden's place in
+  the pool, the most expensive step for a cohort of 32 after a challenge.
