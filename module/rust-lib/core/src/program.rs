@@ -273,18 +273,35 @@ impl Capacities {
     }
 
     /// Keeps these capacities for an assignment to go by, under their digest.
-    fn keep(&self, store: &mut Store) -> Result<[u8; 32], Error> {
+    fn keep(&self, store: &mut Store, now: u64) -> Result<[u8; 32], Error> {
         let digest = self.digest();
-        if store.find::<Snapshot>(&digest)?.is_none() {
-            store.put(&digest, &Snapshot(self.clone()))?;
+        let known = store.find::<Snapshot>(&digest)?;
+        // One that comes back after a while is new again.
+        if known.is_none_or(|known| now >= known.made.saturating_add(SNAPSHOT_LIFE / 2)) {
+            store.put(&digest, &Snapshot { capacities: self.clone(), made: now })?;
         }
         Ok(digest)
     }
+
+    /// Writes them, with their snapshot. Returns its digest.
+    pub(crate) fn save(&self, store: &mut Store, now: u64) -> Result<[u8; 32], Error> {
+        store.put(&(), self)?;
+        self.keep(store, now)
+    }
 }
 
-/// The capacities as they were when a secret began to wait, by their digest.
+/// How long a request may name a snapshot of the capacities after it was made, or since they were last seen to be the
+/// same. A request names one, and need not read the capacities themselves: every assignment changes them, and a request
+/// that claimed them would not get through while secrets are being assigned. The requester chooses among the snapshots
+/// of the last minutes, before the beacon value that decides is known.
+pub const SNAPSHOT_LIFE: u64 = 10 * 60_000;
+
+/// The capacities as they were at some time, by their digest.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct Snapshot(pub Capacities);
+pub struct Snapshot {
+    pub capacities: Capacities,
+    pub made: u64,
+}
 
 impl Record for Snapshot {
     const TAG: u8 = 16;
@@ -314,6 +331,8 @@ pub struct Request {
     pub context: [u8; 32],
     /// The account that pays the fee. It signs the payment, whoever the requester is.
     pub payer: AccountId,
+    /// The digest of a [`Snapshot`] of the capacities from the last [`SNAPSHOT_LIFE`], which the draw goes by.
+    pub capacities: [u8; 32],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -360,7 +379,7 @@ pub enum State {
 }
 
 /// Starts the program, once.
-pub fn initialize(store: &mut Store, config: Config) -> Result<(), Error> {
+pub fn initialize(store: &mut Store, now: u64, config: Config) -> Result<(), Error> {
     if !config.sound() {
         return Err(Error::Invalid);
     }
@@ -369,6 +388,7 @@ pub fn initialize(store: &mut Store, config: Config) -> Result<(), Error> {
         &Head { config, beacons: 0, requests: 0, events: 0, cohorts: 0, kept: 0, short: false, slots: 0 },
     )?;
     store.create(&(), &Capacities::default())?;
+    Capacities::default().keep(store, now)?;
     store.create(&(), &PoolRoot(Node::empty()))?;
     store.create(&(), &Formation::None)
 }
@@ -463,7 +483,16 @@ pub fn request_secret(store: &mut Store, caller: Caller, now: u64, request: &Req
     let fee = request.value.checked_mul(head.config.fee.into()).ok_or(Error::TooMuch)?.div_ceil(MILLION.into());
     head.keep(fee);
     store.pay(Payment::In { from: request.payer, amount: fee });
-    let capacities = store.get::<Capacities>(&())?.keep(store)?;
+    let snapshot: Snapshot = store.get(&request.capacities)?;
+    // An older one is good if it is what there is now. That reads what assignments change, but they are not under way.
+    if now >= snapshot.made.saturating_add(SNAPSHOT_LIFE) {
+        let current: Capacities = store.get(&())?;
+        if current.digest() != request.capacities {
+            return Err(Error::WrongState);
+        }
+        current.keep(store, now)?;
+    }
+    let capacities = request.capacities;
     let secret = Secret {
         requester: caller,
         extension: request.extension,
@@ -520,7 +549,7 @@ pub fn assign(store: &mut Store, now: u64, id: &SecretId, beacon: u64) -> Result
     let randomness = first_beacon_after(store, &head.config, beacon, since)?;
 
     let mut current: Capacities = store.get(&())?;
-    let snapshot = store.get::<Snapshot>(&capacities)?.0;
+    let snapshot = store.get::<Snapshot>(&capacities)?.capacities;
     for cohort in order(id, &randomness, snapshot) {
         let Some(position) = current.0.iter().position(|capacity| capacity.cohort == cohort) else { continue };
         // First what needs no other record: there can be many full cohorts.
@@ -535,14 +564,13 @@ pub fn assign(store: &mut Store, now: u64, id: &SecretId, beacon: u64) -> Result
         current.0[position].free -= secret.reservation;
         secret.state = State::Assigned { cohort, since: now, run: None };
         secret.drawn = Some(Drawn { since, capacities, beacon });
-        store.put(&(), &current)?;
+        current.save(store, now)?;
         store.put(id, &secret)?;
         return Ok(Some(cohort));
     }
     head.short = true;
     store.put(&(), &head)?;
-    store.put(&(), &current)?;
-    secret.state = State::Pending { since: now, capacities: current.keep(store)? };
+    secret.state = State::Pending { since: now, capacities: current.save(store, now)? };
     store.put(id, &secret)?;
     Ok(None)
 }
@@ -573,32 +601,30 @@ pub fn reassign(store: &mut Store, now: u64, id: &SecretId) -> Result<(), Error>
         }
     }
     let capacities = if holder.phase == Phase::Closed {
-        unlist(store, cohort)?
+        unlist(store, now, cohort)?
     } else {
         let mut capacities: Capacities = store.get(&())?;
         let own = capacities.0.iter_mut().find(|capacity| capacity.cohort == cohort).ok_or(Error::Corrupt)?;
         own.free = own.free.checked_add(secret.reservation).ok_or(Error::Corrupt)?;
-        store.put(&(), &capacities)?;
-        capacities
+        capacities.save(store, now)?
     };
-    secret.state = State::Pending { since: now, capacities: capacities.keep(store)? };
+    secret.state = State::Pending { since: now, capacities };
     store.put(id, &secret)
 }
 
 /// What room a closed cohort had left does not count any more.
-fn unlist(store: &mut Store, cohort: u64) -> Result<Capacities, Error> {
+fn unlist(store: &mut Store, now: u64, cohort: u64) -> Result<[u8; 32], Error> {
     let mut capacities: Capacities = store.get(&())?;
     capacities.0.retain(|capacity| capacity.cohort != cohort);
-    store.put(&(), &capacities)?;
-    Ok(capacities)
+    capacities.save(store, now)
 }
 
 /// Anyone takes a closed cohort off the list of capacities, where it keeps the place of another.
-pub fn retire_cohort(store: &mut Store, cohort: u64) -> Result<(), Error> {
+pub fn retire_cohort(store: &mut Store, now: u64, cohort: u64) -> Result<(), Error> {
     if store.get::<Cohort>(&cohort)?.phase != Phase::Closed {
         return Err(Error::WrongState);
     }
-    unlist(store, cohort).map(|_| ())
+    unlist(store, now, cohort).map(|_| ())
 }
 
 #[cfg(test)]

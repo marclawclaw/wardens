@@ -186,7 +186,7 @@ pub fn raise(
     secret.last = Some(number);
     if retires {
         secret.state = State::Over { cohort, run, item, key };
-        free(store, &mut head, &mut holder, cohort, &secret)?;
+        free(store, now, &mut head, &mut holder, cohort, &secret)?;
     }
     store.put(&cohort, &holder)?;
     store.put(id, &secret)?;
@@ -208,7 +208,14 @@ pub fn deadline<'a, G: 'a>(config: &Config, event: &Event, gifts: impl Iterator<
 }
 
 /// The secret needs no cover any more. The caller stores `head` and `holder`.
-fn free(store: &mut Store, head: &mut Head, holder: &mut Cohort, cohort: u64, secret: &Secret) -> Result<(), Error> {
+fn free(
+    store: &mut Store,
+    now: u64,
+    head: &mut Head,
+    holder: &mut Cohort,
+    cohort: u64,
+    secret: &Secret,
+) -> Result<(), Error> {
     holder.held = holder.held.checked_sub(secret.reservation).ok_or(Error::Corrupt)?;
     // What was left to a seat at fault, because it covered this secret too.
     for warden in holder.seats.iter_mut().filter(|warden| warden.standing == Standing::Excluded) {
@@ -222,7 +229,7 @@ fn free(store: &mut Store, head: &mut Head, holder: &mut Cohort, cohort: u64, se
     let mut capacities: Capacities = store.get(&())?;
     if let Some(own) = capacities.0.iter_mut().find(|capacity| capacity.cohort == cohort) {
         own.free = own.free.checked_add(secret.reservation).ok_or(Error::Corrupt)?;
-        store.put(&(), &capacities)?;
+        capacities.save(store, now)?;
     }
     Ok(())
 }
@@ -351,7 +358,7 @@ pub fn complete(store: &mut Store, now: u64, event: u64, seats: &[Seat]) -> Resu
         let State::Active { cohort, run, item, key } = secret.state else { return Err(Error::Corrupt) };
         secret.state = State::Over { cohort, run, item, key };
         let (mut holder, kept) = (store.get::<Cohort>(&cohort)?, head.kept);
-        free(store, &mut head, &mut holder, cohort, &secret)?;
+        free(store, now, &mut head, &mut holder, cohort, &secret)?;
         store.put(&cohort, &holder)?;
         store.put(&record.secret, &secret)?;
         // Only then, so as not to get in the way of everything else.

@@ -42,7 +42,8 @@ impl Chain {
 
     fn sound(&self, value: u128) -> Request {
         let recipient = EncryptionSecret::from_bytes([5; 32]).unwrap().public().eighth();
-        Request { extension: extension_id(), events: vec![0, 2], recipient, value, context: [0; 32], payer: PAYER }
+        let (extension, capacities) = (extension_id(), self.snapshot());
+        Request { extension, events: vec![0, 2], recipient, value, context: [0; 32], payer: PAYER, capacities }
     }
 
     fn beacon(&mut self, entropy: u8, made_at: u64) -> Result<u64, Error> {
@@ -54,7 +55,7 @@ impl Chain {
     fn snapshot(&self) -> [u8; 32] {
         let capacities = self.capacities();
         let digest = hash("capacities", &[&borsh::to_vec(&capacities).unwrap()]);
-        assert_eq!(self.read::<Snapshot>(&digest).0, capacities);
+        assert_eq!(self.read::<Snapshot>(&digest).capacities, capacities);
         digest
     }
 
@@ -255,7 +256,7 @@ fn cohorts_are_drawn_by_capacity_and_never_overcommitted() {
 fn the_program_starts_once_with_a_sound_configuration() {
     let mut chain = chain_with(u128::MAX / MAX_COHORTS as u128);
     let config = chain.read::<Head>(&()).config;
-    assert_eq!(chain.run(|store| initialize(store, config.clone())), Err(Error::Exists));
+    assert_eq!(chain.run(|store| initialize(store, 0, config.clone())), Err(Error::Exists));
     let wrong = [
         Config { margin: 100, ..config.clone() },
         Config { seat_bond: 0, ..config.clone() },
@@ -273,7 +274,7 @@ fn the_program_starts_once_with_a_sound_configuration() {
     ];
     for config in wrong {
         let mut store = Store::new([0, 3, 10, 11].map(|tag| (vec![tag], None)));
-        assert_eq!(initialize(&mut store, config), Err(Error::Invalid));
+        assert_eq!(initialize(&mut store, 0, config), Err(Error::Invalid));
     }
 }
 
@@ -366,12 +367,12 @@ fn a_closed_cohort_gives_back_what_it_did_not_make() {
     let ids = chain.assigned(&[10, 20]);
     let late = chain.request(30).unwrap();
     assert_eq!(chain.reassign(&ids[0]), Err(Error::WrongState), "the cohort is open, and has time");
-    assert_eq!(chain.run(|store| retire_cohort(store, 0)), Err(Error::WrongState));
+    assert_eq!(chain.run(|store| retire_cohort(store, 0, 0)), Err(Error::WrongState));
     chain.change_cohort(|cohort| cohort.phase = Phase::Closed);
     assert_eq!(chain.reassign(&late), Err(Error::WrongState), "it is with no cohort");
 
     let mut retired = chain.clone();
-    retired.run(|store| retire_cohort(store, 0)).unwrap();
+    retired.run(|store| retire_cohort(store, 0, 0)).unwrap();
     assert_eq!(retired.capacities(), Capacities::default());
 
     for stage in [Stage::Dealing { since: 0 }, Stage::Active { anchor: anchor() }] {
@@ -436,8 +437,9 @@ fn a_cohort_that_makes_nothing_closes() {
 fn an_assignment_does_not_load_full_cohorts() {
     let mut chain = chain_with(1000);
     chain.cohorts(20);
-    let full = chain.capacities().0.iter().map(|capacity| Capacity { free: 1, ..*capacity }).collect();
-    chain.write(&(), &Capacities(full));
+    let full: Vec<_> = chain.capacities().0.iter().map(|capacity| Capacity { free: 1, ..*capacity }).collect();
+    let now = chain.now;
+    chain.run(|store| Capacities(full.clone()).save(store, now)).unwrap();
     let id = chain.request(7_333).unwrap();
     chain.now += 5 * HOUR;
     let beacon = chain.beacon(1, chain.now).unwrap();
@@ -451,4 +453,34 @@ fn an_assignment_does_not_load_full_cohorts() {
         })
         .unwrap();
     assert_eq!(loaded, 0);
+}
+
+/// A request names the capacities of some minutes ago, which every assignment changes. Older ones only if they are still
+/// the same.
+#[test]
+fn a_request_names_recent_capacities() {
+    let mut chain = chain_with(1000);
+    chain.cohorts(2);
+    let old = chain.snapshot();
+    let request = Request { context: [1; 32], ..chain.sound(10) };
+    chain.now += SNAPSHOT_LIFE;
+    let now = chain.now;
+    chain.run(|store| request_secret(store, REQUESTER, now, &request)).unwrap();
+    // Assignments change them.
+    let mut changed = chain.capacities();
+    changed.0[0].free -= 1;
+    let now = chain.now;
+    chain.run(|store| changed.save(store, now)).unwrap();
+    let again = Request { context: [2; 32], ..request.clone() };
+    chain.run(|store| request_secret(store, REQUESTER, now + SNAPSHOT_LIFE - 1, &again)).unwrap();
+    // Once it is that old, only the present ones will do.
+    let late = Request { context: [3; 32], ..request.clone() };
+    chain.now += SNAPSHOT_LIFE;
+    let now = chain.now;
+    assert_eq!(chain.run(|store| request_secret(store, REQUESTER, now, &late)).unwrap_err(), Error::WrongState);
+    let fresh = Request { context: [4; 32], capacities: chain.snapshot(), ..request.clone() };
+    let now = chain.now;
+    let id = chain.run(|store| request_secret(store, REQUESTER, now, &fresh)).unwrap();
+    assert_eq!(chain.read::<Secret>(&id).state, State::Pending { since: now, capacities: chain.snapshot() });
+    assert_ne!(old, chain.snapshot());
 }

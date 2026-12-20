@@ -173,7 +173,7 @@ pub enum Outcome {
 pub fn execute(store: &mut Store, caller: Caller, now: u64, instruction: &Instruction) -> Result<Outcome, Error> {
     let done = |()| Outcome::Done;
     match instruction {
-        Instruction::Initialize(config) => program::initialize(store, config.clone()).map(done),
+        Instruction::Initialize(config) => program::initialize(store, now, config.clone()).map(done),
         Instruction::RegisterExtension(extension) => program::register_extension(store, extension).map(Outcome::Id),
         Instruction::PostBeacon { entropy, made_at } => {
             program::post_beacon(store, caller, now, entropy, *made_at).map(Outcome::Number)
@@ -181,7 +181,7 @@ pub fn execute(store: &mut Store, caller: Caller, now: u64, instruction: &Instru
         Instruction::RequestSecret(request) => program::request_secret(store, caller, now, request).map(Outcome::Id),
         Instruction::Assign { secret, beacon } => program::assign(store, now, secret, *beacon).map(Outcome::Assigned),
         Instruction::Reassign { secret } => program::reassign(store, now, secret).map(done),
-        Instruction::RetireCohort { cohort } => program::retire_cohort(store, *cohort).map(done),
+        Instruction::RetireCohort { cohort } => program::retire_cohort(store, now, *cohort).map(done),
         Instruction::StartRun { cohort, secrets } => {
             anchor::start_run(store, caller, now, *cohort, secrets).map(Outcome::Number)
         }
@@ -341,7 +341,9 @@ mod tests {
             send(&mut records, &initialize, vec![]),
             Err(Error::NotLoaded(store::key::<program::Capacities>(&())))
         );
-        let claims: Vec<Claim> = [3, 10, 11].map(|tag| (vec![tag], None)).to_vec();
+        let mut claims: Vec<Claim> = [3, 10, 11].map(|tag| (vec![tag], None)).to_vec();
+        let snapshot = store::key::<program::Snapshot>(&program::Capacities::default().digest());
+        claims.push((snapshot, None));
         send(&mut records, &initialize, claims.clone()).unwrap();
         // A lie about a record is found by the record.
         let held = records.clone();

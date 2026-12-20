@@ -7,7 +7,7 @@ use curve25519_dalek::Scalar;
 use wardens_core::anchor::{Run, Stage};
 use wardens_core::cohort::{Cohort, Standing};
 use wardens_core::message::{root_key, run_list, run_record, run_root, seed, Message};
-use wardens_core::program::{Action, Beacon, Config, EventType, Extension, Request, State};
+use wardens_core::program::{Action, Beacon, Capacities, Config, EventType, Extension, Request, State};
 use wardens_core::store::Key;
 use wardens_core::summons::{inbox, Summons, SummonsId};
 use wardens_core::tokens::Asset;
@@ -384,6 +384,7 @@ impl World {
                 value: 1000,
                 context: [i as u8; 32],
                 payer: USER,
+                capacities: self.get::<Capacities>(&()).digest(),
             };
             let Outcome::Id(id) = self.user(Instruction::RequestSecret(request)) else { unreachable!() };
             id
@@ -694,7 +695,9 @@ fn a_request_that_others_overtake_is_made_again() {
         unreachable!()
     };
     let recipient = EncryptionSecret::random(&mut ChaCha20Rng::seed_from_u64(7)).public().eighth();
-    let request = Request { extension, events: vec![0], recipient, value: 1000, context: [1; 32], payer: account(0) };
+    let capacities = world.get::<Capacities>(&()).digest();
+    let request =
+        Request { extension, events: vec![0], recipient, value: 1000, context: [1; 32], payer: account(0), capacities };
     let node = world.wardens[0].node.as_ref().unwrap();
     let ask = |left| {
         let lez = Busy { world: &world, request: Request { payer: USER, ..request.clone() }, left: Cell::new(left) };

@@ -82,7 +82,8 @@ pub struct Chain {
 impl Chain {
     pub fn new(config: Config) -> Self {
         let mut chain = Chain { records: BTreeMap::new(), escrow: 0, paid: vec![], now: 100 * HOUR };
-        chain.run(|store| initialize(store, config.clone())).unwrap();
+        let now = chain.now;
+        chain.run(|store| initialize(store, now, config.clone())).unwrap();
         chain
     }
 
@@ -248,7 +249,7 @@ impl Chain {
             store.create(&cohort, &record)?;
             let mut capacities: Capacities = store.get(&())?;
             capacities.0.push(Capacity { cohort, free: head.config.seat_bond });
-            store.put(&(), &capacities)?;
+            capacities.save(store, made)?;
             Ok(cohort)
         })
         .unwrap()

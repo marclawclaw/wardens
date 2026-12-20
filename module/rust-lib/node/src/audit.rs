@@ -154,7 +154,7 @@ impl Auditor<'_> {
         };
         let Some(drawn) = self.secret.drawn else { return wrong("LEZ does not say what the assignment went by") };
         let beacon = self.beacon(drawn.beacon, drawn.since)?;
-        let Snapshot(capacities) = self.reader.get(&drawn.capacities)?;
+        let Snapshot { capacities, .. } = self.reader.get(&drawn.capacities)?;
         if capacities.digest() != drawn.capacities {
             return wrong("the list of cohorts is not the one that the assignment went by");
         }

@@ -24,7 +24,7 @@ use sha2::{Digest as _, Sha256};
 use wardens_core::bond::{self, Registration};
 use wardens_core::message::{Instruction, Outcome};
 use wardens_core::pool::{Node as Root, Pool};
-use wardens_core::program::{Caller, Head, Secret};
+use wardens_core::program::{Caller, Capacities, Head, Secret};
 use wardens_core::AccountId;
 use wardens_threshold::{share_key, EncryptionSecret, SecretId};
 
@@ -117,6 +117,15 @@ pub struct Event {
 
 /// Events kept for whoever asks.
 const MAX_EVENTS: usize = 200;
+/// A request names the capacities as they are now.
+fn latest(ledger: &dyn Ledger, instruction: &Instruction) -> Result<Instruction> {
+    let mut instruction = instruction.clone();
+    if let Instruction::RequestSecret(request) = &mut instruction {
+        request.capacities = Reader(ledger).get::<Capacities>(&())?.digest();
+    }
+    Ok(instruction)
+}
+
 /// Times a user's instruction is made, if others' keep coming first.
 const TRIES: usize = 10;
 const OVERTAKEN: &str = "something else changed on LEZ first";
@@ -342,13 +351,14 @@ impl Node {
         instruction: &Instruction,
     ) -> Result<Outcome> {
         for _ in 1..TRIES {
-            let (outcome, message) = prepare(ledger, Caller::Account(self.account), now(), instruction.clone())?;
+            let instruction = latest(ledger, instruction)?;
+            let (outcome, message) = prepare(ledger, Caller::Account(self.account), now(), instruction)?;
             if ledger.submit(&self.account, &message)? {
                 return Ok(outcome);
             }
             ledger.refresh();
         }
-        self.instruct(ledger, now(), instruction.clone())
+        self.instruct(ledger, now(), latest(ledger, instruction)?)
     }
 
     /// The pool as it is now.
