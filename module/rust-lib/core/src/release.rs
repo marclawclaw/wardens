@@ -4,6 +4,7 @@
 //! encrypt their shares to, or which point they multiply by them. Each posts its part here. A part of a derived value is
 //! checked when it is posted. Whether a share is right, only its recipient can tell, and it has a time to show one that
 //! is not.
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -71,15 +72,35 @@ impl Given {
 }
 
 /// What a seat gave for an event.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct Gift {
-    pub given: Given,
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Gift<G = Given> {
     pub at: u64,
     /// When the recipient showed that it is not the seat's share.
     pub bad: Option<u64>,
+    /// Comes last, see [`Unread`].
+    pub given: G,
 }
 
-impl Record for Gift {
+/// What was given, as bytes. Reading a point costs the program a million cycles, and it has no need to know the parts
+/// of all seats to count them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unread(Vec<u8>);
+
+impl BorshSerialize for Unread {
+    fn serialize<W: borsh::io::Write>(&self, writer: &mut W) -> borsh::io::Result<()> {
+        writer.write_all(&self.0)
+    }
+}
+
+impl BorshDeserialize for Unread {
+    fn deserialize_reader<R: borsh::io::Read>(reader: &mut R) -> borsh::io::Result<Self> {
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest)?;
+        Ok(Self(rest))
+    }
+}
+
+impl<G: BorshSerialize + BorshDeserialize> Record for Gift<G> {
     const TAG: u8 = 19;
     type Id = (u64, Seat);
 }
@@ -177,7 +198,7 @@ fn fees(config: &Config, given: usize) -> Result<u128, Error> {
 
 /// When a warden that gave nothing for an event is late. After a share is shown wrong, the others have the whole time
 /// again: they could not know that theirs is needed.
-pub fn deadline<'a>(config: &Config, event: &Event, gifts: impl Iterator<Item = &'a Gift>) -> u64 {
+pub fn deadline<'a, G: 'a>(config: &Config, event: &Event, gifts: impl Iterator<Item = &'a Gift<G>>) -> u64 {
     let again = gifts.filter_map(|gift| gift.bad).max().map_or(0, |at| at.saturating_add(config.release_time));
     event.due.max(again)
 }
@@ -316,7 +337,7 @@ pub fn complete(store: &mut Store, now: u64, event: u64, seats: &[Seat]) -> Resu
     }
     let releases = record.action.releases();
     for &seat in seats {
-        let gift: Gift = store.get(&(event, seat))?;
+        let gift: Gift<Unread> = store.get(&(event, seat))?;
         if gift.bad.is_some() || releases && now < gift.at.saturating_add(config.challenge_time) {
             return Err(Error::WrongState);
         }
@@ -340,8 +361,9 @@ pub fn complete(store: &mut Store, now: u64, event: u64, seats: &[Seat]) -> Resu
     store.put(&event, &record)
 }
 
-fn gifts(store: &Store, config: &Config, event: u64) -> Result<Vec<Gift>, Error> {
-    config.params.seats().filter_map(|seat| store.find(&(event, seat)).transpose()).collect()
+fn gifts(store: &Store, config: &Config, event: u64) -> Result<BTreeMap<Seat, Gift<Unread>>, Error> {
+    let gift = |seat| store.find(&(event, seat)).map(|gift| gift.map(|gift| (seat, gift))).transpose();
+    config.params.seats().filter_map(gift).collect()
 }
 
 /// Anyone takes the seat of a warden that gave nothing in time, if too few others did. `proof` is for its place in the
@@ -354,9 +376,8 @@ pub fn miss(store: &mut Store, caller: Caller, now: u64, event: u64, seat: Seat,
         return Err(Error::WrongState);
     }
     let gifts = gifts(store, &config, event)?;
-    let good = gifts.iter().filter(|gift| gift.bad.is_none()).count();
-    let gave = gifts.iter().any(|gift| gift.given.seat() == seat);
-    if gave || now < deadline(&config, &record, gifts.iter()) {
+    let good = gifts.values().filter(|gift| gift.bad.is_none()).count();
+    if gifts.contains_key(&seat) || now < deadline(&config, &record, gifts.values()) {
         return Err(Error::WrongState);
     }
     if good >= config.params.t() || store.get::<Cohort>(&record.cohort)?.warden(seat)?.standing != Standing::Seated {
