@@ -1,0 +1,12 @@
+# wardens_module's crate joins this workspace as its root package (milestone 3).
+# The module builder copies only this directory, so the threshold engine lives in it.
+[workspace]
+resolver = "2"
+members = ["threshold"]
+
+[profile.release]
+overflow-checks = true
+
+# Curve arithmetic is some 30 times slower unoptimised, and the tests cover every threshold up to 32 of 32.
+[profile.dev]
+opt-level = 3
