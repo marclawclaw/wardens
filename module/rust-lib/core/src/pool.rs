@@ -133,6 +133,10 @@ impl Pool {
         u16::try_from(self.slots.iter().position(Option::is_none).unwrap_or(self.slots.len())).ok()
     }
 
+    pub fn wardens(&self) -> usize {
+        self.slots.iter().flatten().count()
+    }
+
     pub fn set(&mut self, slot: u16, leaf: Option<Leaf>) {
         let slot = usize::from(slot);
         if slot >= self.slots.len() {

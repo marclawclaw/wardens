@@ -48,7 +48,11 @@ impl Record for Formation {
 
 /// A warden drawn says when it was here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct Ready(pub u64);
+pub struct Ready {
+    pub at: u64,
+    /// Its account's address in Logos Chat. Nothing on LEZ checks it.
+    pub chat: [u8; 32],
+}
 
 impl Record for Ready {
     const TAG: u8 = 12;
@@ -132,13 +136,13 @@ pub fn post_draw(store: &mut Store, now: u64, beacon: u64, proofs: &[Proof]) -> 
 }
 
 /// A warden drawn is here.
-pub fn ready(store: &mut Store, caller: Caller, now: u64, cohort: u64) -> Result<(), Error> {
+pub fn ready(store: &mut Store, caller: Caller, now: u64, cohort: u64, chat: [u8; 32]) -> Result<(), Error> {
     let config = store.get::<Head>(&())?.config;
     let record: Cohort = store.get(&cohort)?;
     let seat = record.seat(&caller.account()?)?;
     match record.phase {
         Phase::Gathering { since } if now < since.saturating_add(config.ready_time) => {
-            store.create(&(cohort, seat), &Ready(now))
+            store.create(&(cohort, seat), &Ready { at: now, chat })
         }
         _ => Err(Error::WrongState),
     }
@@ -184,7 +188,7 @@ pub fn form(store: &mut Store, now: u64, proofs: &[Proof]) -> Result<bool, Error
         if !formed {
             warden.bond = 0;
         }
-        bond::place(store, &config, &warden.account, &mut registration, proof)?;
+        bond::place(store, &mut head, &warden.account, &mut registration, proof)?;
         store.put(&warden.account, &registration)?;
     }
     if formed {

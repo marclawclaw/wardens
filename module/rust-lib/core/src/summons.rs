@@ -16,7 +16,7 @@ use crate::formation::{check_unfrozen, Formation};
 use crate::hash::hash;
 use crate::pool::Proof;
 use crate::program::{part, Caller, Config, Error, Head, Secret, State};
-use crate::store::{Payment, Record, Store};
+use crate::store::{key, Key, Payment, Record, Store};
 use crate::transcript::{Layout, Leaf, Piece};
 use crate::AccountId;
 
@@ -41,6 +41,19 @@ pub struct SummonsId {
     pub cohort: u64,
     pub seat: Seat,
     pub by: AccountId,
+}
+
+/// Who summoned a seat and has no answer yet, as a [`List`](crate::store::List): where a warden learns of its summonses.
+pub fn inbox(cohort: u64, seat: Seat) -> Key {
+    key::<Inbox>(&(cohort, seat))
+}
+
+#[derive(BorshSerialize, BorshDeserialize)]
+struct Inbox;
+
+impl Record for Inbox {
+    const TAG: u8 = 17;
+    type Id = (u64, Seat);
 }
 
 /// What an answer to a summons proves possession under.
@@ -79,6 +92,7 @@ pub fn summon(
         return Err(Error::Exists);
     }
     store.put(&id, &Summons { since: now, secrets: secrets.to_vec(), over: false })?;
+    store.list(inbox(cohort, seat), by, true);
     store.pay(Payment::In { from: by, amount: config.summons_fee });
     Ok(())
 }
@@ -134,6 +148,7 @@ pub fn answer(
     }
     summons.over = true;
     store.put(id, &summons)?;
+    store.list(inbox(id.cohort, id.seat), id.by, false);
     store.pay(Payment::Out { to: account, amount: config.summons_fee });
     Ok(())
 }
@@ -149,6 +164,7 @@ pub fn lose_seat(store: &mut Store, now: u64, id: &SummonsId, proof: &Proof) -> 
     }
     summons.over = true;
     store.put(id, &summons)?;
+    store.list(inbox(id.cohort, id.seat), id.by, false);
     let mut cohort: Cohort = store.get(&id.cohort)?;
     let warden = *cohort.warden(id.seat)?;
     let mut reward = 0;
@@ -162,7 +178,7 @@ pub fn lose_seat(store: &mut Store, now: u64, id: &SummonsId, proof: &Proof) -> 
             Formation::Waiting { .. } => registration.leave_before_draw(&config),
             _ => registration.leave(&config),
         };
-        bond::place(store, &config, &warden.account, &mut registration, proof)?;
+        bond::place(store, &mut head, &warden.account, &mut registration, proof)?;
         store.put(&warden.account, &registration)?;
         reward = part(fine, config.reward);
         head.keep(fine - reward);

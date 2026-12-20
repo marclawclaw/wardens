@@ -7,8 +7,8 @@ use wardens_threshold::{Schnorr, Seat, SecretId};
 use crate::anchor::{self, Challenge};
 use crate::hash::hash;
 use crate::pool::Proof;
-use crate::program::{self, Caller, Capacities, Config, Error, Extension, Head, Request};
-use crate::store::{self, Key, Payment, Store};
+use crate::program::{self, Caller, Config, Error, Extension, Head, Request};
+use crate::store::{self, Change, Key, List, Payment, Store, MAX_LISTED};
 use crate::summons::{self, Answer, SummonsId};
 use crate::tokens::Asset;
 use crate::transcript::Anchor;
@@ -24,6 +24,18 @@ pub enum Message {
     Execute { caller: Caller, now: u64, instruction: Instruction, claims: Vec<Claim> },
     /// From the root to the account of a record: check that it holds `expect`, then store `write`, if any.
     Apply { key: Key, expect: Option<Vec<u8>>, write: Option<Vec<u8>> },
+    /// From the root to the account of a list.
+    List(Change),
+}
+
+impl Message {
+    /// The record a message from the root is for.
+    pub fn record(&self) -> Option<&Key> {
+        match self {
+            Self::Execute { .. } => None,
+            Self::Apply { key, .. } | Self::List(Change { key, .. }) => Some(key),
+        }
+    }
 }
 
 #[allow(clippy::large_enum_variant)] // A message holds one.
@@ -40,7 +52,6 @@ pub enum Instruction {
     Assign {
         secret: SecretId,
         beacon: u64,
-        snapshot: Capacities,
     },
     Reassign {
         secret: SecretId,
@@ -95,6 +106,8 @@ pub enum Instruction {
     },
     Ready {
         cohort: u64,
+        /// Where the cohort's other wardens reach it: its account's address in Logos Chat.
+        chat: [u8; 32],
     },
     Form {
         proofs: Vec<Proof>,
@@ -136,9 +149,7 @@ pub fn execute(store: &mut Store, caller: Caller, now: u64, instruction: &Instru
             program::post_beacon(store, caller, now, entropy, *made_at).map(Outcome::Number)
         }
         Instruction::RequestSecret(request) => program::request_secret(store, caller, now, request).map(Outcome::Id),
-        Instruction::Assign { secret, beacon, snapshot } => {
-            program::assign(store, now, secret, *beacon, snapshot).map(Outcome::Assigned)
-        }
+        Instruction::Assign { secret, beacon } => program::assign(store, now, secret, *beacon).map(Outcome::Assigned),
         Instruction::Reassign { secret } => program::reassign(store, now, secret).map(done),
         Instruction::RetireCohort { cohort } => program::retire_cohort(store, *cohort).map(done),
         Instruction::StartRun { cohort, secrets } => {
@@ -163,7 +174,7 @@ pub fn execute(store: &mut Store, caller: Caller, now: u64, instruction: &Instru
         Instruction::PostDraw { beacon, proofs } => {
             formation::post_draw(store, now, *beacon, proofs).map(Outcome::Number)
         }
-        Instruction::Ready { cohort } => formation::ready(store, caller, now, *cohort).map(done),
+        Instruction::Ready { cohort, chat } => formation::ready(store, caller, now, *cohort, *chat).map(done),
         Instruction::Form { proofs } => formation::form(store, now, proofs).map(Outcome::Formed),
         Instruction::Summon { cohort, seat, secrets } => {
             summons::summon(store, caller, now, *cohort, *seat, secrets).map(done)
@@ -190,8 +201,9 @@ pub fn seed(key: &Key) -> [u8; 32] {
 pub struct Effects {
     /// The new [`Head`], if it changed.
     pub head: Option<Vec<u8>>,
-    /// The [`Message::Apply`] for each claim.
-    pub applies: Vec<Message>,
+    /// What the root tells its records: a [`Message::Apply`] for each claim, and a [`Message::List`] for each change to a
+    /// list.
+    pub records: Vec<Message>,
     /// To be made in [`Config::asset`].
     pub payments: Vec<Payment>,
     pub asset: Asset,
@@ -226,7 +238,7 @@ pub fn run_root(
     let asset = store.get::<Head>(&())?.config.asset;
     Ok(Effects {
         head: store.written().get(&root).cloned(),
-        applies: others.map(apply).collect(),
+        records: others.map(apply).chain(store.changes().iter().cloned().map(Message::List)).collect(),
         payments: store.payments().to_vec(),
         asset,
     })
@@ -236,6 +248,20 @@ pub fn run_root(
 /// `None` if it does not hold what was claimed.
 pub fn run_record(held: &[u8], expect: Option<Vec<u8>>, write: Option<Vec<u8>>) -> Option<Option<Vec<u8>>> {
     (expect.as_deref().unwrap_or_default() == held).then_some(write)
+}
+
+/// A list's part of [`Message::List`], once it knows that the root sent it. Returns what to store, if anything, or `None`
+/// if the list is full or the record is none.
+pub fn run_list(held: &[u8], change: &Change) -> Option<Option<Vec<u8>>> {
+    let mut list = if held.is_empty() { List::default() } else { List::try_from_slice(held).ok()? };
+    let place = list.0.iter().position(|account| *account == change.account);
+    match (place, change.add) {
+        (None, true) if list.0.len() == MAX_LISTED => return None,
+        (None, true) => list.0.push(change.account),
+        (Some(place), false) => drop(list.0.remove(place)),
+        _ => return Some(None),
+    }
+    Some(Some(borsh::to_vec(&list).expect("writing to memory")))
 }
 
 #[cfg(test)]
@@ -254,10 +280,10 @@ mod tests {
     fn send(records: &mut BTreeMap<Key, Vec<u8>>, instruction: &Instruction, claims: Vec<Claim>) -> Result<(), Error> {
         let mut next = records.clone();
         let held = |key: &Key| records.get(key).cloned().unwrap_or_default();
-        let Effects { head, applies, .. } =
+        let Effects { head, records: told, .. } =
             run_root(&held(&root_key()), Caller::Account([1; 32]), 0, instruction, claims)?;
         next.extend(head.map(|head| (root_key(), head)));
-        for message in applies {
+        for message in told {
             let Message::Apply { key, expect, write } = message else { unreachable!() };
             let write = run_record(&held(&key), expect, write).ok_or(Error::Corrupt)?;
             next.extend(write.map(|write| (key, write)));
@@ -270,7 +296,10 @@ mod tests {
     fn a_message_runs_on_the_records_there_are() {
         let mut records = BTreeMap::new();
         let initialize = Instruction::Initialize(config());
-        assert_eq!(send(&mut records, &initialize, vec![]), Err(Error::NotLoaded(store::key::<Capacities>(&()))));
+        assert_eq!(
+            send(&mut records, &initialize, vec![]),
+            Err(Error::NotLoaded(store::key::<program::Capacities>(&())))
+        );
         let claims: Vec<Claim> = [3, 10, 11].map(|tag| (vec![tag], None)).to_vec();
         send(&mut records, &initialize, claims.clone()).unwrap();
         // A lie about a record is found by the record.
@@ -293,11 +322,41 @@ mod tests {
     }
 
     #[test]
+    fn lists_change_without_claims() {
+        let change = |i: u16, add| Change { key: vec![14], account: crate::testing::account(i), add };
+        let mut held = vec![];
+        let mut run = |change: &Change| {
+            let write = run_list(&held, change)?;
+            held = write.unwrap_or(held.clone());
+            Some(List::try_from_slice(&held).unwrap().0.len())
+        };
+        let full = MAX_LISTED as u16;
+        assert_eq!(run(&change(1, true)), Some(1));
+        assert_eq!(run(&change(1, true)), Some(1));
+        assert_eq!(run(&change(2, false)), Some(1));
+        assert_eq!(run(&change(2, true)), Some(2));
+        assert_eq!(run(&change(1, false)), Some(1));
+        (3..=full + 1).for_each(|i| assert_eq!(run(&change(i, true)), Some(usize::from(i) - 1)));
+        assert_eq!(run(&change(1, true)), None);
+        assert_eq!(run(&change(7, true)), Some(MAX_LISTED), "it is in there");
+        assert_eq!(List::try_from_slice(&held).unwrap().0[0], crate::testing::account(2));
+        assert_eq!(run_list(&[1], &change(1, true)), None);
+    }
+
+    #[test]
     fn claims_come_once_and_not_for_the_root() {
         let records = BTreeMap::from([(
             root_key(),
-            borsh::to_vec(&Head { config: config(), beacons: 0, requests: 0, cohorts: 0, kept: 0, short: false })
-                .unwrap(),
+            borsh::to_vec(&Head {
+                config: config(),
+                beacons: 0,
+                requests: 0,
+                cohorts: 0,
+                kept: 0,
+                short: false,
+                slots: 0,
+            })
+            .unwrap(),
         )]);
         let post = Instruction::PostBeacon { entropy: [1; 32], made_at: 0 };
         let claim = |key: Key| (key, None);

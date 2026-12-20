@@ -50,9 +50,17 @@ impl Chain {
         self.run(|store| post_beacon(store, SOURCE, now, &[entropy; 32], made_at))
     }
 
-    fn assign(&mut self, id: &SecretId, beacon: u64, snapshot: &Capacities) -> Result<Option<u64>, Error> {
+    /// The name of the present capacities' snapshot, which has them.
+    fn snapshot(&self) -> [u8; 32] {
+        let capacities = self.capacities();
+        let digest = hash("capacities", &[&borsh::to_vec(&capacities).unwrap()]);
+        assert_eq!(self.read::<Snapshot>(&digest).0, capacities);
+        digest
+    }
+
+    fn assign(&mut self, id: &SecretId, beacon: u64) -> Result<Option<u64>, Error> {
         let now = self.now;
-        self.run(|store| assign(store, now, id, beacon, snapshot))
+        self.run(|store| assign(store, now, id, beacon))
     }
 }
 
@@ -145,24 +153,23 @@ fn only_the_source_feeds_the_beacon_and_its_time_never_goes_back() {
 fn the_beacon_must_be_the_first_made_after_the_request() {
     let mut chain = chain_with(1000);
     chain.cohorts(8);
-    let snapshot = chain.capacities();
     let id = chain.request(10).unwrap();
     let requested = chain.now;
-    assert_eq!(chain.assign(&id, 0, &snapshot), Err(Error::NotFound));
+    assert_eq!(chain.assign(&id, 0), Err(Error::NotFound));
     // Posted after the request, but the source's clock could put it before.
     chain.now += 3 * HOUR;
     for (number, made_at) in
         [requested - HOUR, requested + 1, requested + 2 * HOUR + MAX_CLOCK_SKEW].into_iter().enumerate()
     {
         chain.beacon(number as u8, made_at).unwrap();
-        assert_eq!(chain.assign(&id, number as u64, &snapshot), Err(Error::WrongBeacon));
+        assert_eq!(chain.assign(&id, number as u64), Err(Error::WrongBeacon));
     }
     chain.beacon(3, requested + 2 * HOUR + MAX_CLOCK_SKEW + 1).unwrap();
     chain.beacon(4, requested + 3 * HOUR).unwrap();
-    assert_eq!(chain.assign(&id, 4, &snapshot), Err(Error::WrongBeacon));
-    let cohort = chain.assign(&id, 3, &snapshot).unwrap().unwrap();
+    assert_eq!(chain.assign(&id, 4), Err(Error::WrongBeacon));
+    let cohort = chain.assign(&id, 3).unwrap().unwrap();
     assert_eq!(chain.read::<Secret>(&id).state, State::Assigned { cohort, since: chain.now, run: None });
-    assert_eq!(chain.assign(&id, 3, &snapshot), Err(Error::WrongState));
+    assert_eq!(chain.assign(&id, 3), Err(Error::WrongState));
 }
 
 /// Once the beacon is known, nothing anyone does to the other cohorts' capacity, or by waiting, changes the outcome.
@@ -170,49 +177,45 @@ fn the_beacon_must_be_the_first_made_after_the_request() {
 fn an_assignment_cannot_be_steered() {
     let mut chain = chain_with(1000);
     chain.cohorts(8);
-    let snapshot = chain.capacities();
     let id = chain.request(10).unwrap();
+    assert_eq!(chain.read::<Requested>(&0), Requested(id));
+    let requested = chain.capacities();
     chain.now += 5 * HOUR;
     chain.beacon(1, chain.now).unwrap();
     let mut honest = chain.clone();
-    let expected = honest.assign(&id, 0, &snapshot).unwrap();
+    let expected = honest.assign(&id, 0).unwrap();
 
     // More cohorts, and other secrets taking room.
     chain.cohorts(4);
     for _ in 0..10 {
-        let snapshot = chain.capacities();
         let other = chain.request(500).unwrap();
         chain.now += 3 * HOUR;
         let beacon = chain.beacon(7, chain.now).unwrap();
-        chain.assign(&other, beacon, &snapshot).unwrap();
+        chain.assign(&other, beacon).unwrap();
     }
-    let present = chain.capacities();
-    assert_ne!(present, snapshot);
-    assert_eq!(chain.assign(&id, 0, &present), Err(Error::WrongSnapshot));
-    assert_eq!(chain.assign(&id, 0, &snapshot).unwrap(), expected);
+    assert_ne!(chain.capacities(), requested);
+    assert_eq!(chain.assign(&id, 0).unwrap(), expected);
 }
 
 #[test]
 fn a_secret_without_room_waits_for_new_randomness() {
     let mut chain = chain_with(1000);
-    let empty = chain.capacities();
     let id = chain.request(7_333).unwrap();
     chain.now += 5 * HOUR;
     chain.beacon(1, chain.now).unwrap();
-    assert_eq!(chain.assign(&id, 0, &empty), Ok(None));
-    assert_eq!(chain.assign(&id, 0, &empty), Err(Error::WrongBeacon));
+    assert_eq!(chain.assign(&id, 0), Ok(None));
+    assert_eq!(chain.assign(&id, 0), Err(Error::WrongBeacon));
 
     // Two secrets that each fill a cohort, for two cohorts: the second goes where there is room.
     chain.cohorts(2);
-    let both = chain.capacities();
     let ids = [chain.request(7_333).unwrap(), chain.request(7_333).unwrap(), chain.request(7_333).unwrap()];
     chain.now += 5 * HOUR;
     let beacon = chain.beacon(2, chain.now).unwrap();
-    let first = chain.assign(&ids[0], beacon, &both).unwrap().unwrap();
-    let second = chain.assign(&ids[1], beacon, &both).unwrap().unwrap();
+    let first = chain.assign(&ids[0], beacon).unwrap().unwrap();
+    let second = chain.assign(&ids[1], beacon).unwrap().unwrap();
     assert_ne!(first, second);
-    assert_eq!(chain.assign(&ids[2], beacon, &both), Ok(None));
-    let waiting = State::Pending { since: chain.now, capacities: chain.capacities().digest() };
+    assert_eq!(chain.assign(&ids[2], beacon), Ok(None));
+    let waiting = State::Pending { since: chain.now, capacities: chain.snapshot() };
     assert_eq!(chain.read::<Secret>(&ids[2]).state, waiting);
 }
 
@@ -223,14 +226,13 @@ fn cohorts_are_drawn_by_capacity_and_never_overcommitted() {
     chain.cohorts(5);
     let mut reserved = BTreeMap::new();
     for round in 0..60 {
-        let snapshot = chain.capacities();
         let ids: Vec<_> = (0..5).map(|_| chain.request(rng.gen_range(1..200_000)).unwrap()).collect();
         chain.now += 3 * HOUR;
         let beacon = chain.beacon(round, chain.now).unwrap();
         let mut order = ids.clone();
         order.shuffle(rng);
         for id in order {
-            if let Some(cohort) = chain.assign(&id, beacon, &snapshot).unwrap() {
+            if let Some(cohort) = chain.assign(&id, beacon).unwrap() {
                 *reserved.entry(cohort).or_insert(0) += chain.read::<Secret>(&id).reservation;
             }
         }
@@ -328,11 +330,10 @@ impl Chain {
 
     /// Secrets assigned to the only cohort, and what they left it.
     fn assigned(&mut self, values: &[u128]) -> Vec<SecretId> {
-        let snapshot = self.capacities();
         let ids: Vec<_> = values.iter().map(|&value| self.request(value).unwrap()).collect();
         self.now += 5 * HOUR;
         let beacon = self.beacon(1, self.now).unwrap();
-        ids.iter().for_each(|id| assert!(self.assign(id, beacon, &snapshot).unwrap().is_some()));
+        ids.iter().for_each(|id| assert!(self.assign(id, beacon).unwrap().is_some()));
         ids
     }
 
@@ -352,7 +353,7 @@ impl Chain {
     }
 
     fn waits(&self, id: &SecretId) {
-        let waiting = State::Pending { since: self.now, capacities: self.capacities().digest() };
+        let waiting = State::Pending { since: self.now, capacities: self.snapshot() };
         assert_eq!(self.read::<Secret>(id).state, waiting);
     }
 }
@@ -362,7 +363,6 @@ impl Chain {
 fn a_closed_cohort_gives_back_what_it_did_not_make() {
     let mut chain = chain_with(1000);
     chain.cohorts(1);
-    let snapshot = chain.capacities();
     let ids = chain.assigned(&[10, 20]);
     let late = chain.request(30).unwrap();
     assert_eq!(chain.reassign(&ids[0]), Err(Error::WrongState), "the cohort is open, and has time");
@@ -393,11 +393,11 @@ fn a_closed_cohort_gives_back_what_it_did_not_make() {
     chain.now += 5 * HOUR;
     let beacon = chain.beacon(1, chain.now).unwrap();
     assert!(!chain.read::<Head>(&()).short);
-    assert_eq!(chain.assign(&id, beacon, &snapshot), Ok(None));
+    assert_eq!(chain.assign(&id, beacon), Ok(None));
     assert!(chain.read::<Head>(&()).short);
     assert_eq!(chain.capacities(), Capacities::default());
     chain.waits(&id);
-    assert_eq!(chain.assign(&id, beacon, &Capacities::default()), Err(Error::WrongBeacon), "by a new beacon");
+    assert_eq!(chain.assign(&id, beacon), Err(Error::WrongBeacon), "by a new beacon");
 }
 
 fn anchor() -> crate::transcript::Anchor {
@@ -438,7 +438,6 @@ fn an_assignment_does_not_load_full_cohorts() {
     chain.cohorts(20);
     let full = chain.capacities().0.iter().map(|capacity| Capacity { free: 1, ..*capacity }).collect();
     chain.write(&(), &Capacities(full));
-    let snapshot = chain.capacities();
     let id = chain.request(7_333).unwrap();
     chain.now += 5 * HOUR;
     let beacon = chain.beacon(1, chain.now).unwrap();
@@ -446,7 +445,7 @@ fn an_assignment_does_not_load_full_cohorts() {
     let now = chain.now;
     chain
         .run(|store| {
-            let result = assign(store, now, &id, beacon, &snapshot);
+            let result = assign(store, now, &id, beacon);
             loaded = store.loaded().keys().filter(|key| key[0] == Cohort::TAG).count();
             result
         })

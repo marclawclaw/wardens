@@ -78,6 +78,12 @@ impl Client {
         Ok(accounts)
     }
 
+    /// Takes on accounts whose keys the wallet has and LEZ does not know yet.
+    #[allow(dead_code)] // Only `wardens-devnet` does.
+    pub fn adopt(&mut self, accounts: &[AccountId]) {
+        self.new.extend(accounts);
+    }
+
     fn record(&self, key: &Key) -> Actor {
         Actor::new(AccountId::for_public_pda(&self.program, &PdaSeed::new(seed(key))), self.program)
     }
@@ -181,14 +187,17 @@ impl Client {
         self.check_refused(what, success)
     }
 
-    /// The calls an instruction makes to the token programs.
-    async fn payments(&self, message: &Message) -> Result<Plan> {
-        let Message::Execute { caller, now, instruction, claims } = message else { return Ok(Plan::default()) };
+    /// The records an instruction reaches, and its calls to the token programs.
+    async fn reached(&self, message: &Message) -> Result<(Vec<Key>, Plan)> {
+        let Message::Execute { caller, now, instruction, claims } = message else { return Ok(Default::default()) };
         let held = self.fetch(&root_key()).await?.unwrap_or_default();
         // A message that is to be refused pays nothing.
         Ok(match run_root(&held, *caller, *now, instruction, claims.clone()) {
-            Ok(effects) => plan(self.program.value(), &effects.asset, &effects.payments, &derive),
-            Err(_) => Plan::default(),
+            Ok(effects) => (
+                effects.records.iter().filter_map(Message::record).cloned().collect(),
+                plan(self.program.value(), &effects.asset, &effects.payments, &derive),
+            ),
+            Err(_) => (claims.iter().map(|(key, _)| key.clone()).collect(), Plan::default()),
         })
     }
 
@@ -196,12 +205,8 @@ impl Client {
         let root = self.record(&root_key());
         let to = to.unwrap_or(root);
         let mut actors = vec![(to, Authority::None), (Actor::new(signer, self.program), Authority::Signer)];
-        let mut records = 0;
-        if let Message::Execute { claims, .. } = message {
-            records = claims.len();
-            actors.extend(claims.iter().map(|(key, _)| (self.record(key), Authority::None)));
-        }
-        let plan = self.payments(message).await?;
+        let (records, plan) = self.reached(message).await?;
+        actors.extend(records.iter().map(|key| (self.record(key), Authority::None)));
         let outside = |actor: &tokens::Actor| Actor::new(AccountId::new(actor.account), AccountId::new(actor.program));
         for call in &plan.calls {
             let signed = call.authority == tokens::Authority::Signed;
@@ -218,7 +223,7 @@ impl Client {
             let cost = self.costs.entry(what.into()).or_default();
             cost.cycles = cost.cycles.max(cycles);
             cost.bytes = cost.bytes.max(bytes);
-            cost.records = cost.records.max(records);
+            cost.records = cost.records.max(records.len());
         }
         Ok(receipt.is_some())
     }

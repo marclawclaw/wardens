@@ -11,10 +11,11 @@ use wardens_threshold::{share_key, EncryptionSecret, Params};
 use crate::bond::{self, PoolRoot, Registration};
 use crate::cohort::{Cohort, Phase, Standing, Warden};
 use crate::formation::Formation;
-use crate::pool::{Leaf, Node, Pool, Proof};
+use crate::message::run_list;
+use crate::pool::{Node, Pool, Proof};
 use crate::program::{initialize, Caller, Capacities, Capacity, Config, Error, Head};
-use crate::store::{dry_run, key, Key, Payment, Record, Store};
-use crate::summons::Summons;
+use crate::store::{dry_run, key, Key, List, Payment, Record, Store};
+use crate::summons::{inbox, Summons, SummonsId};
 use crate::tokens::Asset;
 use crate::AccountId;
 
@@ -89,8 +90,14 @@ impl Chain {
         let result = f(&mut strict);
         assert_eq!(result.is_ok(), first.is_ok());
         assert_eq!(strict.written(), store.written());
+        assert_eq!(strict.changes(), store.changes());
         if result.is_ok() {
             self.records.extend(strict.written().clone());
+            for change in strict.changes() {
+                let held = self.records.get(&change.key).cloned().unwrap_or_default();
+                let write = run_list(&held, change).expect("the list takes it");
+                self.records.extend(write.map(|write| (change.key.clone(), write)));
+            }
             self.paid = strict.payments().to_vec();
             for payment in strict.payments() {
                 match payment {
@@ -132,6 +139,11 @@ impl Chain {
         let cohorts = self.all::<Cohort>();
         let seats: u128 = cohorts.iter().flat_map(|(_, cohort)| &cohort.seats).map(|warden| warden.bond).sum();
         let open = self.all::<Summons>().iter().filter(|(_, summons)| !summons.over).count();
+        for (id, summons) in self.all::<Summons>() {
+            let SummonsId { cohort, seat, by } = borsh::from_slice(&id).unwrap();
+            let listed: List = borsh::from_slice(&self.records[&inbox(cohort, seat)]).unwrap();
+            assert_eq!(listed.0.contains(&by), !summons.over);
+        }
         let owed = bonds + seats + open as u128 * config.summons_fee + self.read::<Head>(&()).kept;
         assert_eq!(owed, self.escrow);
 
@@ -153,16 +165,12 @@ impl Chain {
         }
     }
 
-    /// The pool, as a client that follows the chain has it.
+    /// The pool, as a client has it.
     pub fn pool(&self) -> Pool {
-        let mut pool = Pool::default();
-        for (account, registration) in self.all::<Registration>() {
-            if let Some(place) = registration.place {
-                assert!(place.stake > 0);
-                pool.set(place.slot, Some(Leaf { warden: account.try_into().unwrap(), stake: place.stake }));
-            }
-        }
-        pool
+        dry_run(|key| Ok::<_, Infallible>(self.records.get(key).cloned()), |store| bond::pool(store))
+            .unwrap()
+            .0
+            .unwrap()
     }
 
     /// The proof for a warden's place, or for an empty one.

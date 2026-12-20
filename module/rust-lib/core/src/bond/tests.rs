@@ -153,8 +153,8 @@ fn a_warden_that_was_away_says_when_it_is_back() {
             let fine = registration.leave(&config);
             let mut head: Head = store.get(&())?;
             head.keep(fine);
+            place(store, &mut head, &account(ALICE), &mut registration, &proof)?;
             store.put(&(), &head)?;
-            place(store, &config, &account(ALICE), &mut registration, &proof)?;
             store.put(&account(ALICE), &registration)
         })
         .unwrap();
@@ -164,6 +164,38 @@ fn a_warden_that_was_away_says_when_it_is_back() {
     assert_eq!(chain.stake(ALICE), 0);
     chain.rejoin(ALICE).unwrap();
     assert_eq!(chain.stake(ALICE), 2 * LEAST - FINE + 1);
+}
+
+/// Wardens know the pool from the slots' owners, so nobody can hide in a slot that they would not look at.
+#[test]
+fn the_pool_can_be_read_slot_by_slot() {
+    let mut chain = chain();
+    let take = |chain: &mut Chain, i: u16, slot: u16| {
+        let proof = chain.pool().prove(&[slot]).unwrap().1.remove(0);
+        let secret = testing::share_key(i);
+        let owner = [&chain.config().program, &account(i)];
+        let possession = share_key::prove(&owner, &secret, &mut ChaCha20Rng::seed_from_u64(1));
+        let key = secret.public().eighth();
+        chain.run(|store| register(store, signer(i), 0, key, &possession, LEAST, &proof))
+    };
+    for slot in [1, 2, u16::MAX] {
+        assert_eq!(take(&mut chain, 1, slot), Err(Error::WrongPlace));
+    }
+    for i in 1..=3 {
+        take(&mut chain, i, i - 1).unwrap();
+    }
+    assert_eq!(chain.read::<Head>(&()).slots, 3);
+    // A slot that is free again goes to another, and the count stays.
+    chain.unbond(2, 1).unwrap();
+    assert_eq!(chain.pool().vacant(), Some(1));
+    assert_eq!(take(&mut chain, 4, 4), Err(Error::WrongPlace));
+    take(&mut chain, 4, 1).unwrap();
+    assert_eq!(chain.read::<SlotOwner>(&1), SlotOwner(account(4)));
+    take(&mut chain, 5, 3).unwrap();
+    assert_eq!(chain.read::<Head>(&()).slots, 4);
+    // The first one's old slot is no longer its own.
+    chain.add(2, 1).unwrap();
+    assert_eq!(chain.registration(2).place.unwrap().slot, 4);
 }
 
 #[test]
