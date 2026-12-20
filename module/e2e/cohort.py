@@ -205,6 +205,12 @@ class Lez:
         return home, accounts
 
 
+def connections(port):
+    """How many are connected to a local port."""
+    lines = (line.split() for line in Path("/proc/net/tcp").read_text().splitlines()[1:])
+    return sum(line[3] == "01" and int(line[1].split(":")[1], 16) == port for line in lines)
+
+
 def memory():
     """What all of this uses, in GB: each page once."""
     total = 0
@@ -266,6 +272,8 @@ def run(args, processes, daemons):
     boot.start("delivery_module")
     config = {**NETWORK, "numShardsInNetwork": 8, "listenAddress": "127.0.0.1", "tcpPort": args.port + 2,
               "nodekey": BOOT_KEY, "relay": True, "store": True, "filter": False, "lightpush": False,
+              # All of them have one address, and a node would keep five.
+              "colocationLimit": 0,
               "peerExchange": False, "storeMessageDbUrl": f"sqlite://{boot.dir}/store.sqlite3"}
     (args.dir / "boot.json").write_text(json.dumps(config))
     boot.call("delivery_module", "createNode", "str:" + json.dumps(config))
@@ -295,6 +303,7 @@ def run(args, processes, daemons):
         until(f"{warden.name} is in the chat", 300, warden.ready)
     with ThreadPoolExecutor(args.at_once) as pool:
         list(pool.map(join, wardens))
+    until("every warden is connected", 120, lambda: connections(args.port + 2) >= args.seats)
     log("all wardens are in the chat")
     # One after another: each changes the pool that the next one's proof is about.
     for warden in wardens:
