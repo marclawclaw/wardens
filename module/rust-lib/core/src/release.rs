@@ -94,9 +94,13 @@ impl BorshSerialize for Unread {
 
 impl BorshDeserialize for Unread {
     fn deserialize_reader<R: borsh::io::Read>(reader: &mut R) -> borsh::io::Result<Self> {
-        let mut rest = Vec::new();
-        reader.read_to_end(&mut rest)?;
-        Ok(Self(rest))
+        let (mut rest, mut some) = (Vec::new(), [0; 256]);
+        loop {
+            match reader.read(&mut some)? {
+                0 => return Ok(Self(rest)),
+                count => rest.extend_from_slice(&some[..count]),
+            }
+        }
     }
 }
 
