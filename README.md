@@ -17,7 +17,7 @@ replaced yet. No one has audited the code; do not use it for anything of value.*
 | Program rules | [`module/rust-lib/core`](module/rust-lib/core) | Joining, the stake pool, the beacon, cohort draws, extensions, secret requests and their assignment, DKG anchors and fraud proofs, penalties, summonses, releases and derivations. To do: replacing a warden |
 | `wardens` LEZ program | [`program/`](program) | Runs the rules above on a local LEZ v0.4.1 sequencer |
 | A warden's node | [`module/rust-lib/node`](module/rust-lib/node) | Forms cohorts, generates secrets over Logos Chat, checks in, summons wardens that are silent, recovers lost shares, serves the events of a policy, and audits secrets. To do: replacing a warden |
-| `wardens_module`, the Logos Core module | [`module/`](module) | Runs the node on `lez_core` and `chat_module` |
+| `wardens_module`, the Logos Core module | [`module/`](module) | Runs the node on `lez_core` and `chat_module`. 16 wardens served 64 secrets end to end on one machine ([how](module/README.md#a-cohort-on-one-machine)) |
 | `wardens_ui`, the Basecamp app | [`ui/`](ui) | Bonds, cohorts, secrets and their audits, and releases |
 
 ## Threshold engine
