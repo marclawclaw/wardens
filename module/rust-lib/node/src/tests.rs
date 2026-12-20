@@ -64,7 +64,7 @@ impl Ledger for Lez {
         Ok(self.0.borrow().get(key).cloned())
     }
 
-    fn submit(&self, account: &AccountId, message: &Message) -> Result<()> {
+    fn submit(&self, account: &AccountId, message: &Message) -> Result<bool> {
         let Message::Execute { caller, now, instruction, claims } = message else { return Err("no".into()) };
         assert_eq!(*caller, Caller::Account(*account));
         let mut records = self.0.borrow_mut();
@@ -97,7 +97,7 @@ impl Ledger for Lez {
         let changed = changes(&held(&root_key()), message).unwrap();
         records.extend(writes);
         assert!(!changed.is_empty() && changed.iter().all(|(key, held)| records.get(key) == Some(held)));
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -659,3 +659,49 @@ fn a_warden_that_missed_a_run_gets_its_shares() {
 mod attacks;
 mod audits;
 mod releases;
+
+/// LEZ, where another request gets into a block before each of the first few messages.
+struct Busy<'a> {
+    world: &'a World,
+    request: Request,
+    left: Cell<usize>,
+}
+
+impl Ledger for Busy<'_> {
+    fn read(&self, key: &Key) -> Result<Option<Vec<u8>>> {
+        self.world.lez.read(key)
+    }
+
+    fn submit(&self, account: &AccountId, message: &Message) -> Result<bool> {
+        if self.left.get() == 0 {
+            return self.world.lez.submit(account, message);
+        }
+        self.left.set(self.left.get() - 1);
+        self.world.user(Instruction::RequestSecret(self.request.clone()));
+        Ok(false)
+    }
+}
+
+/// A request is for the state that it was made from. If that changes, it is made anew.
+#[test]
+fn a_request_that_others_overtake_is_made_again() {
+    let world = World::new(config(4, 2), 4);
+    let requesters = vec![Caller::Account(USER), Caller::Account(account(0))];
+    let event = EventType { action: Action::Retire, raiser: Caller::Account(USER) };
+    let Outcome::Id(extension) =
+        world.user(Instruction::RegisterExtension(Extension { requesters, events: vec![event] }))
+    else {
+        unreachable!()
+    };
+    let recipient = EncryptionSecret::random(&mut ChaCha20Rng::seed_from_u64(7)).public().eighth();
+    let request = Request { extension, events: vec![0], recipient, value: 1000, context: [1; 32], payer: account(0) };
+    let node = world.wardens[0].node.as_ref().unwrap();
+    let ask = |left| {
+        let lez = Busy { world: &world, request: Request { payer: USER, ..request.clone() }, left: Cell::new(left) };
+        node.instruct_new(&lez, || world.now, &Instruction::RequestSecret(request.clone()))
+    };
+    let Ok(Outcome::Id(id)) = ask(3) else { unreachable!() };
+    assert_eq!(world.get::<Secret>(&id).requester, Caller::Account(account(0)));
+    assert_eq!(world.get::<Head>(&()).requests, 4);
+    assert_eq!(ask(TRIES), Err(OVERTAKEN.into()));
+}

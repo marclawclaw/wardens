@@ -117,6 +117,9 @@ pub struct Event {
 
 /// Events kept for whoever asks.
 const MAX_EVENTS: usize = 200;
+/// Times a user's instruction is made, if others' keep coming first.
+const TRIES: usize = 10;
+const OVERTAKEN: &str = "something else changed on LEZ first";
 /// Messages of each seat kept for later, because they are about a run that this node has not seen on LEZ yet.
 const MAX_EARLY: usize = 8;
 /// Pools kept, for a draw that goes by an earlier one.
@@ -324,8 +327,28 @@ impl Node {
     /// Sends any instruction in this warden's name.
     pub fn instruct(&self, ledger: &dyn Ledger, now: u64, instruction: Instruction) -> Result<Outcome> {
         let (outcome, message) = prepare(ledger, Caller::Account(self.account), now, instruction)?;
-        ledger.submit(&self.account, &message)?;
+        if !ledger.submit(&self.account, &message)? {
+            return Err(OVERTAKEN.into());
+        }
         Ok(outcome)
+    }
+
+    /// Sends an instruction that makes something new, as [`Node::instruct`]. If others' come first and change what it is
+    /// about, it is made again for how things are then.
+    pub fn instruct_new(
+        &self,
+        ledger: &dyn Ledger,
+        now: impl Fn() -> u64,
+        instruction: &Instruction,
+    ) -> Result<Outcome> {
+        for _ in 1..TRIES {
+            let (outcome, message) = prepare(ledger, Caller::Account(self.account), now(), instruction.clone())?;
+            if ledger.submit(&self.account, &message)? {
+                return Ok(outcome);
+            }
+            ledger.refresh();
+        }
+        self.instruct(ledger, now(), instruction.clone())
     }
 
     /// The pool as it is now.
