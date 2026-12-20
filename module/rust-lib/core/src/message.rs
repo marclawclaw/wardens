@@ -13,7 +13,7 @@ use crate::store::{self, Change, Key, List, Payment, Store, MAX_LISTED};
 use crate::summons::{self, Answer, SummonsId};
 use crate::tokens::Asset;
 use crate::transcript::{Anchor, Piece};
-use crate::{bond, formation};
+use crate::{bond, formation, AccountId};
 
 /// A record as the sender found it, `None` if there is none.
 pub type Claim = (Key, Option<Vec<u8>>);
@@ -132,6 +132,8 @@ pub enum Instruction {
         kind: u8,
         /// The point that the event type leaves to whoever raises it, as `Point::eighth` gives it.
         point: Option<[u8; 32]>,
+        /// The account that pays the wardens. It signs the payment, whoever raises the event.
+        payer: AccountId,
     },
     Give {
         event: u64,
@@ -211,14 +213,14 @@ pub fn execute(store: &mut Store, caller: Caller, now: u64, instruction: &Instru
             summons::answer(store, caller, now, summons, answer.as_ref()).map(done)
         }
         Instruction::LoseSeat { summons, proof } => summons::lose_seat(store, now, summons, proof).map(done),
-        Instruction::RaiseEvent { secret, kind, point } => {
-            release::raise(store, caller, now, secret, *kind, *point).map(Outcome::Number)
+        Instruction::RaiseEvent { secret, kind, point, payer } => {
+            release::raise(store, caller, now, secret, *kind, *point, *payer).map(Outcome::Number)
         }
         Instruction::Give { event, given, share } => {
             release::give(store, caller, now, *event, given, share.as_ref()).map(done)
         }
         Instruction::Complain { event, seat, share, opening } => {
-            release::complain(store, caller, *event, *seat, share, opening).map(done)
+            release::complain(store, caller, now, *event, *seat, share, opening).map(done)
         }
         Instruction::Complete { event, seats } => release::complete(store, now, *event, seats).map(done),
         Instruction::Miss { event, seat, proof } => release::miss(store, caller, now, *event, *seat, proof).map(done),

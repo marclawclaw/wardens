@@ -130,6 +130,12 @@ pub struct Config {
     pub generation_time: u64,
     /// How long a cohort has to give `t` parts after an event, in milliseconds.
     pub release_time: u64,
+    /// How much more it has for every event raised before and still to be expected under way, in milliseconds. What it
+    /// takes the cohort to give `t` parts and close the event.
+    pub event_time: u64,
+    /// What a warden earns for its part in an event. It should cover the transaction. Whoever raises an event pays it for
+    /// every seat, and gets back what nobody earned.
+    pub event_fee: u128,
 }
 
 impl Config {
@@ -144,6 +150,7 @@ impl Config {
         self.margin > 100
             && (1..=u128::MAX / MAX_COHORTS as u128).contains(&self.seat_bond)
             && self.seat_bond.checked_add(self.fine).is_some()
+            && self.event_fee.checked_mul(n as u128).is_some()
             && (t..=n).contains(&self.quorum.into())
             && (n.min(t + 2).max(self.quorum.into())..=n).contains(&self.ready_quorum.into())
             && self.beacon_margin.saturating_add(MAX_CLOCK_SKEW) < self.draw_time

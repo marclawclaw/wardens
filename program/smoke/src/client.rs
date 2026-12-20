@@ -99,6 +99,11 @@ impl Client {
         Ok(borsh::from_slice(&held)?)
     }
 
+    pub async fn find<R: Record + BorshDeserialize>(&self, id: &R::Id) -> Result<Option<R>> {
+        let held = self.fetch(&key::<R>(id)).await?;
+        Ok(held.map(|held| borsh::from_slice(&held)).transpose()?)
+    }
+
     /// Runs an instruction here. Returns its outcome and the claims it needs.
     async fn run(
         &self,

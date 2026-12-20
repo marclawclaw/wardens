@@ -42,6 +42,8 @@ fn anchored(params: Params, rng: &mut ChaCha20Rng) -> (Vec<(Key, Option<Vec<u8>>
         challenge_time: 1,
         generation_time: 1,
         release_time: 1,
+        event_time: 1,
+        event_fee: 1,
     };
     let keys: Vec<_> = params.seats().map(|_| EncryptionSecret::random(rng)).collect();
     let warden = |(seat, key): (u16, &EncryptionSecret)| Warden {

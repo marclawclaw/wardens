@@ -63,6 +63,8 @@ async fn main() -> Result<()> {
         challenge_time: 2 * MINUTE,
         generation_time: 600 * MINUTE,
         release_time: 10 * MINUTE,
+        event_time: MINUTE,
+        event_fee: 100,
     };
     client.send("initialize", payer, Instruction::Initialize(config)).await?;
     for account in accounts {

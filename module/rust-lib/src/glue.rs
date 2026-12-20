@@ -181,6 +181,10 @@ impl Ledger for Lez {
         Ok(held)
     }
 
+    fn refresh(&self) {
+        self.seen.borrow_mut().clear();
+    }
+
     fn submit(&self, account: &AccountId, message: &Message) -> Result<()> {
         let head = self.read(&root_key())?.unwrap_or_default();
         let touched = touched(&self.program, &head, account, message, &derive)?;
@@ -478,11 +482,9 @@ enum Task {
     Dispute(SecretId, PathBuf),
 }
 
-/// The deals of 64 secrets among 32 wardens take some 5 MB.
-const MAX_DOSSIER: u64 = 32 << 20;
-
-fn read_dossier(path: &std::path::Path) -> Result<Dossier> {
-    let contents = files::read(path, MAX_DOSSIER)?;
+fn read_dossier(lez: &Lez, path: &std::path::Path) -> Result<Dossier> {
+    let head: Head = Reader(lez).get(&())?;
+    let contents = files::read(path, Dossier::most(&head.config))?;
     borsh::from_slice(&contents).map_err(|_| format!("{}: it is no dossier", path.display()))
 }
 
@@ -635,7 +637,7 @@ fn perform(node: &mut Node, program: AccountId, task: Task) -> Result<Value> {
         Task::Instruct(instruction) => node.instruct(&lez, now, *instruction).map(|outcome| json::outcome(&outcome)),
         Task::Audit(id, path) => {
             let dossier = match path {
-                Some(path) => Some(read_dossier(&path)?),
+                Some(path) => Some(read_dossier(&lez, &path)?),
                 None => node.dossier(&lez, &id).ok(),
             };
             node.audit(&lez, &id, dossier.as_ref()).map(|audit| json!(audit))
@@ -646,7 +648,7 @@ fn perform(node: &mut Node, program: AccountId, task: Task) -> Result<Value> {
             Ok(json!({ "path": path, "bytes": dossier.len() }))
         }
         Task::OpenRelease(id, path, out) => {
-            let dossier = path.map(|path| read_dossier(&path)).transpose()?;
+            let dossier = path.map(|path| read_dossier(&lez, &path)).transpose()?;
             let found = node.open_release(&lez, &id, dossier.as_ref())?;
             if let Some(secret) = &found.secret {
                 files::write_new(&out, &secret[..])?;
@@ -655,7 +657,7 @@ fn perform(node: &mut Node, program: AccountId, task: Task) -> Result<Value> {
             Ok(json!({ "event": found.event, "opened": found.secret.is_some(), "path": out, "wrongSeats": wrong }))
         }
         Task::Dispute(id, path) => {
-            let found = node.open_release(&lez, &id, Some(&read_dossier(&path)?))?;
+            let found = node.open_release(&lez, &id, Some(&read_dossier(&lez, &path)?))?;
             let mut shown = Vec::new();
             for (seat, complaint) in found.wrong {
                 node.instruct(&Lez::new(program), now_ms().saturating_sub(LAG), complaint)?;
@@ -746,7 +748,8 @@ impl WardensModule for Wardens {
     }
 
     fn raise_event(&self, event_json: String) -> String {
-        let raise = json::raise(&event_json);
+        let payer = self.0.state().config.as_ref().map(Config::account).unwrap_or_default();
+        let raise = json::raise(&event_json, payer);
         self.0.start_job("raise an event", raise.map(|instruction| Task::Instruct(instruction.into())))
     }
 

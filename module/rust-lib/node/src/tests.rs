@@ -45,6 +45,8 @@ fn config(n: u16, t: u16) -> Config {
         challenge_time: 30 * MINUTE,
         generation_time: 24 * 60 * MINUTE,
         release_time: 60 * MINUTE,
+        event_time: MINUTE,
+        event_fee: 3,
     }
 }
 
@@ -244,6 +246,7 @@ fn timing() -> Timing {
         silence: 20 * MINUTE,
         group: 8 * MINUTE,
         settle: 2 * MINUTE,
+        keep: 12 * 60 * MINUTE,
     }
 }
 

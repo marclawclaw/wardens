@@ -49,6 +49,7 @@ pub struct Times {
     pub silence: Option<u64>,
     pub group: Option<u64>,
     pub settle: Option<u64>,
+    pub keep: Option<u64>,
 }
 
 impl Times {
@@ -66,6 +67,7 @@ impl Times {
             silence: or(self.silence, default.silence),
             group: or(self.group, default.group),
             settle: or(self.settle, default.settle),
+            keep: or(self.keep, default.keep),
         }
     }
 }

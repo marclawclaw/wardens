@@ -305,11 +305,34 @@ program checks a part of a derived value when it is posted. It cannot tell wheth
 checks only that the warden made it for this event. The recipient can show a wrong one for `challenge_time`, and only
 after that is the release over and the bond free.
 
+### Whoever raises an event pays the wardens for it
+
+A part costs its warden a transaction. Without a fee, a program could ask for derived values without end and take the
+seats of honest wardens that cannot keep up. So the raiser pays `event_fee` for every seat, named as `payer`, which signs
+the payment. A warden gets the fee with its part, and what nobody earned goes back when the event is closed. Retiring a
+secret is free, since nobody has to do anything.
+
+A fee alone only sets a price on a seat. So each event also gives the cohort `event_time` more for those after it: the
+wardens always have the time that the work takes, however much is asked. The design has neither. A cap on open events
+would do the same, but then one secret's raiser could keep another's release waiting outside.
+
 ### Missing a release costs the seat
 
-If fewer than `t` parts are there after `release_time`, each warden that gave none can lose its seat and pay a fine, as if
+If fewer than `t` parts are there by the event's deadline, `due` and at least `release_time` after it, each warden that gave none can lose its seat and pay a fine, as if
 it had not answered a summons. Where there are enough parts, nobody pays: the others need not give theirs. A warden that
 lost its seat can still give its part, since the secret may depend on it. One that was at fault cannot.
+
+Wardens hold back while there are enough parts, so when one is shown to be wrong the others have `release_time` again.
+Otherwise a recipient could wait with its complaint until they are all late.
+
+### A wrong share costs the whole bond, but not at once
+
+A seat's bond covers all of the cohort's active secrets. When a warden gives a wrong share, it loses at once what does not
+cover other secrets. The rest follows as those are released or retired.
+
+### A secret can be retired under an open event
+
+Then nobody owes a part any more, and the event is closed without any.
 
 ### A released secret goes into a file, and nowhere else
 
@@ -335,6 +358,9 @@ Each check passes, fails, or is unknown with a reason. Without a dossier, the ch
 the whole audit. One check is for the recipient alone: whether a release opens to the secret of the public key. For anyone
 else it is unknown, and that does not count against the whole. No audit can show that wardens did not put their shares
 together in secret, and the app says so next to each result.
+
+LEZ goes on while an audit reads it. If the secret's record has changed by the end, the audit starts over, so that it
+never takes two moments for a contradiction.
 
 ## The wardens' node
 
@@ -405,6 +431,15 @@ A share that was given cannot be taken back, so an event on a block that LEZ the
 node waits until it has seen the same event for ten minutes, `settle` in its `times`. `lez_core` does not say which block
 is final. Once it does, that should replace the wait.
 
+Should LEZ replace an even older block, the number may be another event's. The node looks for that as long as an event is
+open and for a day after, `keep` in its `times`, and starts over with the new one.
+
+### Shares are deleted with the last secret of their run
+
+The deals of a run are one file, so it stays as long as any of its secrets is in use, and a day longer. After that this
+warden has no dossier of them either: save one before if a released secret is to be audited later. Whoever has both an
+old dossier and a warden's share key can still read that warden's share.
+
 ### It answers for whoever has the module
 
 Other Logos Core modules on the same machine can call `wardens_module`, as they can call `lez_core`, which holds the keys
@@ -420,6 +455,8 @@ of the account.
 
 - **A warden can put off losing its seat** by changing its own record each time someone is about to close its summons. It
   has to win that race every time, and answering costs less, unless it has lost its shares.
+- **A dossier is checked on the node's own thread.** One is refused if it is larger than a real one can be. Even so, a
+  bad one of the largest size for 32 wardens keeps the node busy for some seconds.
 - **Whoever sees a challenge before it is in a block can send it first** and take the reward.
 
 - **A warden that misses its first invitation to the group waits for the next group.** Logos Chat does not invite a member

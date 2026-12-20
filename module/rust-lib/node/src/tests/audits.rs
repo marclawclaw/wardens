@@ -7,7 +7,7 @@ use super::releases::{DERIVE, RELEASE, RETIRE};
 use super::*;
 use crate::audit::{audit, open_release, Audit, Dossier, Finding};
 
-fn recipient() -> EncryptionSecret {
+pub(super) fn recipient() -> EncryptionSecret {
     EncryptionSecret::random(&mut ChaCha20Rng::seed_from_u64(7))
 }
 

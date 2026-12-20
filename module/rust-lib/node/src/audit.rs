@@ -10,11 +10,11 @@ use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
 use serde::Serialize;
 use serde_json::{json, Value};
-use wardens_core::anchor::{self, Proposal, Run, Stage};
+use wardens_core::anchor::{self, Proposal, Run, Stage, MAX_BATCH};
 use wardens_core::cohort::{Cohort, Standing};
 use wardens_core::message::Instruction;
 use wardens_core::pool::Proof;
-use wardens_core::program::{order, Action, Beacon, Caller, Extension, Head, Secret, Snapshot, State};
+use wardens_core::program::{order, Action, Beacon, Caller, Config, Extension, Head, Secret, Snapshot, State};
 use wardens_core::release::{scope, Event, Gift, Given};
 use wardens_core::transcript::{Anchor, Leaf, SignedDeal, Transcript};
 use wardens_core::{draw, formation};
@@ -35,6 +35,16 @@ pub struct Dossier {
     pub draw: Option<Vec<Proof>>,
     /// The deals that the secret came from, with those of the others of its run.
     pub deals: Vec<SignedDeal>,
+}
+
+impl Dossier {
+    /// More bytes than any dossier has. Who reads a file that others made refuses one that is larger: each point in it
+    /// takes time to check.
+    pub fn most(config: &Config) -> u64 {
+        let (n, t) = (config.params.n() as u64, config.params.t() as u64);
+        let dealt = 32 * (n + t) + 256;
+        n * (4096 + MAX_BATCH as u64 * dealt)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -214,6 +224,10 @@ impl Auditor<'_> {
         let (scope, round) = round(&self.head.config, place.cohort, place.run, &cohort, &run.secrets)?;
         // A dossier that is not the anchored transcript says nothing about the secret.
         let other = |reason: String| Stop::Missing(format!("the dossier is not the anchored transcript: {reason}"));
+        let dealers: BTreeSet<_> = dossier.deals.iter().map(|signed| signed.deal.dealer).collect();
+        if dealers.len() != dossier.deals.len() {
+            return Err(other("a seat has several deals in it".into()));
+        }
         for signed in &dossier.deals {
             let warden = cohort.warden(signed.deal.dealer).map_err(|error| other(format!("{error:?}")))?;
             let key =
@@ -358,8 +372,11 @@ impl Auditor<'_> {
             ended = event.action.releases() || event.action == Action::Retire;
             let gifts = self.gifts(*number)?;
             let done = event.done.as_deref();
-            if let Some(seats) = done.filter(|_| event.action != Action::Retire) {
-                let good = |seat: &Seat| gifts.iter().any(|gift| gift.given.seat() == *seat && !gift.bad);
+            // One that had yet to get its parts when the secret was retired is closed without them.
+            let retired = events.last().is_some_and(|(_, last)| last.action == Action::Retire);
+            let dropped = retired && done.is_some_and(<[Seat]>::is_empty);
+            if let Some(seats) = done.filter(|_| !dropped) {
+                let good = |seat: &Seat| gifts.iter().any(|gift| gift.given.seat() == *seat && gift.bad.is_none());
                 if seats.len() < self.head.config.params.t() || !seats.iter().all(good) {
                     return wrong(format!("event {number} was closed without enough parts"));
                 }
@@ -376,9 +393,9 @@ impl Auditor<'_> {
                     Caller::Program(program) => json!({ "program": hex::encode(program) }),
                 },
                 "at": event.since,
-                "point": hex::encode(event.point),
+                "point": shown(&event.point),
                 "parts": gifts.iter().map(|gift| gift.given.seat()).collect::<Vec<_>>(),
-                "wrongParts": gifts.iter().filter(|gift| gift.bad).map(|gift| gift.given.seat()).collect::<Vec<_>>(),
+                "wrongParts": gifts.iter().filter(|gift| gift.bad.is_some()).map(|gift| gift.given.seat()).collect::<Vec<_>>(),
                 "done": done.is_some(),
             }));
         }
@@ -448,7 +465,7 @@ impl Auditor<'_> {
     fn shares_given(&self, number: u64) -> Result<Vec<Contribution>> {
         let seats = self.head.config.params.seats();
         let gifts: Result<Vec<_>> = seats.map(|seat| self.reader.find::<Gift>(&(number, seat))).collect();
-        let good = gifts?.into_iter().flatten().filter(|gift| !gift.bad);
+        let good = gifts?.into_iter().flatten().filter(|gift| gift.bad.is_none());
         Ok(good.filter_map(|gift| if let Given::Share(share) = gift.given { Some(share) } else { None }).collect())
     }
 }
@@ -477,6 +494,12 @@ pub fn action(action: Action) -> &'static str {
 }
 
 const OPENED: &str = "opened";
+const ATTEMPTS: usize = 3;
+
+/// A key or a point as a request or an event names it. The program keeps eight times that.
+pub fn shown(point: &[u8; 32]) -> String {
+    hex::encode(Point::from_vetted(*point).map_or(*point, |point| point.eighth()))
+}
 
 /// Audits a secret. With the key of its recipient, it also checks that a release gave the recipient the secret.
 pub fn audit(
@@ -485,8 +508,28 @@ pub fn audit(
     dossier: Option<&Dossier>,
     recipient: Option<&EncryptionSecret>,
 ) -> Result<Audit> {
+    // LEZ goes on while its records are read, and those of different moments need not fit together.
+    for _ in 0..ATTEMPTS {
+        ledger.refresh();
+        let secret: Secret = Reader(ledger).get(id)?;
+        let audit = audit_at(ledger, id, secret.clone(), dossier, recipient)?;
+        ledger.refresh();
+        if Reader(ledger).get::<Secret>(id)? == secret {
+            return Ok(audit);
+        }
+    }
+    Err("the secret changes too often to be audited now".into())
+}
+
+fn audit_at(
+    ledger: &dyn Ledger,
+    id: &SecretId,
+    secret: Secret,
+    dossier: Option<&Dossier>,
+    recipient: Option<&EncryptionSecret>,
+) -> Result<Audit> {
     let reader = Reader(ledger);
-    let auditor = Auditor { head: reader.get(&())?, secret: reader.get(id)?, id: *id, reader, dossier };
+    let auditor = Auditor { head: reader.get(&())?, secret, id: *id, reader, dossier };
     let key = place(&auditor.secret).map(|place| hex::encode(place.key));
     let origin = auditor.origin();
     let results = [

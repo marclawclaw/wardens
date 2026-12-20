@@ -61,6 +61,8 @@ pub struct Cohort {
     pub busy: bool,
     /// When it last made secrets, or formed.
     pub made: u64,
+    /// When it should be through with the events raised so far.
+    pub due: u64,
 }
 
 impl Record for Cohort {
@@ -102,12 +104,11 @@ impl Cohort {
         Ok(())
     }
 
-    /// Takes the bond of a seat at fault, but for what covers the cohort's active secrets: those count on every seat's.
-    /// Returns how much. The cohort takes no more secrets, since this seat no longer covers them.
-    pub(crate) fn exclude(&mut self, seat: Seat) -> Result<u128, Error> {
-        let held = self.held;
+    /// Takes the bond of a seat at fault, but for `covers`, what covers active secrets that count on every seat's. Returns
+    /// how much. The cohort takes no more secrets, since this seat no longer covers them.
+    pub(crate) fn exclude(&mut self, seat: Seat, covers: u128) -> Result<u128, Error> {
         let warden = self.warden_mut(seat)?;
-        let taken = warden.bond.saturating_sub(held);
+        let taken = warden.bond.saturating_sub(covers);
         warden.bond -= taken;
         warden.standing = Standing::Excluded;
         self.close();
