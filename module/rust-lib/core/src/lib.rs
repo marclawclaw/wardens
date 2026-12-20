@@ -16,6 +16,7 @@ pub mod merkle;
 pub mod message;
 pub mod pool;
 pub mod program;
+pub mod release;
 pub mod store;
 pub mod summons;
 #[cfg(test)]

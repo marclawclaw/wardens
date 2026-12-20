@@ -23,6 +23,9 @@ pub fn secret(secret: &Secret) -> Value {
         State::Active { cohort, run, item, key } => {
             json!({ "state": "active", "cohort": cohort, "run": run, "item": item, "key": hex::encode(key) })
         }
+        State::Over { cohort, run, item, key } => {
+            json!({ "state": "over", "cohort": cohort, "run": run, "item": item, "key": hex::encode(key) })
+        }
     };
     json!({
         "requester": caller(&secret.requester),
@@ -32,6 +35,7 @@ pub fn secret(secret: &Secret) -> Value {
         "value": secret.value.to_string(),
         "context": hex::encode(secret.context),
         "state": state,
+        "lastEvent": secret.last,
     })
 }
 

@@ -128,6 +128,8 @@ pub struct Config {
     /// How long a cohort has to start the run that makes a secret, from its assignment, in milliseconds. Long enough for a
     /// few runs to fail.
     pub generation_time: u64,
+    /// How long a cohort has to give `t` parts after an event, in milliseconds.
+    pub release_time: u64,
 }
 
 impl Config {
@@ -165,6 +167,8 @@ pub struct Head {
     pub config: Config,
     pub beacons: u64,
     pub requests: u64,
+    /// Events raised, by all secrets' policies.
+    pub events: u64,
     pub cohorts: u64,
     /// What the program keeps of fees, fines and bonds. Nothing spends it yet.
     pub kept: u128,
@@ -216,6 +220,13 @@ pub enum Action {
     Derive,
     /// Delete it.
     Retire,
+}
+
+impl Action {
+    /// Whether the secret goes to someone.
+    pub fn releases(self) -> bool {
+        matches!(self, Self::Release | Self::ReleaseToNamed)
+    }
 }
 
 /// A beacon value.
@@ -306,6 +317,8 @@ pub struct Secret {
     /// What it reserves of each seat's bond.
     pub reservation: u128,
     pub state: State,
+    /// The last event that its policy let someone raise. Each names the one before it.
+    pub last: Option<u64>,
 }
 
 impl Record for Secret {
@@ -321,6 +334,8 @@ pub enum State {
     Assigned { cohort: u64, since: u64, run: Option<u64> },
     /// Held by the cohort since this run, in this position of its batch. `key` is `P`.
     Active { cohort: u64, run: u64, item: u16, key: [u8; 32] },
+    /// Released, or retired. The cohort holds it no more, and its wardens delete their shares.
+    Over { cohort: u64, run: u64, item: u16, key: [u8; 32] },
 }
 
 /// Starts the program, once.
@@ -328,7 +343,10 @@ pub fn initialize(store: &mut Store, config: Config) -> Result<(), Error> {
     if !config.sound() {
         return Err(Error::Invalid);
     }
-    store.create(&(), &Head { config, beacons: 0, requests: 0, cohorts: 0, kept: 0, short: false, slots: 0 })?;
+    store.create(
+        &(),
+        &Head { config, beacons: 0, requests: 0, events: 0, cohorts: 0, kept: 0, short: false, slots: 0 },
+    )?;
     store.create(&(), &Capacities::default())?;
     store.create(&(), &PoolRoot(Node::empty()))?;
     store.create(&(), &Formation::None)
@@ -427,6 +445,7 @@ pub fn request_secret(store: &mut Store, caller: Caller, now: u64, request: &Req
         context: request.context,
         reservation,
         state: State::Pending { since: now, capacities },
+        last: None,
     };
     store.create(&id, &secret)?;
     store.put(&(), &head)?;

@@ -42,6 +42,8 @@ use wardens_threshold::{
 };
 
 const CHALLENGE_TIME: u64 = 20_000;
+/// How long a cohort has to release a secret.
+const RELEASE_TIME: u64 = 300_000;
 const BEACON_MARGIN: u64 = 1_000;
 /// Past the two minutes that a draw waits in any case.
 const DRAW_TIME: u64 = 300_000;
@@ -113,6 +115,7 @@ async fn main() -> Result<()> {
         run_time: 600_000,
         challenge_time: CHALLENGE_TIME,
         generation_time: 7_200_000,
+        release_time: RELEASE_TIME,
     };
     let wrong = Config { program: [0; 32], ..config.clone() };
     client.refused("a configuration for another program", payer, Instruction::Initialize(wrong)).await?;

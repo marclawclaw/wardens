@@ -156,8 +156,7 @@ pub fn answer(
 /// Anyone closes a summons that the warden did not answer in time. Its seat is lost. `proof` is for its place in the pool,
 /// which it leaves. There is no hurry, so this waits while registrations may not change.
 pub fn lose_seat(store: &mut Store, now: u64, id: &SummonsId, proof: &Proof) -> Result<(), Error> {
-    let mut head: Head = store.get(&())?;
-    let config = head.config.clone();
+    let config = store.get::<Head>(&())?.config;
     let mut summons: Summons = store.get(id)?;
     if summons.over || now < summons.since.saturating_add(config.answer_time) {
         return Err(Error::WrongState);
@@ -165,27 +164,33 @@ pub fn lose_seat(store: &mut Store, now: u64, id: &SummonsId, proof: &Proof) -> 
     summons.over = true;
     store.put(id, &summons)?;
     store.list(inbox(id.cohort, id.seat), id.by, false);
-    let mut cohort: Cohort = store.get(&id.cohort)?;
-    let warden = *cohort.warden(id.seat)?;
-    let mut reward = 0;
     // Another summons, or a fault, may have come first. Then the fee goes back and that is all.
-    if warden.standing == Standing::Seated {
-        cohort.lose(id.seat, &config)?;
-        store.put(&id.cohort, &cohort)?;
-        let mut registration: Registration = store.get(&warden.account)?;
-        check_unfrozen(store, &config, now)?;
-        let fine = match store.get(&())? {
-            Formation::Waiting { .. } => registration.leave_before_draw(&config),
-            _ => registration.leave(&config),
-        };
-        bond::place(store, &mut head, &warden.account, &mut registration, proof)?;
-        store.put(&warden.account, &registration)?;
-        reward = part(fine, config.reward);
-        head.keep(fine - reward);
-        store.put(&(), &head)?;
-    }
+    let seated = store.get::<Cohort>(&id.cohort)?.warden(id.seat)?.standing == Standing::Seated;
+    let reward = if seated { take_seat(store, now, id.cohort, id.seat, proof)? } else { 0 };
     store.pay(Payment::Out { to: id.by, amount: config.summons_fee.saturating_add(reward) });
     Ok(())
+}
+
+/// Takes a seat from a warden that did not do its duty, and a fine. Returns the part of it that is for whoever showed that.
+pub(crate) fn take_seat(store: &mut Store, now: u64, cohort: u64, seat: Seat, proof: &Proof) -> Result<u128, Error> {
+    let mut head: Head = store.get(&())?;
+    let config = head.config.clone();
+    let mut record: Cohort = store.get(&cohort)?;
+    let account = record.warden(seat)?.account;
+    record.lose(seat, &config)?;
+    store.put(&cohort, &record)?;
+    let mut registration: Registration = store.get(&account)?;
+    check_unfrozen(store, &config, now)?;
+    let fine = match store.get(&())? {
+        Formation::Waiting { .. } => registration.leave_before_draw(&config),
+        _ => registration.leave(&config),
+    };
+    bond::place(store, &mut head, &account, &mut registration, proof)?;
+    store.put(&account, &registration)?;
+    let reward = part(fine, config.reward);
+    head.keep(fine - reward);
+    store.put(&(), &head)?;
+    Ok(reward)
 }
 
 #[cfg(test)]

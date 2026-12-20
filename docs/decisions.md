@@ -283,6 +283,34 @@ doing: signed deals, the two minutes, no changes during a draw, and the limited 
 a secret without room, and the fines that spare a waiting draw. Each has a test. No person outside the project has
 reviewed the program.
 
+## Releases
+
+### An event is a record with a number
+
+The program that a secret's policy names raises an event, and the program writes down all that follows from it: the
+recipient or the point, and where the shares are. Wardens act on that record alone. Events are numbered over all secrets,
+so a node finds new ones by counting, and each names the secret's event before it, so an auditor finds them all.
+
+A release binds every message to the event's number. What a warden gave for one event is no good for another.
+
+### One release, and then nothing
+
+Once a release is raised, the secret's policy allows no other event. The secret is the recipient's from then on, so
+nothing could be taken back. Derived values can be asked for as often as the policy's program likes before that.
+
+### Parts are posted one by one
+
+Each warden's part is a record of its own, so wardens do not get in each other's way, and nobody has to collect them. The
+program checks a part of a derived value when it is posted. It cannot tell whether an encrypted share is right, so it
+checks only that the warden made it for this event. The recipient can show a wrong one for `challenge_time`, and only
+after that is the release over and the bond free.
+
+### Missing a release costs the seat
+
+If fewer than `t` parts are there after `release_time`, each warden that gave none can lose its seat and pay a fine, as if
+it had not answered a summons. Where there are enough parts, nobody pays: the others need not give theirs. A warden that
+lost its seat can still give its part, since the secret may depend on it. One that was at fault cannot.
+
 ## The wardens' node
 
 ### The node knows nothing of networks

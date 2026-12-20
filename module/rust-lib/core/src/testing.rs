@@ -48,6 +48,7 @@ pub fn config(n: u16, t: u16) -> Config {
         run_time: HOUR,
         challenge_time: 24 * HOUR,
         generation_time: 72 * HOUR,
+        release_time: HOUR,
     }
 }
 

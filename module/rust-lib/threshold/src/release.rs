@@ -50,6 +50,34 @@ pub struct Opened {
     pub complaints: Vec<(Seat, Opening)>,
 }
 
+/// Whether a contribution is bound to this release. [`Release::check`], for who does not have the secret's public data.
+pub fn proven(scope: &Scope, secret: &SecretId, contribution: &Contribution) -> bool {
+    contribution.ephemeral.verify(&scope.context(contribution.seat, secret))
+}
+
+/// [`Release::judge`], for who has no more of the secret's public data than `expected`, the `Y_i` of the contribution's
+/// seat.
+pub fn judge_share(
+    scope: &Scope,
+    secret: &SecretId,
+    recipient: &Point,
+    contribution: &Contribution,
+    expected: &Point,
+    opening: &Opening,
+) -> Result<Verdict, Error> {
+    if !proven(scope, secret, contribution) {
+        return Err(Error::InvalidComplaint);
+    }
+    let seat = contribution.seat;
+    let context = scope.context(seat, secret);
+    let channel = Channel { context, key: contribution.ephemeral.key, receiver: *recipient, seat };
+    match channel.matches(opening, secret, &contribution.share, expected) {
+        None => Err(Error::InvalidComplaint),
+        Some(true) => Ok(Verdict::Unfounded),
+        Some(false) => Ok(Verdict::Upheld(Fault::BadShare { seat, item: 0 })),
+    }
+}
+
 impl<'a> Release<'a> {
     pub fn new(scope: Scope, secret: SecretId, public: &'a PublicKeyPackage, recipient: Point) -> Result<Self, Error> {
         if !matches!(scope.operation, Operation::Release | Operation::Handover) {
@@ -80,8 +108,7 @@ impl<'a> Release<'a> {
         if public_share(self.public, contribution.seat).is_err() {
             return Err(Fault::Malformed);
         }
-        let context = self.scope.context(contribution.seat, &self.secret);
-        contribution.ephemeral.verify(&context).then_some(()).ok_or(Fault::EphemeralProof)
+        proven(&self.scope, &self.secret, contribution).then_some(()).ok_or(Fault::EphemeralProof)
     }
 
     /// The share in a contribution, or the evidence that it is wrong. Refuses a contribution that fails
@@ -107,14 +134,8 @@ impl<'a> Release<'a> {
 
     /// Decides a recipient's complaint about a contribution that passed [`Self::check`].
     pub fn judge(&self, contribution: &Contribution, opening: &Opening) -> Result<Verdict, Error> {
-        self.check(contribution).map_err(|_| Error::InvalidComplaint)?;
         let expected = public_share(self.public, contribution.seat)?;
-        let channel = self.channel(contribution.seat, contribution.ephemeral.key);
-        match channel.matches(opening, &self.secret, &contribution.share, &expected) {
-            None => Err(Error::InvalidComplaint),
-            Some(true) => Ok(Verdict::Unfounded),
-            Some(false) => Ok(Verdict::Upheld(Fault::BadShare { seat: contribution.seat, item: 0 })),
-        }
+        judge_share(&self.scope, &self.secret, &self.recipient, contribution, &expected, opening)
     }
 
     /// Opens a released secret from its contributions.

@@ -30,6 +30,12 @@ pub struct Part {
     pub proof: Dleq,
 }
 
+/// Whether a part is `s_i·base`, where `public` is the `Y_i` of its seat. [`Derivation::check`], for who has no more of the
+/// secret's public data.
+pub fn holds(scope: &Scope, secret: &SecretId, public: &Point, base: &Point, part: &Part) -> bool {
+    part.proof.verify(&scope.context(part.seat, secret), public, base, &part.value)
+}
+
 impl<'a> Derivation<'a> {
     /// `base` is `H`.
     pub fn new(scope: Scope, secret: SecretId, public: &'a PublicKeyPackage, base: Point) -> Result<Self, Error> {
@@ -55,8 +61,7 @@ impl<'a> Derivation<'a> {
 
     pub fn check(&self, part: &Part) -> Result<(), Fault> {
         let public = public_share(self.public, part.seat).map_err(|_| Fault::Malformed)?;
-        let context = self.scope.context(part.seat, &self.secret);
-        part.proof.verify(&context, &public, &self.base, &part.value).then_some(()).ok_or(Fault::ValueProof)
+        holds(&self.scope, &self.secret, &public, &self.base, part).then_some(()).ok_or(Fault::ValueProof)
     }
 
     /// `s·H` from any `t` good parts, and the seats whose parts are bad.
