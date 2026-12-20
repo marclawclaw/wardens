@@ -14,10 +14,6 @@ use crate::tokens::Asset;
 use crate::transcript::Anchor;
 use crate::{bond, formation};
 
-/// How far a block's time may be past a message's `now`, in milliseconds. A program cannot read the time, so it makes the
-/// transaction valid only for blocks in `now..now + MAX_CLOCK_SKEW`.
-pub const MAX_CLOCK_SKEW: u64 = 120_000;
-
 /// A record as the sender found it, `None` if there is none.
 pub type Claim = (Key, Option<Vec<u8>>);
 
@@ -48,6 +44,9 @@ pub enum Instruction {
     },
     Reassign {
         secret: SecretId,
+    },
+    RetireCohort {
+        cohort: u64,
     },
     StartRun {
         cohort: u64,
@@ -141,6 +140,7 @@ pub fn execute(store: &mut Store, caller: Caller, now: u64, instruction: &Instru
             program::assign(store, now, secret, *beacon, snapshot).map(Outcome::Assigned)
         }
         Instruction::Reassign { secret } => program::reassign(store, now, secret).map(done),
+        Instruction::RetireCohort { cohort } => program::retire_cohort(store, *cohort).map(done),
         Instruction::StartRun { cohort, secrets } => {
             anchor::start_run(store, caller, now, *cohort, secrets).map(Outcome::Number)
         }
@@ -153,12 +153,12 @@ pub fn execute(store: &mut Store, caller: Caller, now: u64, instruction: &Instru
         Instruction::Expire { cohort, run } => anchor::expire(store, now, *cohort, *run).map(done),
         Instruction::Activate { cohort, run } => anchor::activate(store, now, *cohort, *run).map(done),
         Instruction::Register { key, possession, bond, proof } => {
-            bond::register(store, caller, *key, possession, *bond, proof).map(done)
+            bond::register(store, caller, now, *key, possession, *bond, proof).map(done)
         }
-        Instruction::AddBond { amount, proof } => bond::add(store, caller, *amount, proof).map(done),
+        Instruction::AddBond { amount, proof } => bond::add(store, caller, now, *amount, proof).map(done),
         Instruction::Unbond { amount, proof } => bond::unbond(store, caller, now, *amount, proof).map(done),
         Instruction::CollectBond => bond::collect(store, caller, now).map(done),
-        Instruction::Rejoin { proof } => bond::rejoin(store, caller, proof).map(done),
+        Instruction::Rejoin { proof } => bond::rejoin(store, caller, now, proof).map(done),
         Instruction::StartDraw => formation::start_draw(store, now).map(done),
         Instruction::PostDraw { beacon, proofs } => {
             formation::post_draw(store, now, *beacon, proofs).map(Outcome::Number)
@@ -296,7 +296,8 @@ mod tests {
     fn claims_come_once_and_not_for_the_root() {
         let records = BTreeMap::from([(
             root_key(),
-            borsh::to_vec(&Head { config: config(), beacons: 0, requests: 0, cohorts: 0, kept: 0 }).unwrap(),
+            borsh::to_vec(&Head { config: config(), beacons: 0, requests: 0, cohorts: 0, kept: 0, short: false })
+                .unwrap(),
         )]);
         let post = Instruction::PostBeacon { entropy: [1; 32], made_at: 0 };
         let claim = |key: Key| (key, None);

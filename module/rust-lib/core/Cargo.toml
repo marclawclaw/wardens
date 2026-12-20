@@ -10,6 +10,7 @@ description = "The rules of the wardens program: who may be drawn, and how cohor
 [dependencies]
 borsh = { version = "1.5", default-features = false, features = ["derive"] }
 wardens-threshold = { path = "../threshold" }
+rand_core = { version = "0.6", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 
 [dev-dependencies]

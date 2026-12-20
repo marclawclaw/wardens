@@ -46,6 +46,7 @@ pub fn config(n: u16, t: u16) -> Config {
         quorum: n.min(t + 1),
         run_time: HOUR,
         challenge_time: 24 * HOUR,
+        generation_time: 72 * HOUR,
     }
 }
 
@@ -176,7 +177,8 @@ impl Chain {
         let rng = &mut ChaCha20Rng::seed_from_u64(1);
         let possession = share_key::prove(&[&self.config().program, &account(i)], &key, rng);
         let (key, proof) = (key.public().eighth(), self.proof(i));
-        self.run(|store| bond::register(store, signer(i), key, &possession, bond, &proof))
+        let now = self.now;
+        self.run(|store| bond::register(store, signer(i), now, key, &possession, bond, &proof))
     }
 
     pub fn registration(&self, i: u16) -> Registration {
@@ -196,8 +198,9 @@ impl Chain {
             }
             let share_key = *share_key(i).public().as_bytes();
             let bond = self.config().seat_bond;
-            seats.push(Warden { account: account(i), share_key, bond, standing: Standing::Seated });
+            seats.push(Warden { account: account(i), share_key, bond, standing: Standing::Seated, stalled: false });
         }
+        let made = self.now;
         self.run(|store| {
             let mut head: Head = store.get(&())?;
             let cohort = head.cohorts;
@@ -207,7 +210,7 @@ impl Chain {
                 store.pay(Payment::In { from: warden.account, amount: warden.bond });
             }
             let (seats, pool) = (seats.clone(), Node::empty());
-            let record = Cohort { seats, pool, beacon: 0, phase: Phase::Open, held: 0, runs: 0, busy: false };
+            let record = Cohort { seats, pool, beacon: 0, phase: Phase::Open, held: 0, runs: 0, busy: false, made };
             store.create(&cohort, &record)?;
             let mut capacities: Capacities = store.get(&())?;
             capacities.0.push(Capacity { cohort, free: head.config.seat_bond });

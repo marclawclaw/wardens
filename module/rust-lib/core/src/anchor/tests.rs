@@ -13,6 +13,7 @@ use crate::cohort::Standing;
 use crate::merkle;
 use crate::program::Config;
 use crate::testing::{self, account, share_key, signer, Chain, SEAT_BOND};
+use crate::transcript::SignedDeal;
 use crate::AccountId;
 
 const START: u64 = 1_000_000;
@@ -43,7 +44,7 @@ impl World {
         let mut chain = Chain::new(config.clone());
         let cohort = chain.cohort(1..=N);
         let secrets = vec![[1; 32], [2; 32]];
-        secrets.iter().for_each(|id| chain.write(id, &secret(State::Assigned { cohort })));
+        secrets.iter().for_each(|id| chain.write(id, &secret(State::Assigned { cohort, since: START, run: None })));
         World { chain, config, keys: (1..=N).map(share_key).collect(), secrets, rng }
     }
 
@@ -83,22 +84,39 @@ impl World {
         Round::new(scope(&self.config, 0, run), self.secrets.clone(), recipients).unwrap()
     }
 
-    /// A DKG by seats 1 to 4, with something done to the deals before anyone looks at them.
-    fn qualified(&mut self, run: u64, tamper: impl Fn(&mut Vec<wardens_threshold::Deal>)) -> Qualified {
+    /// A DKG by seats 1 to 4, with something done to the deals before their dealers sign them.
+    fn qualified(
+        &mut self,
+        run: u64,
+        tamper: impl Fn(&mut Vec<wardens_threshold::Deal>),
+    ) -> (Qualified, Vec<SignedDeal>) {
         let round = self.round(run);
         let mut deals: Vec<_> = (1..=4).map(|seat| dkg::deal(&round, seat, &mut self.rng).unwrap()).collect();
         tamper(&mut deals);
-        dkg::qualify(&round, &deals, &[]).unwrap()
+        let qualified = dkg::qualify(&round, &deals, &[]).unwrap();
+        (qualified, deals.into_iter().map(|deal| self.sign(run, deal)).collect())
+    }
+
+    /// The deal signed by its dealer, which the others check when they get it.
+    fn sign(&mut self, run: u64, deal: wardens_threshold::Deal) -> SignedDeal {
+        let (scope, dealer) = (scope(&self.config, 0, run), usize::from(deal.dealer) - 1);
+        let signed = SignedDeal::new(&scope, &self.secrets, deal, &self.keys[dealer], &mut self.rng).unwrap();
+        assert!(signed.holds(&scope, &self.secrets, &self.keys[dealer].public()));
+        signed
     }
 
     fn honest(&mut self, run: u64) -> Transcript {
-        let qualified = self.qualified(run, |_| ());
-        Transcript::new(self.config.params, 2, &qualified).unwrap()
+        let (qualified, signed) = self.qualified(run, |_| ());
+        Transcript::new(self.config.params, 2, &qualified, &signed).unwrap()
+    }
+
+    fn share_keys(&self) -> Vec<Bytes32> {
+        self.keys.iter().map(|key| *key.public().as_bytes()).collect()
     }
 
     fn find_fault(&self, run: u64, transcript: &Transcript) -> Option<Challenge> {
         let scope = scope(&self.config, 0, run);
-        find_fault(&scope, &self.secrets, &transcript.anchor(), transcript).unwrap()
+        find_fault(&scope, &self.secrets, &self.share_keys(), &transcript.anchor(), transcript).unwrap()
     }
 }
 
@@ -140,8 +158,9 @@ fn an_honest_run_activates_its_secrets() {
 #[test]
 fn a_transcript_holds_the_engines_public_data() {
     let mut world = World::new(2);
-    let qualified = world.qualified(0, |_| ());
-    let transcript = Transcript::new(world.config.params, 2, &qualified).unwrap();
+    let (qualified, signed) = world.qualified(0, |_| ());
+    let transcript = Transcript::new(world.config.params, 2, &qualified, &signed).unwrap();
+    assert_eq!(Transcript::new(world.config.params, 2, &qualified, &signed[1..]), None);
     let publics = dkg::public_packages(&world.round(0), &qualified).unwrap();
     for (item, public) in publics.iter().enumerate() {
         assert_eq!(public.verifying_key().serialize().unwrap(), transcript.keys[item]);
@@ -162,7 +181,7 @@ fn only_seated_wardens_run_one_batch_at_a_time() {
         assert_eq!(world.start(1, START, &wrong), Err(Error::Invalid));
     }
     assert_eq!(world.start(1, START, &[[3; 32]]), Err(Error::NotFound));
-    world.run(|store| store.create(&[3; 32], &secret(State::Assigned { cohort: 1 }))).unwrap();
+    world.run(|store| store.create(&[3; 32], &secret(State::Assigned { cohort: 1, since: START, run: None }))).unwrap();
     assert_eq!(world.start(1, START, &[[3; 32]]), Err(Error::WrongState));
 
     assert_eq!(world.start(1, START, &secrets), Ok(0));
@@ -176,7 +195,93 @@ fn only_seated_wardens_run_one_batch_at_a_time() {
     assert_eq!(world.run(|store| expire(store, end - 1, 0, 0)), Err(Error::WrongState));
     world.run(|store| expire(store, end, 0, 0)).unwrap();
     assert_eq!(world.accept(2, 0, &anchor), Err(Error::WrongState));
+    // Whoever started it leaves the next ones to the others, so that it cannot keep them from making the secrets.
+    assert_eq!(world.start(1, end, &secrets), Err(Error::WrongState));
     assert_eq!(world.start(2, end, &secrets), Ok(1));
+    world.run(|store| expire(store, end + RUN_TIME, 0, 1)).unwrap();
+    for seat in 1..=2 {
+        assert_eq!(world.start(seat, end, &secrets), Err(Error::WrongState));
+    }
+    let (run, _) = {
+        let run = world.start(3, START, &secrets).unwrap();
+        let transcript = world.honest(run);
+        (1..=QUORUM).for_each(|seat| world.accept(seat, run, &transcript.anchor()).unwrap());
+        (run, transcript)
+    };
+    world.run(|store| activate(store, START + CHALLENGE_TIME, 0, run)).unwrap();
+    let cohort: Cohort = world.read(&0);
+    assert!(cohort.seats.iter().all(|warden| !warden.stalled));
+    assert_eq!(cohort.made, START + CHALLENGE_TIME);
+}
+
+/// After that, the secret may go to another cohort at any time.
+#[test]
+fn runs_start_in_time() {
+    let mut world = World::new(11);
+    let secrets = world.secrets.clone();
+    let end = START + world.config.generation_time;
+    assert_eq!(world.start(1, end, &secrets), Err(Error::WrongState));
+    assert_eq!(world.start(1, end - 1, &secrets), Ok(0));
+    let state = world.read::<Secret>(&secrets[1]).state;
+    assert_eq!(state, State::Assigned { cohort: 0, since: START, run: Some(0) });
+}
+
+/// A signed deal is for its run, secret by secret, whole and unaltered.
+#[test]
+fn a_signature_is_for_one_deal() {
+    let mut world = World::new(13);
+    let (_, mut signed) = world.qualified(0, |_| ());
+    let (good, other) = (signed.remove(0), signed.remove(0));
+    let (scope, secrets) = (scope(&world.config, 0, 0), world.secrets.clone());
+    let holds = |deal: &SignedDeal| deal.holds(&scope, &secrets, &world.keys[0].public());
+    assert!(holds(&good));
+    assert!(!good.holds(&scope, &secrets, &world.keys[1].public()));
+    for scope in [Scope { run: 1, ..scope }, Scope { cohort: [0; 32], ..scope }] {
+        assert!(!good.holds(&scope, &secrets, &world.keys[0].public()));
+    }
+    assert!(!good.holds(&scope, &[secrets[1], secrets[0]], &world.keys[0].public()));
+    assert!(!good.holds(&scope, &secrets[..1], &world.keys[0].public()));
+    let edits: [&dyn Fn(&mut SignedDeal); 8] = [
+        &|signed| signed.deal.dealer = 2,
+        &|signed| signed.deal.ephemeral = other.deal.ephemeral,
+        &|signed| signed.deal.secrets[1].shares[0].0 += Scalar::ONE,
+        &|signed| signed.deal.secrets[1].commitments[1] = other.deal.secrets[1].commitments[1],
+        &|signed| signed.deal.secrets[1].proof = signed.deal.secrets[0].proof,
+        &|signed| signed.deal.secrets.swap(0, 1),
+        &|signed| signed.signatures.swap(0, 1),
+        &|signed| signed.signatures.truncate(1),
+    ];
+    for (i, edit) in edits.into_iter().enumerate() {
+        let mut altered = good.clone();
+        edit(&mut altered);
+        assert!(!holds(&altered), "edit {i}");
+    }
+}
+
+/// Wardens that alter what a dealer sent cannot have it blamed: they answer for it if they accept it.
+#[test]
+fn a_dealer_answers_only_for_what_it_signed() {
+    let mut world = World::new(12);
+    let (run, transcript) = world.anchored(|world, run| {
+        // Seat 5 alters what dealer 2 sent it.
+        let (_, mut signed) = world.qualified(run, |_| ());
+        signed[1].deal.secrets[1].shares[4].0 += Scalar::ONE;
+        assert!(!signed[1].holds(&scope(&world.config, 0, run), &world.secrets, &world.keys[1].public()));
+        let round = world.round(run);
+        let deals: Vec<_> = signed.iter().map(|signed| signed.deal.clone()).collect();
+        let qualified = dkg::qualify(&round, &deals, &[]).unwrap();
+        Transcript::new(world.config.params, 2, &qualified, &signed).unwrap()
+    });
+    let round = world.round(run);
+    let piece = |leaf| transcript.piece(leaf).unwrap();
+    let (header, dealt) = (piece(Leaf::Header(1)), piece(Leaf::Dealt(1, 1)));
+    let key = Point::from_bytes(Header::try_from_slice(&header.contents).unwrap().key).unwrap();
+    let opening = evidence::open(&round, 2, key, 5, &world.keys[4], &mut world.rng).unwrap();
+    let share = Challenge::Share { secret: 1, dealer: 1, seat: 5, header, dealt, opening };
+    assert_eq!(world.challenge(run, &share), Err(Error::Unfounded));
+    let fault = world.find_fault(run, &transcript).unwrap();
+    assert!(matches!(fault, Challenge::Signature { secret: 1, dealer: 1, .. }), "{fault:?}");
+    assert_eq!(world.challenge(run, &fault), Ok(vec![1, 2, 3, 4]));
 }
 
 #[test]
@@ -298,8 +403,19 @@ fn any_altered_transcript_is_challenged() {
     dealers.dealers = vec![1, 2, 3, 5];
     check("another dealer", dealers);
 
+    // A dealer signs a proof that does not hold.
+    let mut unproven = honest.clone();
+    let (header, mut dealt) =
+        (Header::try_from_slice(&honest.pieces[0]).unwrap(), Dealt::try_from_slice(&honest.pieces[4]).unwrap());
+    dealt.proof = header.proof;
+    let world = World::new(5);
+    let message = signed(&scope(&world.config, 0, 0), 1, &world.secrets[0], &header.key, &dealt);
+    dealt.signature = wardens_threshold::share_key::sign(&message, &share_key(1), &mut ChaCha20Rng::seed_from_u64(1));
+    unproven.pieces[4] = borsh::to_vec(&dealt).unwrap();
+    check("a constant term not proven", unproven);
+
     let names: Vec<_> = kinds.keys().map(String::as_str).collect();
-    assert_eq!(names, ["Constant", "Ephemeral", "Key", "Malformed", "Point", "PublicShare", "Sum"]);
+    assert_eq!(names, ["Constant", "Ephemeral", "Key", "Malformed", "Point", "PublicShare", "Signature", "Sum"]);
 }
 
 /// An honest cohort cannot be challenged: every challenge there is fails on a sound transcript, whatever pieces of it
@@ -324,6 +440,8 @@ fn a_sound_transcript_withstands_every_challenge() {
         for secret in 0..3 {
             let dealt = piece(Leaf::Dealt(secret.min(1), dealer.min(3)));
             challenges.push(Challenge::Constant { secret, dealer, dealt: dealt.clone() });
+            let (own, dealt_too) = (header.clone(), dealt.clone());
+            challenges.push(Challenge::Signature { secret, dealer, header: own, dealt: dealt_too });
             for seat in 0..=N + 1 {
                 // A seat opens its own correct share.
                 let key = &world.keys[usize::from(seat.clamp(1, N)) - 1];
@@ -364,8 +482,8 @@ fn a_wrong_share_is_the_dealers_fault_alone() {
     let secrets = world.secrets.clone();
     let run = world.start(1, START, &secrets).unwrap();
     // Dealer 2 cheats seat 5, which was away and complains only once the anchor is up.
-    let qualified = world.qualified(run, |deals| deals[1].secrets[1].shares[4].0 += Scalar::ONE);
-    let transcript = Transcript::new(world.config.params, 2, &qualified).unwrap();
+    let (qualified, signed) = world.qualified(run, |deals| deals[1].secrets[1].shares[4].0 += Scalar::ONE);
+    let transcript = Transcript::new(world.config.params, 2, &qualified, &signed).unwrap();
     assert_eq!(world.find_fault(run, &transcript), None);
     (1..=QUORUM).for_each(|seat| world.accept(seat, run, &transcript.anchor()).unwrap());
 
@@ -399,7 +517,11 @@ fn a_fault_costs_the_bond() {
     world.run(|store| activate(store, START + CHALLENGE_TIME, 0, run)).unwrap();
     // Two more secrets, and a wrong key for one of them.
     world.secrets = vec![[3; 32], [4; 32]];
-    world.secrets.clone().iter().for_each(|id| world.chain.write(id, &secret(State::Assigned { cohort: 0 })));
+    world
+        .secrets
+        .clone()
+        .iter()
+        .for_each(|id| world.chain.write(id, &secret(State::Assigned { cohort: 0, since: START, run: None })));
     let (run, transcript) = world.anchored(|world, run| {
         let mut transcript = world.honest(run);
         transcript.keys[0] = transcript.keys[1];

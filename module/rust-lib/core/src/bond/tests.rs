@@ -21,8 +21,8 @@ impl Chain {
     }
 
     fn add(&mut self, i: u16, amount: u128) -> Result<(), Error> {
-        let proof = self.proof(i);
-        self.run(|store| add(store, signer(i), amount, &proof))
+        let (now, proof) = (self.now, self.proof(i));
+        self.run(|store| add(store, signer(i), now, amount, &proof))
     }
 
     fn collect(&mut self, i: u16) -> Result<(), Error> {
@@ -31,8 +31,8 @@ impl Chain {
     }
 
     fn rejoin(&mut self, i: u16) -> Result<(), Error> {
-        let proof = self.proof(i);
-        self.run(|store| rejoin(store, signer(i), &proof))
+        let (now, proof) = (self.now, self.proof(i));
+        self.run(|store| rejoin(store, signer(i), now, &proof))
     }
 
     fn stake(&self, i: u16) -> u128 {
@@ -60,7 +60,7 @@ fn a_warden_registers_once_with_a_key_of_its_own() {
         let secret = testing::share_key(secret);
         let possession = share_key::prove(&owner, &secret, &mut ChaCha20Rng::seed_from_u64(1));
         let proof = chain.proof(BOB);
-        chain.run(|store| register(store, signer(BOB), key, &possession, LEAST, &proof))
+        chain.run(|store| register(store, signer(BOB), 0, key, &possession, LEAST, &proof))
     };
     let eighth = |i| testing::share_key(i).public().eighth();
     let (alice, bob) = (account(ALICE), account(BOB));
@@ -80,9 +80,9 @@ fn a_programs_account_is_no_warden() {
     chain.register(ALICE, LEAST).unwrap();
     let (program, proof) = (Caller::Program(account(ALICE)), chain.proof(ALICE));
     for result in [
-        chain.run(|store| add(store, program, 1, &proof)),
+        chain.run(|store| add(store, program, 0, 1, &proof)),
         chain.run(|store| unbond(store, program, 0, 1, &proof)),
-        chain.run(|store| rejoin(store, program, &proof)),
+        chain.run(|store| rejoin(store, program, 0, &proof)),
         chain.run(|store| collect(store, program, 0)),
     ] {
         assert_eq!(result, Err(Error::Forbidden));
@@ -181,7 +181,7 @@ fn a_place_in_the_pool_is_the_wardens_own() {
     let mut lie = chain.proof(ALICE);
     lie.leaf.as_mut().unwrap().stake += 1;
     for proof in [chain.proof(BOB), empty, stale, lie] {
-        assert_eq!(chain.run(|store| add(store, signer(ALICE), 1, &proof)), Err(Error::WrongPlace));
+        assert_eq!(chain.run(|store| add(store, signer(ALICE), 0, 1, &proof)), Err(Error::WrongPlace));
     }
     // A new warden cannot take a place, wherever it says nobody is.
     let mut lie = chain.proof(BOB);
@@ -191,7 +191,7 @@ fn a_place_in_the_pool_is_the_wardens_own() {
         let rng = &mut ChaCha20Rng::seed_from_u64(1);
         let possession = share_key::prove(&[&chain.config().program, &account(5)], &key, rng);
         let key = key.public().eighth();
-        let result = chain.run(|store| register(store, signer(5), key, &possession, LEAST, &lie));
+        let result = chain.run(|store| register(store, signer(5), 0, key, &possession, LEAST, &lie));
         assert_eq!(result, Err(Error::WrongPlace));
     }
     // One that leaves makes room.

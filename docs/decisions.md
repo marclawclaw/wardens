@@ -105,7 +105,9 @@ The design takes the first beacon value after the request. But entropy reaches L
 only after confirmations, and by then everyone has seen it. A requester could look at the next value to come and time
 its request, or vary it, to get the cohort it wants. So each value carries the time its entropy was made, and a request
 takes the first one made more than `beacon_margin` later, where the margin covers how far ahead a source's clock may be
-(two hours for Monero). The same holds for cohort draws. Generating a secret takes a day with its challenge window, so
+(two hours for Monero). Two minutes are added, because a message's `now` may be that old when it takes effect: without
+them, someone who has just seen the entropy could still make a request that claims to be from before it. The same holds
+for cohort draws. Generating a secret takes a day with its challenge window, so
 the wait does not add much.
 
 ### Odds go by the capacities at the time of the request
@@ -139,7 +141,24 @@ see it, so the dealer alone is at fault.
 An anchor needs `quorum` acceptances, at least `t`, so that an honest warden is among them and has the transcript to
 hand out. Each seat may put forward its own anchor, so a bad one does not block a good one.
 
-After a run that just ran out of time, the secrets stay with their cohort, which starts another.
+After a run that just ran out of time, the secrets stay with their cohort, which starts another. The warden that started
+the failed one starts no more until the cohort has made secrets, or it could keep the others from ever making them.
+
+### A cohort has a limited time to make a secret
+
+A few wardens, one more than may be missing from an anchor, can refuse every anchor. So a secret that is not made within
+`generation_time` may go to another cohort. If the cohort made no others in that time, it closes. If it did, it stays:
+whoever requests many secrets can give a sound cohort more than it has time for, and must not be able to close it.
+
+Nobody is fined: the program cannot tell who refused from who was kept from accepting.
+
+### Dealers sign what they deal
+
+The proofs in a deal do not cover the encrypted shares. The wardens that accept a transcript could change what an honest
+dealer sent one of them, and have that one complain. So each dealer signs, with its share key, what it deals for each
+secret. A wrong share is the dealer's fault only under its signature, and whoever accepts a transcript without one is at
+fault. **A dealer must sign one deal per run and never another, and `wardens_module` must drop a deal that is not
+signed.**
 
 ### A program's signature is not a call from it
 
@@ -165,13 +184,29 @@ the program starts: LEZ's native token, or a token of `lez-programs`, such as a 
 The design has someone post the stake of every eligible warden each day, which others may challenge. Instead the
 program holds the root of the sum tree, and whoever changes a warden's stake proves its place and gives the new root in
 the same transaction. There is nothing to challenge and nobody has to post. The cost: such transactions go one after
-another, since each needs the root that the last one left. A client whose proof is out of date makes a new one.
+another, since each needs the root that the last one left, and none of them goes through while a cohort is being drawn
+(see below). A client whose proof is out of date makes a new one.
 
 ### One cohort is formed at a time
 
 A draw counts on the bonds in its pool. Two draws from the same pool could count on one bond twice. So a draw starts
 only when the last one's cohort has formed or failed, and the pool knows of its seats. A formation takes the beacon's
 margin and the time to say READY, so about ten a day with Monero's two hours.
+
+### No bond changes while a cohort is being drawn
+
+The draw needs the record of every warden drawn as it is, and a record that changed makes the transaction fail. So a
+warden that does not like the draw could keep changing its bond until `draw_time` is over, and another draw follows, for
+no more than transaction fees. From `beacon_margin` after the start, which is before most beacon values come, until the
+cohort has formed or the draw is void, the program refuses everything that changes a registration or the pool.
+
+A fine for an unanswered summons waits for the end of that too. If it comes in the first part of a draw, it leaves the
+warden a seat's bond, which the draw may be about to need.
+
+### A secret that finds no room calls for a cohort
+
+New cohorts are drawn while the others together have less room than `capacity_target`. But they may have enough together
+and none enough for a large secret. So a secret that finds no room allows a draw, whatever the target.
 
 ### READY is posted on LEZ
 
@@ -231,7 +266,18 @@ for nothing in particular and so keep others from asking.
 
 Nobody can change an extension that secrets depend on, or register another's id first.
 
+### Reviewed before the milestone closed
+
+An independent review, by another AI agent, of the program's rules found six faults. Four of the sections above are its
+doing: signed deals, the two minutes, no changes during a draw, and the limited time to make a secret. So are the draw for
+a secret without room, and the fines that spare a waiting draw. Each has a test. No person outside the project has
+reviewed the program.
+
 ## Known limits
+
+- **A warden can put off losing its seat** by changing its own record each time someone is about to close its summons. It
+  has to win that race every time, and answering costs less, unless it has lost its shares.
+- **Whoever sees a challenge before it is in a block can send it first** and take the reward.
 
 - **A dealer can withdraw to influence `P`.** In a Pedersen DKG, the last dealer to speak sees the others' commitments
   and can choose between dealing and not, so it picks among a few public keys. It learns nothing about the secret, and

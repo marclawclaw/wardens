@@ -18,6 +18,9 @@ pub struct Warden {
     /// What is left of [`Config::seat_bond`], which the seat took from the warden's bond.
     pub bond: u128,
     pub standing: Standing,
+    /// A run it started came to nothing. It starts no other until the cohort has made secrets, so that it cannot keep the
+    /// others from doing so.
+    pub stalled: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -55,6 +58,8 @@ pub struct Cohort {
     pub runs: u64,
     /// The last run is not over.
     pub busy: bool,
+    /// When it last made secrets, or formed.
+    pub made: u64,
 }
 
 impl Record for Cohort {
@@ -80,13 +85,18 @@ impl Cohort {
         usize::from(seat).checked_sub(1).and_then(|position| self.seats.get_mut(position)).ok_or(Error::Invalid)
     }
 
+    /// What its seats have at stake no longer vouches for new secrets.
+    pub(crate) fn close(&mut self) {
+        self.phase = Phase::Closed;
+    }
+
     /// The seat does not answer. The cohort takes no more secrets once another such seat would leave it at the
     /// threshold, or once it has too few wardens to anchor a run.
     pub(crate) fn lose(&mut self, seat: Seat, config: &Config) -> Result<(), Error> {
         self.warden_mut(seat)?.standing = Standing::Lost;
         let seated = self.seats.iter().filter(|warden| warden.standing == Standing::Seated).count();
         if seated <= config.params.t() + 1 || seated < config.quorum.into() {
-            self.phase = Phase::Closed;
+            self.close();
         }
         Ok(())
     }
@@ -99,7 +109,7 @@ impl Cohort {
         let taken = warden.bond.saturating_sub(held);
         warden.bond -= taken;
         warden.standing = Standing::Excluded;
-        self.phase = Phase::Closed;
+        self.close();
         Ok(taken)
     }
 }

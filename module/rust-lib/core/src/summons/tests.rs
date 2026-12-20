@@ -8,7 +8,7 @@ use wardens_threshold::{dkg, KeyPackage, Params, Recipients, Round};
 use super::*;
 use crate::anchor;
 use crate::testing::{self, account, share_key, signer, Chain, FINE, HOUR, LEAST, SEAT_BOND};
-use crate::transcript::Transcript;
+use crate::transcript::{SignedDeal, Transcript};
 
 const SECRETS: usize = MAX_ASKED + 1;
 const OUTSIDER: AccountId = [88; 32];
@@ -38,13 +38,19 @@ impl World {
         let qualified = dkg::qualify(&round, &deals, &[]).unwrap();
         let publics = dkg::public_packages(&round, &qualified).unwrap();
         let shares = dkg::key_packages(&round, &qualified, &publics, 2, &share_key(2), rng).unwrap().unwrap();
-        let transcript = Transcript::new(params, SECRETS, &qualified).unwrap();
+        let scope = anchor::scope(&chain.config(), cohort, 0);
+        let sign = |deal: wardens_threshold::Deal| {
+            let key = share_key(deal.dealer);
+            SignedDeal::new(&scope, &secrets, deal, &key, rng).unwrap()
+        };
+        let signed: Vec<_> = deals.into_iter().map(sign).collect();
+        let transcript = Transcript::new(params, SECRETS, &qualified, &signed).unwrap();
         for (item, id) in secrets.iter().enumerate() {
             let key = transcript.keys[item];
             chain.write(id, &secret(State::Active { cohort, run: 0, item: item as u16, key }));
         }
         let stage = Stage::Active { anchor: transcript.anchor() };
-        chain.write(&(cohort, 0), &Run { secrets: secrets.clone(), stage });
+        chain.write(&(cohort, 0), &Run { starter: 1, secrets: secrets.clone(), stage });
         Self { chain, transcript, secrets, shares }
     }
 
@@ -214,6 +220,35 @@ fn a_warden_that_does_not_answer_loses_its_seat() {
     world.summon(OUTSIDER, 4, &[0]).unwrap();
 }
 
+/// A draw that waits counts on the bonds in its pool, so fines leave a seat's. Once it can be posted, nothing changes them.
+#[test]
+fn a_fine_leaves_a_waiting_draw_its_bond() {
+    let mut world = World::new();
+    let mut registration = world.chain.registration(2);
+    let extra = registration.bond - SEAT_BOND - FINE / 2;
+    // A bond that a whole fine would take below a seat's.
+    (registration.bond, world.chain.escrow) = (registration.bond - extra, world.chain.escrow - extra);
+    registration.place = None;
+    world.chain.write(&account(2), &registration);
+    let root = world.chain.pool().prove(&[]).unwrap().0;
+    world.chain.write(&(), &crate::bond::PoolRoot(root));
+    let id = world.summon(OUTSIDER, 2, &[]).unwrap();
+    world.chain.now += 24 * HOUR;
+    for (since, expected) in [(world.chain.now, Ok(())), (world.chain.now - 2 * HOUR, Err(Error::Frozen))] {
+        let mut chain = world.chain.clone();
+        chain.write(&(), &Formation::Waiting { since, pool: root });
+        let (now, proof) = (chain.now, chain.proof(2));
+        assert_eq!(chain.run(|store| lose_seat(store, now, &id, &proof)), expected);
+        if expected.is_ok() {
+            assert_eq!((chain.registration(2).bond, chain.registration(2).away), (SEAT_BOND, true));
+        }
+    }
+    // What it is about to take back does not count.
+    let mut registration = world.chain.registration(2);
+    registration.unbonding = Some(crate::bond::Unbonding { amount: 3, ready: 0 });
+    assert_eq!(registration.leave_before_draw(&world.chain.config()), FINE / 2 - 3);
+}
+
 #[test]
 fn a_cohort_that_cannot_anchor_a_run_closes() {
     let config = |quorum| Config { quorum, ready_quorum: 6, ..testing::config(6, 2) };
@@ -237,7 +272,9 @@ fn summons_are_about_what_the_cohort_holds() {
     for asked in [vec![0, 0], (0..SECRETS).collect()] {
         assert_eq!(world.summon(OUTSIDER, 2, &asked), Err(Error::Invalid));
     }
-    for state in [State::Assigned { cohort: 0 }, State::Active { cohort: 1, run: 0, item: 0, key: [0; 32] }] {
+    for state in
+        [State::Assigned { cohort: 0, since: 0, run: None }, State::Active { cohort: 1, run: 0, item: 0, key: [0; 32] }]
+    {
         world.chain.write(&world.secrets[0], &secret(state));
         assert_eq!(world.summon(OUTSIDER, 2, &[0]), Err(Error::WrongState));
     }

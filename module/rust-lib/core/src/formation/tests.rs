@@ -2,7 +2,7 @@ use std::prelude::v1::*;
 use std::vec;
 
 use super::*;
-use crate::program::{post_beacon, Beacon};
+use crate::program::{post_beacon, Beacon, MAX_CLOCK_SKEW};
 use crate::testing::{self, account, signer, Chain, FINE, HOUR, LEAST, SEAT_BOND, SOURCE};
 
 const WARDENS: u16 = 12;
@@ -99,8 +99,10 @@ fn drawn_wardens_form_a_cohort() {
     let named = Caller::Program(chain.warden(cohort, 5));
     assert_eq!(chain.run(|store| super::ready(store, named, now, cohort)), Err(Error::Forbidden));
     chain.ready(cohort, 5).unwrap();
+    chain.now += 1;
     assert_eq!(chain.form(cohort), Ok(true));
-    assert_eq!(chain.read::<Cohort>(&cohort).phase, Phase::Open);
+    let formed: Cohort = chain.read(&cohort);
+    assert_eq!((formed.phase, formed.made), (Phase::Open, now + 1));
     assert_eq!(chain.read::<Capacities>(&()).0, vec![Capacity { cohort, free: SEAT_BOND }]);
     assert_eq!(chain.read::<Head>(&()).kept, 0);
     // The pool now has what the seats left them, which the books check.
@@ -181,16 +183,18 @@ fn a_draw_has_one_outcome() {
     assert_eq!(chain.start(), Err(Error::WrongState));
     // Entropy that may have been known when the pool was fixed.
     chain.now += HOUR;
+    // Changes to the pool since the start do not matter.
+    chain.register(WARDENS + 1, 100 * LEAST).unwrap();
+    // The message that started the draw may have been two minutes old by then.
+    chain.now += HOUR + MAX_CLOCK_SKEW;
     let known = chain.tick(1);
-    chain.now += 2 * HOUR;
+    chain.now += 1;
     let (first, second) = (chain.tick(2), chain.tick(3));
     for beacon in [early, known, second] {
         let proofs = chain.draw_proofs(&pool, beacon);
         assert_eq!(chain.post(beacon, &proofs), Err(Error::WrongBeacon));
     }
     let good = chain.draw_proofs(&pool, first);
-    // Changes to the pool since the start do not matter.
-    chain.register(WARDENS + 1, 100 * LEAST).unwrap();
     assert_ne!(chain.draw_proofs(&chain.pool(), first), good);
     let mut swapped = good.clone();
     swapped.swap(0, 1);
@@ -222,7 +226,7 @@ fn a_draw_can_count_on_the_bonds_in_its_pool() {
     chain.now = start + 10 * HOUR - 1;
     for i in 1..=WARDENS {
         let now = chain.now;
-        assert_eq!(chain.run(|store| bond::collect(store, signer(i), now)), Err(Error::WrongState));
+        assert_eq!(chain.run(|store| bond::collect(store, signer(i), now)), Err(Error::Frozen));
     }
     let mut late = chain.clone();
     late.now += 1;
@@ -246,21 +250,15 @@ fn a_formation_ends_with_the_pool_as_it_should_be() {
     let mut chain = chain();
     let cohort = chain.drawn(5);
     (1..=5).for_each(|seat| chain.ready(cohort, seat).unwrap());
-    let stale = chain.form_proofs(cohort);
-    chain.register(WARDENS + 1, LEAST).unwrap();
     let good = chain.form_proofs(cohort);
+    let same = chain.pool().prove(&[0; 5]).unwrap().1;
     let mut swapped = good.clone();
     swapped.swap(0, 1);
     let now = chain.now;
-    for proofs in [stale, swapped] {
+    for proofs in [same, swapped] {
         assert_eq!(chain.run(|store| form(store, now, &proofs)), Err(Error::WrongPlace));
     }
     assert_eq!(chain.run(|store| form(store, now, &good[..4])), Err(Error::Invalid));
-    // A warden drawn that adds to its bond meanwhile is in order too.
-    let drawn = chain.warden(cohort, 2);
-    let i = (1..=WARDENS).find(|&i| account(i) == drawn).unwrap();
-    let proof = chain.proof(i);
-    chain.run(|store| bond::add(store, signer(i), 5 * LEAST, &proof)).unwrap();
     assert_eq!(chain.form(cohort), Ok(true));
 }
 
@@ -269,6 +267,71 @@ fn a_formation_ends_with_the_pool_as_it_should_be() {
 fn each_cohort_has_a_draw_of_its_own() {
     assert_ne!(seed(0, &[1; 32]), seed(1, &[1; 32]));
     assert_ne!(seed(0, &[1; 32]), seed(0, &[2; 32]));
+}
+
+/// A warden that does not like the draw cannot keep it from being posted by changing its own record, or the pool.
+#[test]
+fn nothing_a_formation_needs_changes_under_it() {
+    let mut chain = chain();
+    chain.register(50, 3 * LEAST).unwrap();
+    let change = |chain: &mut Chain| {
+        let (now, proof) = (chain.now, chain.proof(1));
+        let results = [
+            chain.clone().run(|store| bond::add(store, signer(1), now, 1, &proof)),
+            chain.clone().run(|store| bond::unbond(store, signer(1), now, 1, &proof)),
+            chain.clone().register(60, LEAST),
+        ];
+        assert!(results.iter().all(|result| *result == results[0]), "{results:?}");
+        let mut other = chain.clone();
+        let away = Registration { away: true, ..chain.registration(50) };
+        other.write(&account(50), &away);
+        let proof = other.proof(50);
+        let back = other.run(|store| bond::rejoin(store, signer(50), now, &proof));
+        assert_eq!(back.is_ok(), results[0].is_ok());
+        results[0].clone()
+    };
+    let pool = chain.pool();
+    assert_eq!(change(&mut chain), Ok(()));
+    chain.start().unwrap();
+    let start = chain.now;
+    for (after, expected) in [
+        (0, Ok(())),
+        (2 * HOUR - 1, Ok(())),
+        (2 * HOUR, Err(Error::Frozen)),
+        (10 * HOUR - 1, Err(Error::Frozen)),
+        // The draw is void by then.
+        (10 * HOUR, Ok(())),
+    ] {
+        chain.now = start + after;
+        assert_eq!(change(&mut chain), expected, "{after}");
+    }
+    chain.now = start + 3 * HOUR;
+    let beacon = chain.tick(1);
+    let cohort = chain.post(beacon, &chain.draw_proofs(&pool, beacon)).unwrap();
+    chain.now += 100 * HOUR;
+    assert_eq!(change(&mut chain), Err(Error::Frozen));
+    assert_eq!(chain.form(cohort), Ok(false));
+    assert_eq!(change(&mut chain), Ok(()));
+}
+
+/// A secret that finds no cohort with room is a reason for a draw, however much the cohorts have together.
+#[test]
+fn a_secret_without_room_gets_a_new_cohort() {
+    let mut chain = chain();
+    let mut head: Head = chain.read(&());
+    head.short = true;
+    chain.write(&(), &head);
+    chain.write(&(), &Capacities(vec![Capacity { cohort: 900, free: SEAT_BOND }]));
+    let cohort = chain.drawn(1);
+    chain.now += HOUR;
+    let mut void = chain.clone();
+    assert_eq!(void.form(cohort), Ok(false));
+    assert!(void.read::<Head>(&()).short, "there is still no room");
+    chain.now -= HOUR;
+    (1..=5).for_each(|seat| chain.ready(cohort, seat).unwrap());
+    assert_eq!(chain.form(cohort), Ok(true));
+    assert!(!chain.read::<Head>(&()).short);
+    assert_eq!(chain.start(), Err(Error::WrongState));
 }
 
 #[test]
