@@ -1,0 +1,236 @@
+import QtQuick
+import QtQuick.Layouts
+
+import Logos.Controls
+import Logos.Layouts
+import Logos.Theme
+
+import "Format.js" as Format
+
+Page {
+    id: page
+
+    signal release()
+
+    readonly property string secretId: app && app.backend ? app.backend.secretId : ""
+    readonly property bool showingDetail: secretId !== ""
+    readonly property var secret: app ? app.secret : null
+    readonly property var audit: app ? Format.job(app.jobs, "audit", secretId) : null
+    readonly property var found: audit && audit.state === "done" ? audit.result : null
+
+    function stateName(state) {
+        return ({ pending: qsTr("Waiting for a cohort"), assigned: qsTr("Being made"), active: qsTr("Held"),
+                  over: qsTr("Over") })[state] || state
+    }
+
+    function findingColor(finding) {
+        return finding === "passed" ? Theme.palette.success : finding === "failed" ? Theme.palette.error : Theme.palette.warning
+    }
+
+    function findingName(finding) {
+        return ({ passed: qsTr("Passed"), failed: qsTr("Failed"), unknown: qsTr("Can't tell") })[finding] || finding
+    }
+
+    // The list, and a way to open any other.
+    ColumnLayout {
+        Layout.fillWidth: true
+        visible: !page.showingDetail
+        spacing: Theme.spacing.medium
+
+        LogosFormField {
+            Layout.fillWidth: true
+            label: qsTr("Open a secret by its id")
+            error: search.text === "" || Format.isId(search.text) ? "" : qsTr("An id is 64 hex digits.")
+            LogosTextField {
+                id: search
+                objectName: "search"
+                onTextChanged: if (Format.isId(text)) page.app.backend.openSecret(text.trim().toLowerCase())
+            }
+        }
+        LogosStateView {
+            objectName: "noSecrets"
+            Layout.fillWidth: true
+            visible: !!page.app && page.app.requests.length === 0
+            title: qsTr("No secrets yet")
+            message: qsTr("An application on LEZ requests them.")
+        }
+        Repeater {
+            model: page.app ? page.app.requests : []
+            LogosListRow {
+                required property var modelData
+                objectName: "request-" + modelData.number
+                Layout.fillWidth: true
+                title: Format.short_(modelData.id)
+                subtitle: page.stateName(modelData.secret.state.state)
+                value: modelData.secret.state.cohort === undefined ? "" : qsTr("Cohort %1").arg(modelData.secret.state.cohort)
+                showChevron: true
+                onClicked: page.app.backend.openSecret(modelData.id)
+            }
+        }
+    }
+
+    ColumnLayout {
+        Layout.fillWidth: true
+        visible: page.showingDetail
+        spacing: Theme.spacing.large
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: Theme.spacing.medium
+            LogosCopyableText {
+                objectName: "id"
+                text: Format.short_(page.secretId)
+                copyText: page.secretId
+            }
+            LogosBadge {
+                objectName: "state"
+                visible: !!page.secret
+                text: page.secret ? page.stateName(page.secret.state.state) : ""
+                color: page.secret && page.secret.state.state === "active" ? Theme.palette.success : Theme.palette.info
+            }
+        }
+
+        LogosCardGrid {
+            Layout.fillWidth: true
+            visible: !!page.secret
+            LogosStatCard {
+                objectName: "cohort"
+                label: qsTr("Cohort")
+                value: page.secret && page.secret.state.cohort !== undefined ? String(page.secret.state.cohort) : "–"
+            }
+            LogosStatCard {
+                label: qsTr("Value at risk")
+                value: page.secret ? Format.amount(page.secret.value) : ""
+            }
+            LogosStatCard {
+                objectName: "lastEvent"
+                label: qsTr("Last event")
+                value: page.app && page.app.event ? Format.action(page.app.event.action) : qsTr("None")
+                caption: page.app && page.app.event ? qsTr("%1 parts, %2").arg(page.app.event.parts.length)
+                    .arg(page.app.event.done ? qsTr("over") : qsTr("under way")) : ""
+            }
+        }
+
+        LogosFormField {
+            Layout.fillWidth: true
+            visible: !!page.secret && !!page.secret.state.key
+            label: qsTr("Public key")
+            LogosCopyableText {
+                objectName: "key"
+                text: Format.short_(copyText)
+                copyText: page.secret && page.secret.state.key ? page.secret.state.key : ""
+            }
+        }
+        LogosFormField {
+            Layout.fillWidth: true
+            visible: !!page.secret
+            label: qsTr("Released to")
+            LogosCopyableText {
+                text: Format.short_(copyText)
+                copyText: page.secret ? page.secret.recipient : ""
+            }
+        }
+        LogosFormField {
+            Layout.fillWidth: true
+            visible: !!page.secret
+            label: qsTr("Policy")
+            help: qsTr("Events of the extension that may be raised for it, by position.")
+            LogosText {
+                text: page.secret ? page.secret.events.join(", ") : ""
+            }
+        }
+
+        Heading {
+            text: qsTr("Audit")
+        }
+        LogosFormField {
+            Layout.fillWidth: true
+            label: qsTr("Dossier")
+            help: qsTr("A file from any warden of the cohort. Leave it empty if this warden is one of them.")
+            LogosTextField {
+                id: dossier
+                objectName: "dossier"
+                placeholderText: "/path/to/dossier"
+            }
+        }
+        Flow {
+            Layout.fillWidth: true
+            spacing: Theme.spacing.medium
+            LogosButton {
+                objectName: "audit"
+                text: qsTr("Audit")
+                variant: LogosButton.Variant.Primary
+                enabled: !!page.secret && !(page.audit && page.audit.state === "waiting")
+                onClicked: page.app.backend.audit(page.secretId, dossier.text.trim())
+            }
+            LogosButton {
+                objectName: "saveDossier"
+                text: qsTr("Save a dossier there")
+                enabled: !!page.secret && dossier.text.trim() !== ""
+                onClicked: page.app.backend.saveDossier(page.secretId, dossier.text.trim())
+            }
+            LogosButton {
+                text: qsTr("Release")
+                onClicked: page.release()
+            }
+        }
+        JobNotice {
+            job: page.app ? Format.job(page.app.jobs, "saveDossier", page.secretId) : null
+            doneText: qsTr("The dossier is saved. Nothing in it is secret.")
+        }
+        JobNotice {
+            objectName: "auditJob"
+            job: page.audit
+            waitingText: qsTr("Reading LEZ and checking.")
+        }
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            visible: !!page.found
+            spacing: Theme.spacing.small
+
+            LogosNotice {
+                objectName: "finding"
+                Layout.fillWidth: true
+                severity: !page.found || page.found.finding === "unknown" ? LogosNotice.Warning
+                        : page.found.finding === "passed" ? LogosNotice.Success : LogosNotice.Error
+                title: !page.found ? "" : page.found.finding === "passed" ? qsTr("Nothing is wrong with this secret")
+                     : page.found.finding === "failed" ? qsTr("Something is wrong with this secret")
+                     : qsTr("Nothing is wrong, but not everything could be checked")
+                message: qsTr("No audit can show that wardens did not put their shares together in secret.")
+            }
+            Repeater {
+                model: page.found ? page.found.checks : []
+                RowLayout {
+                    id: check
+                    required property var modelData
+                    objectName: "check-" + modelData.name
+                    readonly property string evidence: Format.evidence(modelData)
+                    Layout.fillWidth: true
+                    spacing: Theme.spacing.medium
+                    LogosBadge {
+                        Layout.alignment: Qt.AlignTop
+                        text: page.findingName(check.modelData.finding)
+                        color: page.findingColor(check.modelData.finding)
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: Theme.spacing.tiny
+                        LogosText {
+                            Layout.fillWidth: true
+                            text: check.modelData.question
+                            wrapMode: Text.Wrap
+                        }
+                        LogosText {
+                            Layout.fillWidth: true
+                            text: check.evidence
+                            textFormat: Text.PlainText
+                            color: Theme.palette.textSecondary
+                            wrapMode: Text.Wrap
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

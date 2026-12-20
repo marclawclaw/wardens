@@ -1,0 +1,257 @@
+import QtQuick
+import QtTest
+
+import Logos.Controls
+
+import "../src/qml"
+
+// The view on a stand-in for its backend, with answers in the form that wardens_module gives them.
+Item {
+    id: root
+    width: 1100
+    height: 900
+
+    readonly property string id: "ab".repeat(32)
+
+    QtObject {
+        id: backend
+        property string statusJson: ""
+        property string configJson: ""
+        property string programJson: ""
+        property string wardenJson: ""
+        property string requestsJson: ""
+        property string secretId: ""
+        property string secretJson: ""
+        property string eventJson: ""
+        property string jobsJson: ""
+        property string lastError: ""
+        property var calls: []
+        function say(...call) { calls = [...calls, call] }
+        function configure(json) { say("configure", JSON.parse(json)) }
+        function registerWarden(bond) { say("registerWarden", bond) }
+        function addBond(amount) { say("addBond", amount) }
+        function unbond(amount) { say("unbond", amount) }
+        function collectBond() { say("collectBond") }
+        function openSecret(id) { say("openSecret", id); secretId = id }
+        function raiseEvent(secret, event, point) { say("raiseEvent", secret, event, point) }
+        function openRelease(secret, dossier, out) { say("openRelease", secret, dossier, out) }
+        function disputeRelease(secret, dossier) { say("disputeRelease", secret, dossier) }
+        function audit(secret, dossier) { say("audit", secret, dossier) }
+        function saveDossier(secret, path) { say("saveDossier", secret, path) }
+        function clearError() { say("clearError"); lastError = "" }
+    }
+
+    Main {
+        id: view
+        anchors.fill: parent
+        backend: backend
+    }
+
+    TestCase {
+        name: "View"
+        when: windowShown
+
+        readonly property var secret: ({ events: [0, 2], recipient: "cd".repeat(32), value: "1234567", lastEvent: null,
+                                         state: { state: "active", cohort: 4, run: 0, item: 1, key: "ef".repeat(32) } })
+
+        function init() {
+            for (const name of ["statusJson", "configJson", "programJson", "wardenJson", "requestsJson", "secretId",
+                                "secretJson", "eventJson", "jobsJson", "lastError"])
+                backend[name] = ""
+            backend.calls = []
+            view.page = 0
+        }
+
+        function setUp() {
+            backend.configJson = JSON.stringify({ program: "11".repeat(32), account: "22".repeat(32), deliveryPreset: "",
+                                                  times: { turn: 5 } })
+            backend.programJson = JSON.stringify({ n: 16, t: 11, seatBond: "1000000", leastBond: "1100000" })
+            backend.statusJson = JSON.stringify({ error: null, events: [{ at: 1, what: "say ready for cohort 4" }],
+                node: { recipient_key: "33".repeat(32), share_key: "44".repeat(32), chat: "55".repeat(32),
+                        cohorts: [{ cohort: 4, seat: 3, phase: "open", in_group: 16, heard_in_group: 15, active: 27,
+                                    waiting: 37, run: null }] } })
+        }
+
+        function item(name) {
+            const found = findChild(view, name)
+            verify(found, name)
+            return found
+        }
+
+        function last() { return backend.calls[backend.calls.length - 1] }
+
+        function type(name, text) {
+            item(name).text = text
+        }
+
+        function test_a_new_warden_is_set_up_and_registers() {
+            verify(item("notSetUp").visible)
+            view.page = 3
+            verify(!item("save").enabled)
+            type("program", "11".repeat(32))
+            type("account", "nothing")
+            verify(!item("save").enabled)
+            type("account", "22".repeat(32))
+            item("save").clicked()
+            compare(last(), ["configure", { program: "11".repeat(32), account: "22".repeat(32), deliveryPreset: "" }])
+
+            setUp()
+            view.page = 0
+            verify(!item("notSetUp").visible)
+            compare(item("bond").caption, "Not registered")
+            verify(!item("register").enabled)
+            type("amount", "3000000")
+            item("register").clicked()
+            compare(last(), ["registerWarden", "3000000"])
+            backend.jobsJson = JSON.stringify([{ number: 1, what: "register", subject: "", state: "failed", error: "refused: Bond" }])
+            compare(item("bondJob").message, "refused: Bond")
+        }
+
+        function test_settings_keep_what_the_page_does_not_show() {
+            setUp()
+            view.page = 3
+            type("account", "66".repeat(32))
+            // Another look at the same settings does not undo what is typed.
+            backend.configJson = backend.configJson + " "
+            compare(item("account").text, "66".repeat(32))
+            item("save").clicked()
+            compare(last()[1].times, { turn: 5 })
+            compare(last()[1].account, "66".repeat(32))
+        }
+
+        function test_a_warden_sees_its_bond_and_what_it_holds() {
+            setUp()
+            backend.wardenJson = JSON.stringify({ bond: "2000000", unbonding: null, away: false, inPool: true })
+            compare(item("bond").value, "2\u202f000\u202f000")
+            compare(item("seats").value, "1")
+            compare(item("held").value, "27")
+            verify(!item("register").visible)
+            verify(item("unbond").visible)
+            verify(!item("away").visible)
+            backend.wardenJson = JSON.stringify({ bond: "2000000", unbonding: { amount: "5", ready: 10 }, away: true, inPool: false })
+            verify(item("away").visible)
+            verify(!item("unbond").visible)
+            item("collect").clicked()
+            compare(last(), ["collectBond"])
+        }
+
+        function test_an_audit_shows_each_check() {
+            setUp()
+            view.page = 1
+            verify(item("noSecrets").visible)
+            backend.requestsJson = JSON.stringify([{ number: 7, id: root.id, secret: secret }])
+            verify(!item("noSecrets").visible)
+            const row = item("request-7")
+            row.clicked()
+            compare(last(), ["openSecret", root.id])
+            backend.secretJson = JSON.stringify(secret)
+            compare(item("state").text, "Held")
+            compare(item("cohort").value, "4")
+            type("dossier", " /tmp/dossier ")
+            item("audit").clicked()
+            compare(last(), ["audit", root.id, "/tmp/dossier"])
+
+            const checks = [
+                { name: "cohort", question: "Drawn?", finding: "passed", reason: null,
+                  evidence: { cohort: 4, wardens: ["a", "b"], beacon: 9 } },
+                { name: "key", question: "Made together?", finding: "unknown", reason: "there is no dossier", evidence: null },
+                { name: "events", question: "Used as allowed?", finding: "failed", reason: "event 3 is another secret's",
+                  evidence: null }]
+            const job = { number: 2, what: "audit", subject: root.id, state: "waiting" }
+            backend.jobsJson = JSON.stringify([job])
+            verify(!item("audit").enabled)
+            verify(!item("finding").visible)
+            backend.jobsJson = JSON.stringify([Object.assign({}, job, { state: "done", result: { finding: "failed", checks: checks } })])
+            compare(item("finding").severity, LogosNotice.Error)
+            compare(item("check-cohort").evidence, "Cohort 4: 2 wardens, drawn again from beacon value 9.")
+            compare(item("check-key").evidence, "there is no dossier")
+            compare(item("check-events").evidence, "event 3 is another secret's")
+            backend.jobsJson = JSON.stringify([Object.assign({}, job, { state: "done", result: { finding: "passed", checks: checks.slice(0, 1) } })])
+            compare(item("finding").severity, LogosNotice.Success)
+            // Another secret has no audit yet.
+            backend.secretId = "00".repeat(32)
+            verify(!item("finding").visible)
+        }
+
+        function test_every_check_has_its_evidence_in_words() {
+            setUp()
+            view.page = 1
+            backend.secretId = root.id
+            const evidence = {
+                cohort: { cohort: 4, wardens: ["a"], beacon: 9 }, assignment: { cohort: 4, cohortsListed: 2, beacon: 9 },
+                key: { dealers: [1, 2] }, shares: { acceptedBy: [1, 2] }, encryptedShares: {}, unchanged: {},
+                held: { held: true, seated: [1, 2, 3], needed: 2 },
+                events: { events: [{ event: 5, action: "derive", parts: [1, 2] }] }, opened: { event: 6 } }
+            const checks = Object.keys(evidence).map(name => (
+                { name: name, question: "?", finding: "passed", reason: null, evidence: evidence[name] }))
+            backend.jobsJson = JSON.stringify([{ number: 2, what: "audit", subject: root.id, state: "done",
+                                                 result: { finding: "passed", checks: checks } }])
+            for (const name in evidence) {
+                const said = item("check-" + name).evidence
+                verify(said.length > 10 && !/undefined|NaN|%\d/.test(said), name + ": " + said)
+            }
+        }
+
+        function test_an_event_is_raised_only_after_a_question() {
+            setUp()
+            view.page = 2
+            backend.secretId = root.id
+            backend.secretJson = JSON.stringify(secret)
+            item("kind").currentIndex = 1
+            const calls = backend.calls.length
+            item("raise").clicked()
+            compare(backend.calls.length, calls, "nothing yet")
+            const dialog = item("confirm")
+            tryCompare(dialog, "opened", true)
+            findChild(dialog.footer, "confirmRaise").clicked()
+            compare(last(), ["raiseEvent", root.id, 2, ""])
+            backend.secretJson = JSON.stringify(Object.assign({}, secret, { state: Object.assign({}, secret.state, { state: "over" }) }))
+            verify(!item("raise").enabled)
+        }
+
+        function test_a_release_is_opened_into_a_file() {
+            setUp()
+            view.page = 2
+            backend.secretId = root.id
+            backend.secretJson = JSON.stringify(secret)
+            compare(item("parts").text, "This secret was not released.")
+            backend.eventJson = JSON.stringify({ action: "release", done: false, parts: [{ seat: 1, wrong: false }, { seat: 2, wrong: true }] })
+            compare(item("parts").text, "1 of the 11 shares that it takes are there.")
+            verify(!item("openRelease").enabled)
+            type("out", "/tmp/secret")
+            item("openRelease").clicked()
+            compare(last(), ["openRelease", root.id, "", "/tmp/secret"])
+            const job = { number: 3, what: "openRelease", subject: root.id, state: "done" }
+            backend.jobsJson = JSON.stringify([Object.assign({}, job, { result: { opened: true, path: "/tmp/secret", wrongSeats: [] } })])
+            verify(item("openJob").message.includes("/tmp/secret"))
+            verify(!item("wrongShares").visible)
+            backend.jobsJson = JSON.stringify([Object.assign({}, job, { result: { opened: false, path: "/tmp/secret", wrongSeats: [2] } })])
+            verify(item("wrongShares").visible)
+            compare(item("openJob").severity, LogosNotice.Warning)
+            type("releaseDossier", "/tmp/dossier")
+            findChild(item("wrongShares"), "dispute").clicked()
+            compare(last(), ["disputeRelease", root.id, "/tmp/dossier"])
+        }
+
+        function test_an_error_can_be_put_away_and_comes_back() {
+            for (const error of ["wardens_module does not answer", "another"]) {
+                backend.lastError = error
+                verify(item("error").visible)
+                compare(item("error").message, error)
+                item("error").hide()
+                verify(!item("error").visible)
+                compare(last(), ["clearError"])
+            }
+        }
+
+        function test_it_fits_a_phone() {
+            setUp()
+            root.width = 390
+            for (const page of [0, 1, 2, 3]) {
+                view.page = page
+                wait(20)
+            }
+            root.width = 1100
+        }
+    }
+}

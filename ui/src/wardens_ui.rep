@@ -1,0 +1,30 @@
+// What the view shows, as JSON from wardens_module, and what it can ask for. No secret is in any of it: a released secret
+// goes from the module to a file.
+class WardensUi
+{
+    PROP(bool available=false READONLY)      // wardens_module answers
+    PROP(QString statusJson READONLY)        // status()
+    PROP(QString configJson READONLY)        // get_config()
+    PROP(QString programJson READONLY)       // program()
+    PROP(QString wardenJson READONLY)        // warden() of the configured account
+    PROP(QString requestsJson READONLY)      // the latest requests
+    PROP(QString secretId READONLY)          // the secret that is open
+    PROP(QString secretJson READONLY)        // and its record
+    PROP(QString eventJson READONLY)         // and its last event
+    PROP(QString jobsJson READONLY)          // what was asked for here, the latest first
+    PROP(QString lastError READONLY)
+
+    SLOT(void configure(QString configJson))
+    SLOT(void registerWarden(QString bond))
+    SLOT(void addBond(QString amount))
+    SLOT(void unbond(QString amount))
+    SLOT(void collectBond())
+    SLOT(void openSecret(QString id))
+    SLOT(void raiseEvent(QString secret, int event, QString point))
+    SLOT(void openRelease(QString secret, QString dossierPath, QString outPath))
+    SLOT(void disputeRelease(QString secret, QString dossierPath))
+    SLOT(void audit(QString secret, QString dossierPath))
+    SLOT(void saveDossier(QString secret, QString path))
+    SLOT(void refresh())
+    SLOT(void clearError())
+}
