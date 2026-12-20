@@ -1,0 +1,16 @@
+[package]
+name = "wardens-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/marclawclaw/wardens"
+description = "The rules of the wardens program: who may be drawn, and how cohorts are drawn."
+
+[dependencies]
+borsh = { version = "1.5", default-features = false, features = ["derive"] }
+sha2 = { version = "0.10", default-features = false }
+
+[dev-dependencies]
+rand = "0.8"
+rand_chacha = "0.3"

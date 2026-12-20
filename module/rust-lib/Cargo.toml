@@ -1,8 +1,8 @@
 # wardens_module's crate joins this workspace as its root package (milestone 3).
-# The module builder copies only this directory, so the threshold engine lives in it.
+# The module builder copies only this directory, so the libraries live in it.
 [workspace]
 resolver = "2"
-members = ["threshold"]
+members = ["core", "threshold"]
 
 [profile.release]
 overflow-checks = true

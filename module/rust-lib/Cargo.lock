@@ -494,6 +494,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wardens-core"
+version = "0.1.0"
+dependencies = [
+ "borsh",
+ "rand",
+ "rand_chacha",
+ "sha2",
+]
+
+[[package]]
 name = "wardens-threshold"
 version = "0.1.0"
 dependencies = [

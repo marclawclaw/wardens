@@ -55,6 +55,25 @@ run cannot be used in the next. The program hands the numbers out.
 
 With `t = 1` every warden would hold the secret.
 
+## Cohort draw
+
+### The pool is one Merkle sum tree, and its hashes cover both children's sums
+
+A node that committed only to the total would let whoever builds the tree move stake between two siblings from one
+proof to the next, and so choose who is drawn.
+
+### The beacon comes after the pool is fixed
+
+A draw uses a root recorded before its beacon value existed. Otherwise a warden that knows the beacon could move stake
+until it was drawn. **The `wardens` program must enforce this order.**
+
+### Splitting stake
+
+Splitting stake over several wardens changes nothing about the odds at each candidate, but it does give more seats than
+one large warden can take, because a warden takes at most one seat. At best its owner gets what independent draws would
+give, which is what the odds for choosing `n` and `t` assume. So "a warden cannot change its draw odds by splitting
+stake" holds for each candidate, and for a cohort up to that bound.
+
 ## Known limits
 
 - **A dealer can withdraw to influence `P`.** In a Pedersen DKG, the last dealer to speak sees the others' commitments

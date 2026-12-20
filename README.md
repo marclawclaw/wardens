@@ -8,12 +8,13 @@ audit each step.
 Secrets are Ed25519 scalars. What an application does with one is its own business: wardens watch nothing but LEZ, and
 anything specific to an application is an extension.
 
-**Status: early development. Only the threshold engine exists. Nothing is audited; do not use it for anything of
+**Status: early development. Only the threshold engine and the cohort draw exist. Nothing is audited; do not use it for anything of
 value.**
 
 | Part | Where | State |
 | --- | --- | --- |
 | Threshold engine | [`module/rust-lib/threshold`](module/rust-lib/threshold) | DKG, release, derivation, handover, repair, refresh, reshare |
+| Program rules | [`module/rust-lib/core`](module/rust-lib/core) | Started: the stake pool and the cohort draw |
 | `wardens` LEZ program | `program/` | To do |
 | `wardens_module`, the Logos Core module | `module/` | To do |
 | `wardens_ui`, the Basecamp app | `ui/` | To do |
