@@ -97,6 +97,35 @@ one large warden can take, because a warden takes at most one seat. At best its 
 give, which is what the odds for choosing `n` and `t` assume. So "a warden cannot change its draw odds by splitting
 stake" holds for each candidate, and for a cohort up to that bound.
 
+## Secret requests
+
+### Assignment waits for a beacon value whose entropy is younger than the request
+
+The design takes the first beacon value after the request. But entropy reaches LEZ late: a Monero block hash is final
+only after confirmations, and by then everyone has seen it. A requester could look at the next value to come and time
+its request, or vary it, to get the cohort it wants. So each value carries the time its entropy was made, and a request
+takes the first one made more than `beacon_margin` later, where the margin covers how far ahead a source's clock may be
+(two hours for Monero). The same holds for cohort draws. Generating a secret takes a day with its challenge window, so
+the wait does not add much.
+
+### Odds go by the capacities at the time of the request
+
+With those at the time of the assignment, anyone who knows the beacon could wait, or take room elsewhere, until the draw
+falls where it wants. The request records a digest of the capacities, and whoever posts the assignment supplies them.
+
+What remains is to fill a cohort so that a secret drawn to it goes elsewhere. **Requests must therefore cost something in
+proportion to the value they declare**, which the program does not ask for yet.
+
+### A seat puts up a fixed bond for its cohort
+
+`seat_bond`, set apart from the warden's bond when it is drawn. Every seat of a cohort then has the same room, one number
+says how much the cohort can take, and a warden's other cohorts cannot use it up. The room is taken at the assignment,
+not at the activation, so that a cohort is never assigned more than it can cover.
+
+### An extension's id is its hash
+
+Nobody can change an extension that secrets depend on, or register another's id first.
+
 ## Known limits
 
 - **A dealer can withdraw to influence `P`.** In a Pedersen DKG, the last dealer to speak sees the others' commitments
