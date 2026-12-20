@@ -159,6 +159,20 @@ meantime, that seat's part stays.
 The program's records say whose is what, and the tests check that they add up to what went in. The asset is fixed when
 the program starts: LEZ's native token, or a token of `lez-programs`, such as a liquid staking token.
 
+### Wardens check in with their cohort, not on LEZ
+
+Decided, not built yet. The design has a daily record on LEZ of who is online and still holds its shares. Instead:
+
+- **Wardens with a seat** answer the possession challenge in their cohort's chat. If one goes silent, `t` others say so
+  on LEZ. It then has a while to answer there, and if it does not, its seat is lost and can be repaired. LEZ hears of it
+  only when something is wrong, and a cohort cannot throw out a warden that answers.
+- **Wardens without a seat** have no cohort to check in with. Every registered warden with a free bond is in the pool. One
+  that is drawn and does not show up leaves the pool until it joins again.
+- **Anyone else** cannot see the chat, and a whole cohort could hide that it lost its shares. So anyone may put a
+  possession challenge on LEZ, for a fee.
+
+The cost: wardens that are offline stay in the pool until they are drawn once, so more draws have empty seats.
+
 ### An extension's id is its hash
 
 Nobody can change an extension that secrets depend on, or register another's id first.
