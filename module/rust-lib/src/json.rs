@@ -180,6 +180,8 @@ pub fn request(text: &str, payer: AccountId) -> Result<Request, String> {
         value: amount(&read.value)?,
         context: bytes32(&read.context)?,
         payer,
+        // The module names the latest when it sends the request.
+        capacities: [0; 32],
     })
 }
 

@@ -109,7 +109,7 @@ fn an_audit_finds_what_is_wrong() {
     assert_eq!(secret(|secret| secret.drawn = None), ["assignment"]);
     let capacities = world.get::<Secret>(&id).drawn.unwrap().capacities;
     let failed = world.failures(&id, &dossier, |world| {
-        world.tamper::<wardens_core::program::Snapshot>(&capacities, |snapshot| snapshot.0 .0[0].cohort = 5)
+        world.tamper::<wardens_core::program::Snapshot>(&capacities, |snapshot| snapshot.capacities.0[0].cohort = 5)
     });
     assert_eq!(failed, ["assignment"]);
 

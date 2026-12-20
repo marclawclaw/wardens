@@ -197,7 +197,7 @@ pub fn form(store: &mut Store, now: u64, proofs: &[Proof]) -> Result<bool, Error
     if formed {
         let mut capacities: Capacities = store.get(&())?;
         capacities.0.push(Capacity { cohort, free: config.seat_bond });
-        store.put(&(), &capacities)?;
+        capacities.save(store, now)?;
         head.short = false;
     }
     record.made = now;

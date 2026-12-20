@@ -113,8 +113,12 @@ the wait does not add much.
 ### Odds go by the capacities at the time of the request
 
 With those at the time of the assignment, anyone who knows the beacon could wait, or take room elsewhere, until the draw
-falls where it wants. The request keeps the capacities in a record named by their hash, which requests made at the same
-capacities share. Off LEZ nobody needs to remember them.
+falls where it wants. Every change to the capacities keeps them in a record named by their hash, with when it was made,
+and a request names one of the last ten minutes (`SNAPSHOT_LIFE`). It does not read the capacities themselves: every
+assignment changes them, and while secrets were being assigned, a request that claimed them lost to an assignment in
+nearly every block (the 16-warden run with 64 secrets failed so). Which recent snapshot a requester names gives it no say
+in the draw, as the beacon value that decides comes later. An older one counts only if it is still what there is, and
+then the request reads the capacities and renews it: that is when nothing is assigned.
 
 What remains is to fill a cohort so that a secret drawn to it goes elsewhere. So a request pays `fee` millionths of the
 value it declares. The design has no such fee. Any account may pay it, as long as it signs: a program that requests

@@ -33,7 +33,8 @@ use wardens_core::cohort::{Cohort, Phase, Standing};
 use wardens_core::message::{Instruction, Message, Outcome};
 use wardens_core::pool::{self, Pool, Proof};
 use wardens_core::program::{
-    Action, Beacon, Caller, Config, Error, EventType, Extension, Head, Request, Secret, State, MAX_CLOCK_SKEW,
+    Action, Beacon, Caller, Capacities, Config, Error, EventType, Extension, Head, Request, Secret, State,
+    MAX_CLOCK_SKEW,
 };
 use wardens_core::release::{self, Event, Gift, Given};
 use wardens_core::store;
@@ -338,8 +339,9 @@ impl Smoke {
             context[..2].copy_from_slice(&i.to_le_bytes());
             context[2..10].copy_from_slice(&self.cohort.to_le_bytes());
             let (extension, payer) = (self.extension, *self.payer.value());
-            let request =
-                Request { extension, events: vec![RELEASE, DERIVE, RETIRE], recipient, value: 1_000, context, payer };
+            let capacities = self.client.read::<Capacities>(&()).await?.digest();
+            let events = vec![RELEASE, DERIVE, RETIRE];
+            let request = Request { extension, events, recipient, value: 1_000, context, payer, capacities };
             let outcome = self.client.send("request a secret", self.payer, Instruction::RequestSecret(request)).await?;
             let Outcome::Id(id) = outcome else { bail!("{outcome:?}") };
             self.secrets.push(id);
