@@ -76,7 +76,8 @@ impl<'a> Reshare<'a> {
         Some(Constants::Fixed(expected.collect::<Option<_>>()?))
     }
 
-    /// All of `S`, or [`Error::Blamed`] with the seats to leave out of the next attempt.
+    /// All of `S`, or [`Error::Blamed`] with the seats to leave out of the next attempt. Call it once the round's
+    /// deadline is past: a seat that has not dealt yet counts as missing.
     pub fn qualify(&self, deals: &[Deal], complaints: &[Complaint]) -> Result<Qualified, Error> {
         let mut qualified = self.round.qualify(deals, complaints, |dealer| self.constants(dealer));
         let silent = self.dealers.iter().filter(|seat| !deals.iter().any(|deal| deal.dealer == **seat));
@@ -90,15 +91,15 @@ impl<'a> Reshare<'a> {
     /// The successor's public data for each secret: the same `P`, and its own `Y_i`.
     pub fn public_packages(&self, qualified: &Qualified) -> Result<Vec<PublicKeyPackage>, Error> {
         let params = self.round.recipients.params();
+        let sums = qualified.sums(self.round)?;
         self.old
             .iter()
-            .enumerate()
-            .map(|(item, old)| {
-                let sum = qualified.sum(item, params.t());
+            .zip(&sums)
+            .map(|(old, sum)| {
                 if Point::new(sum[0]) != public_key(old) {
                     return Err(Error::Inconsistent);
                 }
-                public_package(sum[0], params.seats().map(|seat| evaluate(&sum, seat)), params)
+                public_package(sum[0], params.seats().map(|seat| evaluate(sum, seat)), params)
             })
             .collect()
     }

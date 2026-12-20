@@ -42,13 +42,10 @@ pub fn qualify(round: &Round, deals: &[Deal], complaints: &[Complaint]) -> Resul
 
 /// `P` and every `Y_i`, for each secret.
 pub fn public_packages(round: &Round, qualified: &Qualified) -> Result<Vec<PublicKeyPackage>, Error> {
+    round.expect(Operation::Dkg)?;
     let params = round.recipients.params();
-    (0..round.secrets.len())
-        .map(|item| {
-            let sum = qualified.sum(item, params.t());
-            public_package(sum[0], params.seats().map(|seat| evaluate(&sum, seat)), params)
-        })
-        .collect()
+    let sums = qualified.sums(round)?;
+    sums.iter().map(|sum| public_package(sum[0], params.seats().map(|seat| evaluate(sum, seat)), params)).collect()
 }
 
 /// `seat`'s share of each secret. The inner error is evidence against a dealer that nobody had complained about:

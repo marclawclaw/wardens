@@ -1,7 +1,7 @@
 //! Repair: `t` helpers rebuild a lost seat's shares for a new warden (Stinson and Wei, ePrint 2017/1155), without the
 //! lost warden, and without any helper showing its own.
 //!
-//! The arithmetic is `frost-core`'s [`repairable`](frost_core::keys::repairable). This module adds what makes a wrong
+//! The split is `frost-core`'s [`repairable`](frost_core::keys::repairable); the other steps are sums. This module adds what makes a wrong
 //! part its sender's fault: helper `j` also publishes `Δ_jk = δ_jk·G`. Anyone checks `Σ_k Δ_jk = λ_j(r)·Y_j`, each
 //! helper checks its `δ_jk` against `Δ_jk`, and the incoming warden checks `σ_k·G = Σ_j Δ_jk`.
 //!
@@ -9,7 +9,8 @@
 //! 2. Each helper adds up the parts it received and sends the incoming warden the [`Sum`].
 //! 3. The incoming warden adds up the sums and has the lost seat's shares.
 //!
-//! If anyone is at fault the run stops, and starts again with another set of helpers and fresh randomness.
+//! If anyone is at fault the run stops, and starts again with another set of helpers and fresh randomness. Take each step
+//! once the last one's deadline is past: a helper that has not spoken yet counts as missing.
 //!
 //! The repaired share is the one the lost warden had. A [`crate::refresh`] must follow.
 use alloc::vec::Vec;
@@ -17,7 +18,8 @@ use alloc::vec::Vec;
 use borsh::{BorshDeserialize, BorshSerialize};
 use curve25519_dalek::edwards::EdwardsPoint;
 use curve25519_dalek::traits::Identity;
-use frost_core::keys::repairable::{repair_share_part1, repair_share_part2, Delta};
+use curve25519_dalek::Scalar;
+use frost_core::keys::repairable::repair_share_part1;
 use rand_core::{CryptoRng, RngCore};
 use zeroize::Zeroizing;
 
@@ -102,7 +104,9 @@ impl<'a> Repair<'a> {
         if helpers.len() != params.t() || helpers.contains(&lost) {
             return Err(Error::InvalidSeat);
         }
-        if incoming.is_identity() {
+        // A warden of this cohort has a share already, and must not get a second.
+        let seated = params.seats().any(|seat| cohort_keys.key(seat).is_ok_and(|key| key == incoming));
+        if incoming.is_identity() || seated {
             return Err(Error::InvalidKey);
         }
         Ok(Self { cohort, run, secrets, publics, cohort_keys, lost, helpers, incoming })
@@ -225,7 +229,7 @@ impl<'a> Repair<'a> {
             return Err(Error::InvalidKey);
         }
         let splits = self.splits(splits)?;
-        let mut deltas: Vec<Vec<Delta<crate::Suite>>> = self.secrets.iter().map(|_| Vec::new()).collect();
+        let mut sigmas = alloc::vec![Zeroizing::new(Scalar::ZERO); self.secrets.len()];
         for split in splits {
             let channel = self.split_channel(split.helper, split.ephemeral.key, helper)?;
             let shared = channel.receive(key);
@@ -235,16 +239,13 @@ impl<'a> Repair<'a> {
                     let opening = channel.open(key, rng);
                     return Ok(Err(Complaint { accused: split.helper, seat: helper, item: item as u32, opening }));
                 }
-                deltas[item].push(Delta::new(*delta));
+                *sigmas[item] += *delta;
             }
         }
         let sender = Sender::new(&self.context(Operation::RepairSum, helper), rng);
         let channel = self.sum_channel(helper, sender.ephemeral.key);
         let shared = sender.shared(&self.incoming);
-        let sums = self.secrets.iter().zip(&deltas).map(|(secret, deltas)| {
-            let sigma = Zeroizing::new(repair_share_part2(deltas).to_scalar());
-            channel.seal(secret, &shared, &sigma)
-        });
+        let sums = self.secrets.iter().zip(&sigmas).map(|(secret, sigma)| channel.seal(secret, &shared, sigma));
         Ok(Ok(Sum { helper, ephemeral: sender.ephemeral, sums: sums.collect() }))
     }
 
@@ -294,7 +295,7 @@ impl<'a> Repair<'a> {
         }
         let splits = self.splits(splits)?;
         let mut faults = Vec::new();
-        let mut shares = alloc::vec![Zeroizing::new(curve25519_dalek::Scalar::ZERO); self.secrets.len()];
+        let mut shares = alloc::vec![Zeroizing::new(Scalar::ZERO); self.secrets.len()];
         for (position, &helper) in self.helpers.iter().enumerate() {
             let mut own = sums.iter().filter(|sum| sum.helper == helper);
             let sum = match own.next() {

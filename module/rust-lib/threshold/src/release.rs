@@ -3,8 +3,12 @@
 //! A handover is the same message with another receiver: the leaving warden gives its share to the incoming one.
 //!
 //! Nobody but the recipient can tell whether a contribution holds the right share, so a wrong one is disputed: the
-//! recipient reveals the Diffie-Hellman point, and anyone decrypts it. What that makes public is the scalar in the
-//! contribution at fault, and nothing else ([`crate::Ephemeral`]).
+//! recipient reveals the Diffie-Hellman point, and anyone decrypts it. That makes public the scalar in the contribution it
+//! complains about, and in no other ([`crate::Ephemeral`]).
+//!
+//! Nothing stops a recipient from complaining about a correct contribution. [`Release::judge`] calls that
+//! [`Verdict::Unfounded`], but by then the share is public. After a release that share no longer matters. After a
+//! handover it does, and the cohort must refresh at once; the exposure is the incoming warden's doing.
 use alloc::vec::Vec;
 
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -125,8 +129,9 @@ impl<'a> Release<'a> {
         }
         let needed = group::params(self.public)?.t();
         let mut opened = Opened { secret: None, faults: Vec::new(), complaints: Vec::new() };
-        let mut seats = Vec::new();
-        let mut shares = Vec::new();
+        // Sized beforehand: growing would leave copies of shares in freed memory.
+        let mut seats = Vec::with_capacity(contributions.len());
+        let mut shares = Vec::with_capacity(contributions.len());
         for contribution in contributions {
             if seats.contains(&contribution.seat) {
                 continue;
