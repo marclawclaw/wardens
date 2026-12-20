@@ -18,6 +18,19 @@ executor, with RISC Zero's accelerated field arithmetic and SHA-256. `cargo run 
 | Interpolate `P` from `t` public shares | 12,747,638 | 26,078,759 |
 | Check a cohort's draw from a pool of up to 65,536 wardens, decoding included | 965,770 | 1,949,514 |
 
+Challenges to the anchor of a full batch of 64 secrets, reading the records included:
+
+| What is wrong | 11 of 16 | 22 of 32 | Message, 22 of 32 |
+| --- | ---: | ---: | ---: |
+| A leaf is malformed | 146,711 | 200,907 | 2.2 KB |
+| A point is outside the subgroup | 1,171,422 | 1,225,618 | 2.2 KB |
+| An ephemeral key is not proven | 902,507 | 912,007 | 0.5 KB |
+| A constant term is not proven | 939,735 | 999,076 | 2.2 KB |
+| A sum over the dealers | 2,242,041 | 5,631,216 | 71 KB |
+| `P` is not the sum | 111,127 | 133,762 | 1.1 KB |
+| A public share | 927,753 | 1,717,842 | 1.5 KB |
+| An encrypted share | 4,005,559 | 4,845,812 | 2.8 KB |
+
 ## What follows for the `wardens` program
 
 - **The prime-order check is the largest cost, and avoidable.** Decoding multiplies by the group order, which costs more
@@ -30,4 +43,6 @@ executor, with RISC Zero's accelerated field arithmetic and SHA-256. `cargo run 
 - **Combining a derived value does not**, even without checking the parts: `t` multiplications by Lagrange coefficients
   are 12M cycles at 11 of 16. It belongs in a private transaction, where the sender proves the arithmetic. The same goes
   for checking that public shares interpolate to `P`.
+- **Anything wrong in a DKG can be shown in one public transaction,** because the transcript carries sums that split the
+  one check that would be too large.
 - **A whole cohort is drawn in one public transaction,** with room for the records it creates.

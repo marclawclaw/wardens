@@ -34,15 +34,20 @@ impl Point {
     }
 
     pub fn from_bytes(encoded: [u8; 32]) -> Option<Self> {
-        let element = CompressedEdwardsY(encoded).decompress()?;
-        let canonical = element.compress().to_bytes() == encoded;
-        (canonical && element.is_torsion_free()).then_some(Self { element, encoded })
+        Self::from_vetted(encoded).filter(|point| point.element.is_torsion_free())
     }
 
     /// The point that is 8 times the one encoded. Whatever that one is, the result is in the prime-order subgroup, so
     /// this takes the place of [`Self::from_bytes`]'s check, at a fifteenth of its cost in the zkVM.
     pub fn from_eighth(encoded: [u8; 32]) -> Option<Self> {
         Some(Self::new(CompressedEdwardsY(encoded).decompress()?.mul_by_cofactor()))
+    }
+
+    /// Decodes without the prime-order check, for bytes whose origin makes it needless: a point this program checked and
+    /// stored, or one in a transcript, where a point outside the subgroup is a fault to prove on its own.
+    pub fn from_vetted(encoded: [u8; 32]) -> Option<Self> {
+        let element = CompressedEdwardsY(encoded).decompress()?;
+        (element.compress().to_bytes() == encoded).then_some(Self { element, encoded })
     }
 
     /// What [`Self::from_eighth`] takes to give this point.

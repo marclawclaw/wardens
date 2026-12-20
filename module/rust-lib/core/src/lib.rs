@@ -6,11 +6,14 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod anchor;
 pub mod draw;
 mod hash;
+pub mod merkle;
 pub mod pool;
 pub mod program;
 pub mod store;
+pub mod transcript;
 
 /// A LEZ account.
 pub type AccountId = [u8; 32];

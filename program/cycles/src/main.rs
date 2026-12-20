@@ -3,16 +3,70 @@ use curve25519_dalek::Scalar;
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
 use risc0_zkvm::{default_executor, ExecutorEnv};
-use wardens_core::{
-    draw,
-    pool::{Leaf, Pool},
-};
+use wardens_core::anchor::{self, Challenge, Cohort, Run, Stage, Warden, MAX_BATCH};
+use wardens_core::program::{Config, Head};
+use wardens_core::store::{key, Key};
+use wardens_core::transcript::{Leaf, Transcript};
+use wardens_core::{draw, pool, pool::Pool};
 use wardens_cycles_methods::CYCLES_ELF;
 use wardens_threshold::derive::Derivation;
 use wardens_threshold::release::Release;
-use wardens_threshold::{dkg, EncryptionSecret, Operation, Params, Recipients, Round, WireScalar};
+use wardens_threshold::{dkg, evidence, EncryptionSecret, Operation, Params, Recipients, Round, WireScalar};
 
 include!("../vectors.rs");
+
+/// A run with a sound anchor for a full batch, as records, and a challenge of each kind to it.
+#[allow(clippy::type_complexity)]
+fn anchored(params: Params, rng: &mut ChaCha20Rng) -> (Vec<(Key, Option<Vec<u8>>)>, Vec<(String, Vec<u8>)>) {
+    let config = Config {
+        program: [1; 32],
+        params,
+        margin: 150,
+        seat_bond: 1,
+        beacon_source: [2; 32],
+        beacon_margin: 0,
+        quorum: params.t() as u16,
+        run_time: 1,
+        challenge_time: 1,
+    };
+    let keys: Vec<_> = params.seats().map(|_| EncryptionSecret::random(rng)).collect();
+    let warden = |(seat, key): (u16, &EncryptionSecret)| Warden {
+        account: [seat as u8; 32],
+        share_key: *key.public().as_bytes(),
+    };
+    let seats = params.seats().zip(&keys).map(warden).collect();
+    let secrets: Vec<_> = (0..MAX_BATCH).map(|i| [i as u8; 32]).collect();
+    let recipients = Recipients::new(params, keys.iter().map(EncryptionSecret::public).collect()).unwrap();
+    let round = Round::new(anchor::scope(&config, 0, 0), secrets.clone(), recipients).unwrap();
+    let deals: Vec<_> = params.seats().map(|seat| dkg::deal(&round, seat, rng).unwrap()).collect();
+    let qualified = dkg::qualify(&round, &deals, &[]).unwrap();
+    let transcript = Transcript::new(params, MAX_BATCH, &qualified).unwrap();
+
+    let stage = Stage::Anchored { since: 0, anchor: transcript.anchor(), accepted: params.seats().collect() };
+    let records = vec![
+        (key::<Head>(&()), Some(borsh::to_vec(&Head { config, beacons: 0, requests: 0, cohorts: 1 }).unwrap())),
+        (key::<Cohort>(&0), Some(borsh::to_vec(&Cohort { seats, runs: 1, busy: true }).unwrap())),
+        (key::<Run>(&(0, 0)), Some(borsh::to_vec(&Run { secrets, stage }).unwrap())),
+    ];
+
+    let piece = |leaf| transcript.piece(leaf).unwrap();
+    let (header, dealt, sums) = (piece(Leaf::Header(0)), piece(Leaf::Dealt(0, 0)), piece(Leaf::Sums(0)));
+    let all = (0..params.n() as u16).map(|dealer| piece(Leaf::Dealt(0, dealer))).collect();
+    let opening = evidence::open(&round, 1, deals[0].ephemeral.key, 1, &keys[0], rng).unwrap();
+    let share = piece(Leaf::Share(0, 1));
+    let challenges = [
+        ("malformed leaf", Challenge::Malformed { leaf: Leaf::Dealt(0, 0), piece: dealt.clone() }),
+        ("bad point", Challenge::Point { leaf: Leaf::Dealt(0, 0), piece: dealt.clone(), place: 0 }),
+        ("ephemeral key not proven", Challenge::Ephemeral { dealer: 0, header: header.clone() }),
+        ("constant term not proven", Challenge::Constant { secret: 0, dealer: 0, dealt: dealt.clone() }),
+        ("wrong sum", Challenge::Sum { secret: 0, k: 0, dealt: all, sums: sums.clone() }),
+        ("wrong `P`", Challenge::Key { secret: 0, sums: sums.clone() }),
+        ("wrong public share", Challenge::PublicShare { secret: 0, seat: 1, sums, share }),
+        ("wrong encrypted share", Challenge::Share { secret: 0, dealer: 0, seat: 1, header, dealt, opening }),
+    ];
+    let challenges = challenges.map(|(name, challenge)| (name.to_string(), borsh::to_vec(&challenge).unwrap()));
+    (records, challenges.to_vec())
+}
 
 fn vectors(n: u16, t: u16) -> Vectors {
     let rng = &mut ChaCha20Rng::seed_from_u64(1);
@@ -42,10 +96,14 @@ fn vectors(n: u16, t: u16) -> Vectors {
     let leaf = |i: u16| {
         let mut warden = [0; 32];
         warden[..2].copy_from_slice(&i.to_le_bytes());
-        Some(Leaf { warden, stake: 1_000 + u128::from(i) })
+        Some(pool::Leaf { warden, stake: 1_000 + u128::from(i) })
     };
     let pool = Pool::new((0..1000).map(leaf).collect());
     let draw = draw::prove(&pool, &BEACON, n.into()).unwrap();
+    let (records, challenges) = anchored(params, rng);
+    for (name, challenge) in &challenges {
+        eprintln!("{t} of {n}, challenge: {name}: {} bytes", challenge.len());
+    }
     Vectors {
         public: publics[0].serialize().unwrap(),
         recipient: recipient.public(),
@@ -58,6 +116,8 @@ fn vectors(n: u16, t: u16) -> Vectors {
         seats: n,
         pool: pool.prove(&[]).unwrap().0,
         draw: borsh::to_vec(&draw).unwrap(),
+        records,
+        challenges,
     }
 }
 

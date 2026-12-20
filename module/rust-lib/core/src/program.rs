@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use borsh::{BorshDeserialize, BorshSerialize};
 use wardens_threshold::{Params, Point, SecretId};
 
+use crate::anchor::{Cohort, Warden};
 use crate::draw::point;
 use crate::hash::hash;
 use crate::store::{Key, Record, Store};
@@ -39,6 +40,8 @@ pub enum Error {
     WrongBeacon,
     /// Not the capacities recorded with the request.
     WrongSnapshot,
+    /// The challenge does not show a fault.
+    Unfounded,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -54,6 +57,13 @@ pub struct Config {
     pub beacon_source: AccountId,
     /// How far ahead of real time the source's timestamps can be, in milliseconds. Two hours for Monero's blocks.
     pub beacon_margin: u64,
+    /// The acceptances that make an anchor a run's. At least `t`, so that one is from an honest warden while fewer than
+    /// `t` collude.
+    pub quorum: u16,
+    /// How long a run may take to get its anchor, in milliseconds.
+    pub run_time: u64,
+    /// How long an anchor can be challenged, in milliseconds.
+    pub challenge_time: u64,
 }
 
 /// The program's configuration and counters.
@@ -159,7 +169,8 @@ pub struct Secret {
     pub requester: AccountId,
     pub extension: [u8; 32],
     pub events: Vec<u8>,
-    pub recipient: Point,
+    /// The recipient's key, a point of the prime-order subgroup.
+    pub recipient: [u8; 32],
     pub value: u128,
     pub context: [u8; 32],
     /// What it reserves of each seat's bond.
@@ -178,12 +189,17 @@ pub enum State {
     Pending { since: u64, capacities: [u8; 32] },
     /// Reserved at a cohort, which has yet to generate it.
     Assigned { cohort: u64 },
+    /// Held by the cohort since this run, in this position of its batch. `key` is `P`.
+    Active { cohort: u64, run: u64, item: u16, key: [u8; 32] },
 }
 
 /// Starts the program, once.
 pub fn initialize(store: &mut Store, config: Config) -> Result<(), Error> {
     // The cohorts' capacities must add up without overflow.
     if config.margin <= 100 || !(1..=u128::MAX / MAX_COHORTS as u128).contains(&config.seat_bond) {
+        return Err(Error::Invalid);
+    }
+    if !(config.params.t()..=config.params.n()).contains(&config.quorum.into()) {
         return Err(Error::Invalid);
     }
     store.create(&(), &Head { config, beacons: 0, requests: 0, cohorts: 0 })?;
@@ -231,8 +247,14 @@ pub fn post_beacon(
 }
 
 /// Adds a cohort that can hold secrets. For the instruction that forms cohorts, once it has checked the draw.
-pub fn open_cohort(store: &mut Store) -> Result<u64, Error> {
+pub fn open_cohort(store: &mut Store, seats: &[Warden]) -> Result<u64, Error> {
     let mut head: Head = store.get(&())?;
+    let repeated = seats.iter().enumerate().any(|(i, warden)| {
+        seats[..i].iter().any(|other| other.account == warden.account || other.share_key == warden.share_key)
+    });
+    if seats.len() != head.config.params.n() || repeated {
+        return Err(Error::Invalid);
+    }
     let mut capacities: Capacities = store.get(&())?;
     if capacities.0.len() >= MAX_COHORTS {
         return Err(Error::Full);
@@ -240,6 +262,7 @@ pub fn open_cohort(store: &mut Store) -> Result<u64, Error> {
     let cohort = head.cohorts;
     head.cohorts += 1;
     capacities.0.push(Capacity { cohort, free: head.config.seat_bond });
+    store.create(&cohort, &Cohort { seats: seats.to_vec(), runs: 0, busy: false })?;
     store.put(&(), &capacities)?;
     store.put(&(), &head)?;
     Ok(cohort)
@@ -276,7 +299,7 @@ pub fn request_secret(store: &mut Store, caller: AccountId, now: u64, request: &
         requester: caller,
         extension: request.extension,
         events: request.events.clone(),
-        recipient,
+        recipient: *recipient.as_bytes(),
         value: request.value,
         context: request.context,
         reservation,

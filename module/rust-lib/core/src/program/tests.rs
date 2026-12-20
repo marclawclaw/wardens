@@ -27,8 +27,17 @@ impl Chain {
     fn new(seat_bond: u128) -> Self {
         let mut chain = Chain { records: BTreeMap::new(), now: 100 * HOUR, extension: [0; 32] };
         let params = Params::new(16, 11).unwrap();
-        let config =
-            Config { program: [9; 32], params, margin: 150, seat_bond, beacon_source: SOURCE, beacon_margin: 2 * HOUR };
+        let config = Config {
+            program: [9; 32],
+            params,
+            margin: 150,
+            seat_bond,
+            beacon_source: SOURCE,
+            beacon_margin: 2 * HOUR,
+            quorum: 14,
+            run_time: HOUR,
+            challenge_time: 24 * HOUR,
+        };
         chain.run(|store| initialize(store, config.clone())).unwrap();
         chain.extension = chain.run(|store| register_extension(store, &extension())).unwrap();
         chain
@@ -58,7 +67,7 @@ impl Chain {
 
     fn cohorts(&mut self, count: usize) {
         for _ in 0..count {
-            self.run(open_cohort).unwrap();
+            self.run(|store| open_cohort(store, &seats(16))).unwrap();
         }
     }
 
@@ -81,6 +90,10 @@ impl Chain {
         let now = self.now;
         self.run(|store| assign(store, now, id, beacon, snapshot))
     }
+}
+
+fn seats(count: u8) -> Vec<Warden> {
+    (1..=count).map(|i| Warden { account: [i; 32], share_key: [i + 100; 32] }).collect()
 }
 
 fn extension() -> Extension {
@@ -115,7 +128,7 @@ fn a_request_fixes_its_policy() {
     let id = chain.request(100).unwrap();
     let secret: Secret = chain.read(&id);
     assert_eq!((secret.requester, &secret.events, secret.value), (REQUESTER, &vec![0, 2], 100));
-    assert_eq!(secret.recipient, EncryptionSecret::from_bytes([5; 32]).unwrap().public());
+    assert_eq!(secret.recipient, *EncryptionSecret::from_bytes([5; 32]).unwrap().public().as_bytes());
     assert_ne!(chain.request(100).unwrap(), id);
 
     assert_eq!(chain.run(|store| request_secret(store, RAISER, now, &sound)), Err(Error::Forbidden));
@@ -279,6 +292,8 @@ fn the_program_starts_once_with_a_sound_configuration() {
     let wrong = [
         Config { margin: 100, ..config.clone() },
         Config { seat_bond: 0, ..config.clone() },
+        Config { quorum: 10, ..config.clone() },
+        Config { quorum: 17, ..config.clone() },
         Config { seat_bond: config.seat_bond + 1, ..config },
     ];
     for config in wrong {
@@ -288,10 +303,22 @@ fn the_program_starts_once_with_a_sound_configuration() {
 }
 
 #[test]
+fn a_cohort_has_as_many_wardens_as_seats() {
+    let mut chain = Chain::new(1000);
+    let mut account = seats(16);
+    account[3].account = account[0].account;
+    let mut key = seats(16);
+    key[3].share_key = key[0].share_key;
+    for seats in [seats(15), seats(17), account, key] {
+        assert_eq!(chain.run(|store| open_cohort(store, &seats)), Err(Error::Invalid));
+    }
+}
+
+#[test]
 fn cohort_places_are_limited() {
     let mut chain = Chain::new(1000);
     chain.cohorts(MAX_COHORTS);
-    assert_eq!(chain.run(open_cohort), Err(Error::Full));
+    assert_eq!(chain.run(|store| open_cohort(store, &seats(16))), Err(Error::Full));
 }
 
 #[test]

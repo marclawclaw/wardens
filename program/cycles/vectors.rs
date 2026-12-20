@@ -13,6 +13,9 @@ pub struct Vectors {
     pub seats: u16,
     pub pool: wardens_core::pool::Node,
     pub draw: Vec<u8>,
+    /// What a challenge to a full batch's anchor reads, and one of each kind.
+    pub records: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    pub challenges: Vec<(String, Vec<u8>)>,
 }
 
 pub const BEACON: [u8; 32] = [3; 32];
