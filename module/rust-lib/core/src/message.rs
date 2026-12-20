@@ -2,16 +2,17 @@
 use alloc::vec::Vec;
 
 use borsh::{BorshDeserialize, BorshSerialize};
-use wardens_threshold::{Schnorr, Seat, SecretId};
+use wardens_threshold::{Opening, Schnorr, Seat, SecretId};
 
 use crate::anchor::{self, Challenge};
 use crate::hash::hash;
 use crate::pool::Proof;
 use crate::program::{self, Caller, Config, Error, Extension, Head, Request};
+use crate::release::{self, Given};
 use crate::store::{self, Change, Key, List, Payment, Store, MAX_LISTED};
 use crate::summons::{self, Answer, SummonsId};
 use crate::tokens::Asset;
-use crate::transcript::Anchor;
+use crate::transcript::{Anchor, Piece};
 use crate::{bond, formation};
 
 /// A record as the sender found it, `None` if there is none.
@@ -125,6 +126,33 @@ pub enum Instruction {
         summons: SummonsId,
         proof: Proof,
     },
+    RaiseEvent {
+        secret: SecretId,
+        /// The event type, by its position in the extension.
+        kind: u8,
+        /// The point that the event type leaves to whoever raises it, as `Point::eighth` gives it.
+        point: Option<[u8; 32]>,
+    },
+    Give {
+        event: u64,
+        given: Given,
+        share: Option<Piece>,
+    },
+    Complain {
+        event: u64,
+        seat: Seat,
+        share: Piece,
+        opening: Opening,
+    },
+    Complete {
+        event: u64,
+        seats: Vec<Seat>,
+    },
+    Miss {
+        event: u64,
+        seat: Seat,
+        proof: Proof,
+    },
 }
 
 /// What an instruction gives back, for a client's dry run.
@@ -183,6 +211,17 @@ pub fn execute(store: &mut Store, caller: Caller, now: u64, instruction: &Instru
             summons::answer(store, caller, now, summons, answer.as_ref()).map(done)
         }
         Instruction::LoseSeat { summons, proof } => summons::lose_seat(store, now, summons, proof).map(done),
+        Instruction::RaiseEvent { secret, kind, point } => {
+            release::raise(store, caller, now, secret, *kind, *point).map(Outcome::Number)
+        }
+        Instruction::Give { event, given, share } => {
+            release::give(store, caller, now, *event, given, share.as_ref()).map(done)
+        }
+        Instruction::Complain { event, seat, share, opening } => {
+            release::complain(store, caller, *event, *seat, share, opening).map(done)
+        }
+        Instruction::Complete { event, seats } => release::complete(store, now, *event, seats).map(done),
+        Instruction::Miss { event, seat, proof } => release::miss(store, caller, now, *event, *seat, proof).map(done),
     }
 }
 
@@ -350,6 +389,7 @@ mod tests {
             borsh::to_vec(&Head {
                 config: config(),
                 beacons: 0,
+                events: 0,
                 requests: 0,
                 cohorts: 0,
                 kept: 0,

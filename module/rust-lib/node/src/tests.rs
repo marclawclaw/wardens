@@ -44,6 +44,7 @@ fn config(n: u16, t: u16) -> Config {
         run_time: 60 * MINUTE,
         challenge_time: 30 * MINUTE,
         generation_time: 24 * 60 * MINUTE,
+        release_time: 60 * MINUTE,
     }
 }
 
