@@ -48,5 +48,10 @@ fn main() {
     measure(r, "combine t derived parts, checks included", || derivation.combine(&parts).unwrap());
     let seats: Vec<_> = parts.iter().map(|part| part.seat).collect();
     measure(r, "interpolate P from t public shares", || interpolate_public(&public, &seats).unwrap());
+    let wardens = measure(r, "check a cohort's draw, decoding included", || {
+        let proofs = Vec::<wardens_core::pool::Proof>::try_from_slice(&input.draw).unwrap();
+        wardens_core::draw::verify(&input.pool, &BEACON, input.seats.into(), &proofs).unwrap()
+    });
+    assert_eq!(wardens.len(), usize::from(input.seats));
     env::commit(&report);
 }

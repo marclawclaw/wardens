@@ -12,6 +12,7 @@ publish = false
 
 [dependencies]
 wardens-cycles-methods = { path = "methods" }
+wardens-core = { path = "../../module/rust-lib/core" }
 wardens-threshold = { path = "../../module/rust-lib/threshold" }
 risc0-zkvm = { version = "~3.1.0", default-features = false, features = ["std", "client"] }
 borsh = "1.5"

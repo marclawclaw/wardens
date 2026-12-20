@@ -10,8 +10,12 @@ pub struct Vectors {
     /// `Q` with `8·Q = base`.
     pub eighth: [u8; 32],
     pub parts: Vec<Vec<u8>>,
+    pub seats: u16,
+    pub pool: wardens_core::pool::Node,
+    pub draw: Vec<u8>,
 }
 
+pub const BEACON: [u8; 32] = [3; 32];
 pub const SECRET: [u8; 32] = [1; 32];
 
 pub fn scope(operation: wardens_threshold::Operation) -> wardens_threshold::Scope {
