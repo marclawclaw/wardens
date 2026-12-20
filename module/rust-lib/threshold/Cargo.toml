@@ -1,0 +1,22 @@
+[package]
+name = "wardens-threshold"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/marclawclaw/wardens"
+description = "Wardens' threshold engine: accountable DKG, release, derivation, handover, repair, refresh and reshare of Ed25519 secrets, on frost-core types."
+
+[dependencies]
+# Pinned exactly: `internals` (scalars and elements of shares, Lagrange coefficients) is outside frost-core's semver.
+frost-core = { version = "=3.0.0", default-features = false, features = ["internals"] }
+frost-ed25519 = { version = "=3.0.0", default-features = false }
+curve25519-dalek = { version = "4.1.3", default-features = false, features = ["alloc", "zeroize", "precomputed-tables", "rand_core"] }
+sha2 = { version = "0.10", default-features = false }
+rand_core = { version = "0.6", default-features = false }
+borsh = { version = "1.5", default-features = false, features = ["derive"] }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+rand = "0.8"
+rand_chacha = "0.3"
