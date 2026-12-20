@@ -16,8 +16,9 @@ pub trait Ledger {
     fn read(&self, key: &Key) -> Result<Option<Vec<u8>>>;
     /// Forgets what it may remember of earlier reads.
     fn refresh(&self) {}
-    /// Sends a message to the program's root, signed by `account`, and waits until it took effect.
-    fn submit(&self, account: &AccountId, message: &Message) -> Result<()>;
+    /// Sends a message to the program's root, signed by `account`, and waits until it is in a block.
+    /// Returns whether it took effect. It does not if a record that it is about has changed since it was made.
+    fn submit(&self, account: &AccountId, message: &Message) -> Result<bool>;
 }
 
 /// Typed reads.

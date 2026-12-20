@@ -351,7 +351,7 @@ impl Ledger for Closing<'_> {
         }
         self.lez.read(key)
     }
-    fn submit(&self, _: &AccountId, _: &Message) -> Result<()> {
+    fn submit(&self, _: &AccountId, _: &Message) -> Result<bool> {
         unreachable!()
     }
 }

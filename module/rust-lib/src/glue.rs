@@ -185,7 +185,7 @@ impl Ledger for Lez {
         self.seen.borrow_mut().clear();
     }
 
-    fn submit(&self, account: &AccountId, message: &Message) -> Result<()> {
+    fn submit(&self, account: &AccountId, message: &Message) -> Result<bool> {
         let head = self.read(&root_key())?.unwrap_or_default();
         let touched = touched(&self.program, &head, account, message, &derive)?;
         let changes = changes(&head, message)?;
@@ -218,10 +218,10 @@ impl Ledger for Lez {
         // `lez_core` does not say how it went, so see whether any of it is there.
         for (key, held) in &changes {
             if self.account(key)?.as_ref() == Some(held) {
-                return Ok(());
+                return Ok(true);
             }
         }
-        Err(format!("it changed nothing on LEZ: {hash}"))
+        Ok(false)
     }
 }
 
@@ -474,7 +474,8 @@ fn online() -> Result<bool> {
 enum Task {
     Register(u128),
     Bond(Change),
-    Instruct(Box<Instruction>),
+    /// Of something new on LEZ.
+    Create(Box<Instruction>),
     /// With a dossier's file, if there is one.
     Audit(SecretId, Option<PathBuf>),
     SaveDossier(SecretId, PathBuf),
@@ -634,7 +635,10 @@ fn perform(node: &mut Node, program: AccountId, task: Task) -> Result<Value> {
     match task {
         Task::Register(bond) => node.register(&lez, now, bond).map(|()| Value::Null),
         Task::Bond(change) => node.change_bond(&lez, now, change).map(|()| Value::Null),
-        Task::Instruct(instruction) => node.instruct(&lez, now, *instruction).map(|outcome| json::outcome(&outcome)),
+        Task::Create(instruction) => {
+            let now = || now_ms().saturating_sub(LAG);
+            node.instruct_new(&lez, now, &instruction).map(|outcome| json::outcome(&outcome))
+        }
         Task::Audit(id, path) => {
             let dossier = match path {
                 Some(path) => Some(read_dossier(&lez, &path)?),
@@ -738,19 +742,19 @@ impl WardensModule for Wardens {
 
     fn register_extension(&self, extension_json: String) -> String {
         let extension = json::extension(&extension_json).map(Instruction::RegisterExtension);
-        self.0.start_job("register an extension", extension.map(|instruction| Task::Instruct(instruction.into())))
+        self.0.start_job("register an extension", extension.map(|instruction| Task::Create(instruction.into())))
     }
 
     fn request_secret(&self, request_json: String) -> String {
         let payer = self.0.state().config.as_ref().map(Config::account).unwrap_or_default();
         let request = json::request(&request_json, payer).map(Instruction::RequestSecret);
-        self.0.start_job("request a secret", request.map(|instruction| Task::Instruct(instruction.into())))
+        self.0.start_job("request a secret", request.map(|instruction| Task::Create(instruction.into())))
     }
 
     fn raise_event(&self, event_json: String) -> String {
         let payer = self.0.state().config.as_ref().map(Config::account).unwrap_or_default();
         let raise = json::raise(&event_json, payer);
-        self.0.start_job("raise an event", raise.map(|instruction| Task::Instruct(instruction.into())))
+        self.0.start_job("raise an event", raise.map(|instruction| Task::Create(instruction.into())))
     }
 
     fn open_release(&self, secret_id: String, dossier_path: String, out_path: String) -> String {
