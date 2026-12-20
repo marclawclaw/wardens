@@ -93,3 +93,8 @@ e2e/cohort.py --dir /tmp/cohort --lez <LEZ v0.4.1, built as ../program/README.md
 ```
 
 `--seats 4 --threshold 2 --secrets 2` is a small one.
+
+By default it is 16 wardens, any 11 of which hold a secret, and 64 secrets. On one machine with 16 cores, with a delivery
+node for every 8 wardens, all 64 were active 497 seconds after they were requested, in two runs of 22 and 42, and the
+nodes took 5 GB together. A restarted warden was let back into its group, two wardens' audits passed, a derived value had
+its 11 parts, and the recipient opened the released secret from what is on LEZ.
