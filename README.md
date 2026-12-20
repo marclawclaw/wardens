@@ -43,6 +43,7 @@ The tests take a secret through every operation, for cohorts of 4, 16 and 32 at 
 cheating dealers. `WARDENS_TEST_SEED=<number>` tries other random choices.
 
 [Decisions](docs/decisions.md) records the choices made along the way, and what the engine does not protect against.
+[Cycles](docs/cycles.md) has what its checks cost on LEZ.
 
 ## License
 
