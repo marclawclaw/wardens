@@ -19,9 +19,9 @@ from pathlib import Path
 PAYER = "7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain"
 PAYER_SECRET = "10a26a9aec7d34b82364eeae45c5294dbb0a764b000b94eeb9b58511dc487c4d"
 FUNDING_KEY = "2e03b2eff5a45478e7e79668d2a146cf2c5c7925bce927f2b1c67f2ab4fc0d26"
-# A key for the boot node, so that its address is known. From logos-chat-module's doctests.
-BOOT_KEY = "3e6fd28987c2b18facafd2a81b973d4834c3313c93dcd1c02463ce349d8f843f"
-BOOT_PEER = "16Uiu2HAmFpYD9dAW3AUx2ym8SxUgyQfERRGw2tVv7YDqKR5o9D9K"
+# A delivery node passes messages on to some 12 others, and one that is left out counts as disconnected. Wardens know no
+# other nodes than these, so each of these gets fewer.
+WARDENS_PER_NODE = 8
 NETWORK = {"logLevel": "ERROR", "clusterId": 198, "discv5Discovery": False, "nat": "none"}
 # Seconds. A chat group takes two minutes to let someone in.
 TIMES = {"turn": 20, "next": 6, "gather": 60, "deal": 300, "verify": 120, "again": 30, "checkIn": 120,
@@ -119,12 +119,14 @@ class Daemon:
 
 
 class Warden(Daemon):
-    def __init__(self, args, index, account, wallet):
+    def __init__(self, args, index, account, wallet, node):
         self.index, self.account, self.wallet = index, account, wallet
         super().__init__(args, f"warden-{index}", {
             "LOGOS_CHAT_CONTACT_REGISTRY_URL": f"http://127.0.0.1:{args.port + 1}",
-            "LOGOS_CHAT_DELIVERY_CONFIG_PATH": str(args.dir / "delivery.json"),
+            "LOGOS_CHAT_DELIVERY_CONFIG_PATH": str(args.dir / f"warden-{index}" / "delivery.json"),
         })
+        (self.dir / "delivery.json").write_text(json.dumps({"mode": "Core", "messagingOverrides": {
+            **NETWORK, "numShardsInCluster": 8, "entryNodes": [node], "storenode": node}}))
 
     def up(self, install=True):
         self.start("wardens_module", install)
@@ -205,10 +207,10 @@ class Lez:
         return home, accounts
 
 
-def connections(port):
-    """How many are connected to a local port."""
+def connections(ports):
+    """How many are connected to local ports."""
     lines = (line.split() for line in Path("/proc/net/tcp").read_text().splitlines()[1:])
-    return sum(line[3] == "01" and int(line[1].split(":")[1], 16) == port for line in lines)
+    return sum(line[3] == "01" and int(line[1].split(":")[1], 16) in ports for line in lines)
 
 
 def memory():
@@ -267,24 +269,25 @@ def run(args, processes, daemons):
     registry = ThreadingHTTPServer(("127.0.0.1", args.port + 1), Registry)
     threading.Thread(target=registry.serve_forever, daemon=True).start()
 
-    boot = Daemon(args, "boot")
-    daemons.append(boot)
-    boot.start("delivery_module")
-    config = {**NETWORK, "numShardsInNetwork": 8, "listenAddress": "127.0.0.1", "tcpPort": args.port + 2,
-              "nodekey": BOOT_KEY, "relay": True, "store": True, "filter": False, "lightpush": False,
-              # All of them have one address, and a node would keep five.
-              "colocationLimit": 0,
-              "peerExchange": False, "storeMessageDbUrl": f"sqlite://{boot.dir}/store.sqlite3"}
-    (args.dir / "boot.json").write_text(json.dumps(config))
-    boot.call("delivery_module", "createNode", "str:" + json.dumps(config))
-    boot.call("delivery_module", "start")
-    address = f"/ip4/127.0.0.1/tcp/{args.port + 2}/p2p/{BOOT_PEER}"
-    chat = {"mode": "Core", "messagingOverrides": {**NETWORK, "numShardsInCluster": 8, "entryNodes": [address],
-                                                   "storenode": address}}
-    (args.dir / "delivery.json").write_text(json.dumps(chat))
+    nodes = []
+    for index in range((args.seats + WARDENS_PER_NODE - 1) // WARDENS_PER_NODE):
+        node = Daemon(args, f"node-{index}")
+        daemons.append(node)
+        node.start("delivery_module")
+        port = args.port + 10 + index
+        config = {**NETWORK, "numShardsInNetwork": 8, "listenAddress": "127.0.0.1", "tcpPort": port,
+                  "relay": True, "store": True, "filter": False, "lightpush": False, "staticnodes": nodes,
+                  # All of them have one address, and a node would keep five.
+                  "colocationLimit": 0,
+                  "peerExchange": False, "storeMessageDbUrl": f"sqlite://{node.dir}/store.sqlite3"}
+        node.call("delivery_module", "createNode", "str:" + json.dumps(config))
+        node.call("delivery_module", "start")
+        peer = node.call("delivery_module", "getNodeInfo", "PeerId")["value"]
+        nodes.append(f"/ip4/127.0.0.1/tcp/{port}/p2p/{peer}")
     log("the delivery network and the contact registry are up")
 
-    wardens = [Warden(args, i, hex_account(account), wallets[i]) for i, account in enumerate(accounts[1:])]
+    wardens = [Warden(args, i, hex_account(account), wallets[i], nodes[i % len(nodes)])
+               for i, account in enumerate(accounts[1:])]
     daemons.extend(wardens)
     with ThreadPoolExecutor(args.at_once) as pool:
         list(pool.map(Warden.up, wardens))
@@ -303,7 +306,9 @@ def run(args, processes, daemons):
         until(f"{warden.name} is in the chat", 300, warden.ready)
     with ThreadPoolExecutor(args.at_once) as pool:
         list(pool.map(join, wardens))
-    until("every warden is connected", 120, lambda: connections(args.port + 2) >= args.seats)
+    ports = range(args.port + 10, args.port + 10 + len(nodes))
+    links = len(nodes) * (len(nodes) - 1) // 2
+    until("every warden is connected", 120, lambda: connections(ports) >= args.seats + links)
     log("all wardens are in the chat")
     # One after another: each changes the pool that the next one's proof is about.
     for warden in wardens:
