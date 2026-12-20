@@ -39,6 +39,17 @@ impl Point {
         (canonical && element.is_torsion_free()).then_some(Self { element, encoded })
     }
 
+    /// The point that is 8 times the one encoded. Whatever that one is, the result is in the prime-order subgroup, so
+    /// this takes the place of [`Self::from_bytes`]'s check, at a fifteenth of its cost in the zkVM.
+    pub fn from_eighth(encoded: [u8; 32]) -> Option<Self> {
+        Some(Self::new(CompressedEdwardsY(encoded).decompress()?.mul_by_cofactor()))
+    }
+
+    /// What [`Self::from_eighth`] takes to give this point.
+    pub fn eighth(&self) -> [u8; 32] {
+        (self.element * Scalar::from(8u8).invert()).compress().to_bytes()
+    }
+
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.encoded
     }

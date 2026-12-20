@@ -34,8 +34,8 @@ impl From<pool::Error> for Error {
 
 /// Where candidate `k` falls on a line of length `stake`. The hash is 128 bits longer than any line, so the remainder
 /// is uniform for every practical purpose.
-fn point(beacon: &[u8; 32], k: u64, stake: u128) -> u128 {
-    let digest = hash("draw", &[beacon, &k.to_le_bytes()]);
+pub(crate) fn point(seed: &[u8; 32], k: u64, stake: u128) -> u128 {
+    let digest = hash("draw", &[seed, &k.to_le_bytes()]);
     let (low, high) = digest.split_at(16);
     let [low, high] = [low, high].map(|half| u128::from_le_bytes(half.try_into().expect("16 bytes")));
     remainder(high, low, stake)

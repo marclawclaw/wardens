@@ -380,6 +380,13 @@ fn only_canonical_prime_order_encodings_decode() {
         assert!(Point::from_bytes(torsion.compress().to_bytes()).is_none());
         assert!(Point::from_bytes((point.element() + torsion).compress().to_bytes()).is_none());
     }
+    // Through an eighth, small-order parts vanish instead.
+    assert_eq!(Point::from_eighth(point.eighth()), Some(point));
+    let eighth = Point::from_bytes(point.eighth()).unwrap();
+    for torsion in &EIGHT_TORSION {
+        assert_eq!(Point::from_eighth((eighth.element() + torsion).compress().to_bytes()), Some(point));
+        assert!(Point::from_eighth(torsion.compress().to_bytes()).unwrap().is_identity());
+    }
     // The identity with y = p + 1.
     let mut identity = [0xff; 32];
     identity[0] = 0xee;

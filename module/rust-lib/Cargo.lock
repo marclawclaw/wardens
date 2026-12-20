@@ -501,6 +501,7 @@ dependencies = [
  "rand",
  "rand_chacha",
  "sha2",
+ "wardens-threshold",
 ]
 
 [[package]]

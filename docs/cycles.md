@@ -15,7 +15,7 @@ executor, with RISC Zero's accelerated field arithmetic and SHA-256. `cargo run 
 | Judge a release complaint | 2,688,875 | 2,705,099 |
 | Check a derived part | 1,575,168 | 1,568,004 |
 | Combine `t` derived parts, checks included | 29,613,641 | 59,911,190 |
-| Interpolate `P` from `t` public shares | 12,250,284 | 25,061,406 |
+| Interpolate `P` from `t` public shares | 12,747,638 | 26,078,759 |
 | Check a cohort's draw from a pool of up to 65,536 wardens, decoding included | 965,770 | 1,949,514 |
 
 ## What follows for the `wardens` program
