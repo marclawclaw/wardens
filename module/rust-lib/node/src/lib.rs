@@ -5,9 +5,11 @@
 //! and the deals behind each secret. So a node can stop at any time and go on later.
 #![forbid(unsafe_code)]
 
+pub mod audit;
 mod cohorts;
 mod duties;
 pub mod ledger;
+mod release;
 mod run;
 pub mod talk;
 #[cfg(test)]
@@ -28,6 +30,7 @@ use wardens_threshold::{share_key, EncryptionSecret, SecretId};
 
 use cohorts::Membership;
 use ledger::{prepare, Ledger, Reader};
+use release::Sighting;
 use talk::{Assembly, Talk};
 
 /// An account's address in Logos Chat.
@@ -79,6 +82,8 @@ pub struct Timing {
     pub silence: u64,
     /// How long to wait for a cohort's group before making another.
     pub group: u64,
+    /// How long LEZ must have shown an event before this warden gives its part. Longer than a block takes to be final.
+    pub settle: u64,
 }
 
 impl Default for Timing {
@@ -94,6 +99,7 @@ impl Default for Timing {
             check_in: 10 * MINUTE,
             silence: 60 * MINUTE,
             group: 15 * MINUTE,
+            settle: 10 * MINUTE,
         }
     }
 }
@@ -127,6 +133,12 @@ pub struct Node {
     /// Requests by number, as far as they have been read. Those that are active at another cohort are left out.
     requests: u64,
     secrets: BTreeMap<u64, (SecretId, Secret)>,
+    /// Events by number, as far as they have been read.
+    events_read: u64,
+    /// Those of them that may still be replaced.
+    unsettled: BTreeMap<u64, Sighting>,
+    /// Secrets whose events are over, to be read again.
+    changed: BTreeSet<SecretId>,
     /// The latest pools, by their roots.
     pools: VecDeque<(Root, Pool)>,
     assembly: Assembly,
@@ -138,6 +150,17 @@ pub struct Node {
 }
 
 const KEY_FILE: &str = "share-key";
+
+/// The key in a file of the vault, or a new one if there is none.
+fn own_key(vault: &dyn Vault, file: &str, rng: &mut ChaCha20Rng) -> Result<EncryptionSecret> {
+    if let Some(bytes) = vault.load(file)? {
+        let key = bytes.try_into().ok().and_then(EncryptionSecret::from_bytes);
+        return key.ok_or_else(|| format!("the file {file} holds no key"));
+    }
+    let key = EncryptionSecret::random(rng);
+    vault.save(file, &*key.to_bytes())?;
+    Ok(key)
+}
 
 fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     let mut hash = Sha256::new();
@@ -160,17 +183,7 @@ impl Node {
     /// one if it has none.
     pub fn new(account: AccountId, chat: Address, timing: Timing, vault: Box<dyn Vault + Send>) -> Result<Self> {
         let mut rng = ChaCha20Rng::from_entropy();
-        let key = match vault.load(KEY_FILE)? {
-            Some(bytes) => {
-                let bytes = bytes.try_into().ok().and_then(EncryptionSecret::from_bytes);
-                bytes.ok_or("the share key's file holds none")?
-            }
-            None => {
-                let key = EncryptionSecret::random(&mut rng);
-                vault.save(KEY_FILE, &*key.to_bytes())?;
-                key
-            }
-        };
+        let key = own_key(&*vault, KEY_FILE, &mut rng)?;
         Ok(Self {
             account,
             chat,
@@ -182,6 +195,9 @@ impl Node {
             cohorts: BTreeMap::new(),
             requests: 0,
             secrets: BTreeMap::new(),
+            events_read: 0,
+            unsettled: BTreeMap::new(),
+            changed: BTreeSet::new(),
             pools: VecDeque::new(),
             assembly: Assembly::default(),
             early: VecDeque::new(),
@@ -227,6 +243,7 @@ impl Node {
         let head: Head = reader.get(&())?;
         let own: Option<Registration> = reader.find(&self.account)?;
         self.follow_cohorts(&reader, &head, now)?;
+        self.follow_events(&reader, &head, now)?;
         self.follow_requests(&reader, &head)?;
         self.listen(now);
         // One thing that fails must not keep the others from being done.

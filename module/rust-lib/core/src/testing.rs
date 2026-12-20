@@ -219,7 +219,8 @@ impl Chain {
                 store.pay(Payment::In { from: warden.account, amount: warden.bond });
             }
             let (seats, pool) = (seats.clone(), Node::empty());
-            let record = Cohort { seats, pool, beacon: 0, phase: Phase::Open, held: 0, runs: 0, busy: false, made };
+            let record =
+                Cohort { seats, pool, started: 0, beacon: 0, phase: Phase::Open, held: 0, runs: 0, busy: false, made };
             store.create(&cohort, &record)?;
             let mut capacities: Capacities = store.get(&())?;
             capacities.0.push(Capacity { cohort, free: head.config.seat_bond });

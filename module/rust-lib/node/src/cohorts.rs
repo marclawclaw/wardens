@@ -13,6 +13,7 @@ use wardens_core::transcript::Leaf;
 use wardens_threshold::{possession, Seat, SecretId};
 
 use crate::ledger::Reader;
+use crate::release::Duty;
 use crate::run::{Batch, Fetch, Work};
 use crate::talk::{pack, tell, About, Talk};
 use crate::{rank, Address, Chat, CohortStatus, Node, Result};
@@ -67,6 +68,8 @@ pub(crate) struct Membership {
     pub fetches: BTreeMap<u64, Fetch>,
     /// Who lacks the deals of which run.
     pub lost: BTreeSet<(Seat, u64)>,
+    /// Events that are not over, by number.
+    pub duties: BTreeMap<u64, Duty>,
 }
 
 impl Membership {
@@ -91,6 +94,7 @@ impl Membership {
             kept: BTreeSet::new(),
             fetches: BTreeMap::new(),
             lost: BTreeSet::new(),
+            duties: BTreeMap::new(),
         }
     }
 
@@ -190,9 +194,15 @@ impl Membership {
 
 impl Node {
     pub(crate) fn follow_cohorts(&mut self, reader: &Reader, head: &Head, now: u64) -> Result<()> {
+        // Blocks that are not final can be replaced, and what they made with them.
+        self.looked = self.looked.min(head.cohorts);
+        self.cohorts.split_off(&head.cohorts);
         while self.looked < head.cohorts {
             let record: Cohort = reader.get(&self.looked)?;
             if let Some(position) = record.seats.iter().position(|warden| warden.account == self.account) {
+                if let Err(error) = self.keep_draw(reader, self.looked, &record) {
+                    self.note(now, format!("the draw of cohort {}: {error}", self.looked));
+                }
                 self.cohorts.insert(self.looked, Membership::new(position as Seat + 1, record));
             }
             self.looked += 1;
@@ -253,11 +263,13 @@ impl Node {
         let Some(mut member) = self.cohorts.remove(&number) else { return Vec::new() };
         let seated = member.record.seat(&self.account).is_ok();
         let results = match member.record.phase {
-            _ if !seated => vec![],
+            // Secrets may still depend on the shares of a warden that lost its seat.
+            _ if !seated => vec![self.release(reader, head, number, &mut member, now)],
             Phase::Gathering { since } => vec![self.say_ready(reader, head, number, member.seat, since, now)],
             Phase::Void => vec![],
             Phase::Open | Phase::Closed => vec![
                 self.answer(reader, head, number, &mut member, now),
+                self.release(reader, head, number, &mut member, now),
                 self.keep_group(chat, head, number, &mut member, now),
                 self.work(reader, chat, head, number, &mut member, now),
                 self.recover(reader, chat, head, number, &mut member, now),

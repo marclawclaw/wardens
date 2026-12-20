@@ -1,5 +1,5 @@
 //! What any warden can do for all: keep cohorts forming, and secrets finding one.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use wardens_core::bond::{PoolRoot, Registration};
 use wardens_core::cohort::{Cohort, Phase};
@@ -18,19 +18,28 @@ const ASSIGNED_AT_ONCE: usize = 8;
 
 impl Node {
     pub(crate) fn follow_requests(&mut self, reader: &Reader, head: &Head) -> Result<()> {
+        // Blocks that are not final can be replaced, and what they made with them.
+        self.requests = self.requests.min(head.requests);
+        self.secrets.split_off(&head.requests);
         while self.requests < head.requests {
             let Requested(id) = reader.get(&self.requests)?;
             self.secrets.insert(self.requests, (id, reader.get(&id)?));
             self.requests += 1;
         }
-        for (id, secret) in self.secrets.values_mut() {
-            if !matches!(secret.state, State::Active { .. }) {
+        // An active one stays as it is until an event ends it.
+        let mut raised: BTreeSet<SecretId> = std::mem::take(&mut self.changed);
+        for (number, (id, secret)) in &mut self.secrets {
+            if raised.remove(id) || !matches!(secret.state, State::Active { .. }) {
+                if reader.find::<Secret>(id)?.is_none() {
+                    Requested(*id) = reader.get(number)?;
+                }
                 *secret = reader.get(id)?;
             }
         }
         let cohorts = &self.cohorts;
         self.secrets.retain(|_, (_, secret): &mut (_, Secret)| match secret.state {
             State::Active { cohort, .. } => cohorts.contains_key(&cohort),
+            State::Over { .. } => false,
             _ => true,
         });
         Ok(())

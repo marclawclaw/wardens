@@ -261,9 +261,13 @@ impl Record for Capacities {
 }
 
 impl Capacities {
+    pub fn digest(&self) -> [u8; 32] {
+        hash("capacities", &[&borsh::to_vec(self).expect("writing to memory")])
+    }
+
     /// Keeps these capacities for an assignment to go by, under their digest.
     fn keep(&self, store: &mut Store) -> Result<[u8; 32], Error> {
-        let digest = hash("capacities", &[&borsh::to_vec(self).expect("writing to memory")]);
+        let digest = self.digest();
         if store.find::<Snapshot>(&digest)?.is_none() {
             store.put(&digest, &Snapshot(self.clone()))?;
         }
@@ -317,6 +321,8 @@ pub struct Secret {
     /// What it reserves of each seat's bond.
     pub reservation: u128,
     pub state: State,
+    /// How the cohort it was last assigned to was drawn.
+    pub drawn: Option<Drawn>,
     /// The last event that its policy let someone raise. Each names the one before it.
     pub last: Option<u64>,
 }
@@ -324,6 +330,14 @@ pub struct Secret {
 impl Record for Secret {
     const TAG: u8 = 4;
     type Id = SecretId;
+}
+
+/// What an assignment went by: the capacities of `since`, by the digest of their [`Snapshot`], and a beacon value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Drawn {
+    pub since: u64,
+    pub capacities: [u8; 32],
+    pub beacon: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -358,9 +372,16 @@ pub fn register_extension(store: &mut Store, extension: &Extension) -> Result<[u
     if !declared.contains(&extension.requesters.len()) || !declared.contains(&extension.events.len()) {
         return Err(Error::Invalid);
     }
-    let id = hash("extension", &[&borsh::to_vec(extension).expect("writing to memory")]);
+    let id = extension.id();
     store.create(&id, extension)?;
     Ok(id)
+}
+
+impl Extension {
+    /// What secrets name it by.
+    pub fn id(&self) -> [u8; 32] {
+        hash("extension", &[&borsh::to_vec(self).expect("writing to memory")])
+    }
 }
 
 /// Adds a beacon value. `made_at` is when the entropy came into being by the source's clock, such as a block's
@@ -395,7 +416,7 @@ pub fn post_beacon(
 /// The beacon value `number`, if it is the first whose entropy cannot have existed at `since`. A source waits until its
 /// entropy is final, and anyone may have seen it by then, so the first value posted after `since` would not do. And
 /// `since` is what a message said the time was, which may be [`MAX_CLOCK_SKEW`] ago.
-pub(crate) fn first_beacon_after(store: &Store, config: &Config, number: u64, since: u64) -> Result<Beacon, Error> {
+pub fn first_beacon_after(store: &Store, config: &Config, number: u64, since: u64) -> Result<Beacon, Error> {
     let after = since.saturating_add(config.beacon_margin).saturating_add(MAX_CLOCK_SKEW);
     let beacon: Beacon = store.get(&number)?;
     let earlier = number.checked_sub(1).map(|earlier| store.get::<Beacon>(&earlier)).transpose()?;
@@ -445,11 +466,33 @@ pub fn request_secret(store: &mut Store, caller: Caller, now: u64, request: &Req
         context: request.context,
         reservation,
         state: State::Pending { since: now, capacities },
+        drawn: None,
         last: None,
     };
     store.create(&id, &secret)?;
     store.put(&(), &head)?;
     Ok(id)
+}
+
+/// The cohorts in the order in which they are drawn for a secret, by what room each had when it began to wait.
+pub fn order(id: &SecretId, beacon: &Beacon, capacities: Capacities) -> impl Iterator<Item = u64> {
+    let seed = hash("assign", &[id, &beacon.value]);
+    let mut candidates = capacities.0;
+    (0..).map_while(move |k| {
+        let total: u128 = candidates.iter().map(|candidate| candidate.free).sum();
+        if total == 0 {
+            return None;
+        }
+        let mut rest = point(&seed, k, total);
+        let drawn = candidates.iter().position(|candidate| match rest.checked_sub(candidate.free) {
+            Some(beyond) => {
+                rest = beyond;
+                false
+            }
+            None => true,
+        });
+        Some(candidates.remove(drawn?).cohort)
+    })
 }
 
 /// Assigns a pending secret to a cohort. Anyone may post it. While the cohort drawn has room, the outcome does not depend
@@ -469,38 +512,25 @@ pub fn assign(store: &mut Store, now: u64, id: &SecretId, beacon: u64) -> Result
     };
     let randomness = first_beacon_after(store, &head.config, beacon, since)?;
 
-    let seed = hash("assign", &[id, &randomness.value]);
     let mut current: Capacities = store.get(&())?;
-    let mut candidates = store.get::<Snapshot>(&capacities)?.0 .0;
-    for k in 0.. {
-        let total: u128 = candidates.iter().map(|candidate| candidate.free).sum();
-        if total == 0 {
-            break;
-        }
-        let mut rest = point(&seed, k, total);
-        let drawn = candidates.iter().position(|candidate| match rest.checked_sub(candidate.free) {
-            Some(beyond) => {
-                rest = beyond;
-                false
-            }
-            None => true,
-        });
-        let drawn = candidates.remove(drawn.ok_or(Error::Corrupt)?);
-        let Some(position) = current.0.iter().position(|capacity| capacity.cohort == drawn.cohort) else { continue };
+    let snapshot = store.get::<Snapshot>(&capacities)?.0;
+    for cohort in order(id, &randomness, snapshot) {
+        let Some(position) = current.0.iter().position(|capacity| capacity.cohort == cohort) else { continue };
         // First what needs no other record: there can be many full cohorts.
         if current.0[position].free < secret.reservation {
             continue;
         }
-        if store.get::<Cohort>(&drawn.cohort)?.phase != Phase::Open {
+        if store.get::<Cohort>(&cohort)?.phase != Phase::Open {
             // Whatever closed it left it in the list, so as not to depend on a record that changes all the time.
             current.0.remove(position);
             continue;
         }
         current.0[position].free -= secret.reservation;
-        secret.state = State::Assigned { cohort: drawn.cohort, since: now, run: None };
+        secret.state = State::Assigned { cohort, since: now, run: None };
+        secret.drawn = Some(Drawn { since, capacities, beacon });
         store.put(&(), &current)?;
         store.put(id, &secret)?;
-        return Ok(Some(drawn.cohort));
+        return Ok(Some(cohort));
     }
     head.short = true;
     store.put(&(), &head)?;

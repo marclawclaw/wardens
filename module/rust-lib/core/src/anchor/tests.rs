@@ -130,6 +130,7 @@ fn secret(state: State) -> Secret {
         context: [0; 32],
         reservation: RESERVED,
         state,
+        drawn: None,
         last: None,
     }
 }
