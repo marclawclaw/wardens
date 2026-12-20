@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""A whole cohort on this machine, from an empty LEZ to secrets that it holds.
+
+Each warden is a Logos Core daemon of its own (logosctl), with wardens_module, chat_module, lez_core and what those load.
+Around them: LEZ's standalone sequencer, a delivery node that the others join and that stores messages, and a contact
+registry for Logos Chat. Nothing leaves the machine.
+
+    cohort.py --dir <new directory> --lez <LEZ v0.4.1, built> --logosctl <its path> --devnet <wardens-devnet's path> \\
+        [--seats 16 --threshold 11 --secrets 64] <module>.lgx...
+
+See ../README.md for how to build these.
+"""
+import argparse, json, os, re, secrets, signal, subprocess, sys, threading, time
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+# The accounts that LEZ's local genesis funds have well-known keys. This is one.
+PAYER = "7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain"
+PAYER_SECRET = "10a26a9aec7d34b82364eeae45c5294dbb0a764b000b94eeb9b58511dc487c4d"
+FUNDING_KEY = "2e03b2eff5a45478e7e79668d2a146cf2c5c7925bce927f2b1c67f2ab4fc0d26"
+# A key for the boot node, so that its address is known. From logos-chat-module's doctests.
+BOOT_KEY = "3e6fd28987c2b18facafd2a81b973d4834c3313c93dcd1c02463ce349d8f843f"
+BOOT_PEER = "16Uiu2HAmFpYD9dAW3AUx2ym8SxUgyQfERRGw2tVv7YDqKR5o9D9K"
+NETWORK = {"logLevel": "ERROR", "clusterId": 198, "discv5Discovery": False, "nat": "none"}
+# Seconds. A chat group takes two minutes to let someone in.
+TIMES = {"turn": 20, "next": 6, "gather": 60, "deal": 300, "verify": 120, "again": 30, "checkIn": 120,
+         "silence": 900, "group": 300}
+BOND = 3_000_000
+
+start = time.monotonic()
+
+
+def log(text):
+    print(f"[{time.monotonic() - start:6.0f} s] {text}", flush=True)
+
+
+def until(what, seconds, check, every=2.0):
+    end = time.monotonic() + seconds
+    while True:
+        found = check()
+        if found:
+            return found
+        if time.monotonic() > end:
+            raise TimeoutError(f"{what}: not in {seconds} s")
+        time.sleep(every)
+
+
+class Registry(BaseHTTPRequestHandler):
+    """Keeps what Logos Chat's accounts publish. Whoever reads it checks the signatures."""
+    protocol_version = "HTTP/1.1"
+    kept = {}
+
+    def reply(self, status, body=b""):
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        path = self.path
+        if path == "/v0/keypackage":
+            sent = json.loads(body)
+            path = f"{path}/{sent['device_id']}"
+            body = json.dumps({"payload": sent["payload"], "signature": sent["signature"]}).encode()
+        self.kept[path] = body
+        self.reply(200)
+
+    def do_GET(self):
+        body = self.kept.get(self.path)
+        self.reply(404) if body is None else self.reply(200, body)
+
+    def log_message(self, *_):
+        pass
+
+
+class Daemon:
+    """A Logos Core daemon with modules."""
+
+    def __init__(self, args, name, env=None):
+        self.ctl_path, self.packages = args.logosctl, args.packages
+        self.name, self.dir = name, args.dir / name
+        self.home = self.dir / "home"
+        self.home.mkdir(parents=True)
+        self.env = {**os.environ, "HOME": str(self.home), **(env or {})}
+
+    def ctl(self, *words, timeout=180):
+        command = [str(self.ctl_path), "--json", "--config-dir", str(self.dir / "core"), *map(str, words)]
+        done = subprocess.run(command, env=self.env, capture_output=True, text=True, timeout=timeout)
+        if done.returncode:
+            raise RuntimeError(f"{self.name}: {' '.join(map(str, words))[:200]}: {(done.stdout + done.stderr)[-800:]}")
+        return done.stdout
+
+    def start(self, module, install=True):
+        self.ctl("daemon", "start", "--detach")
+        if install:
+            self.ctl("install", *self.packages, "-y", timeout=600)
+        self.ctl("module", "load", module, timeout=300)
+
+    def stop(self):
+        self.ctl("daemon", "stop")
+
+    def call(self, module, method, *words, timeout=120):
+        """What a method returns. JSON in a string is read."""
+        out = json.loads(self.ctl("--timeout", timeout * 1000, "call", module, method, *words, timeout=timeout + 30))
+        result = out.get("result", out)
+        if isinstance(result, str):
+            try:
+                result = json.loads(result)
+            except ValueError:
+                return result
+        if isinstance(result, dict) and (result.get("ok") is False or result.get("success") is False):
+            raise RuntimeError(f"{self.name}: {module}.{method}: {result}")
+        return result
+
+    def wardens(self, method, *words):
+        return self.call("wardens_module", method, *words)["result"]
+
+
+class Warden(Daemon):
+    def __init__(self, args, index, account, wallet):
+        self.index, self.account, self.wallet = index, account, wallet
+        super().__init__(args, f"warden-{index}", {
+            "LOGOS_CHAT_CONTACT_REGISTRY_URL": f"http://127.0.0.1:{args.port + 1}",
+            "LOGOS_CHAT_DELIVERY_CONFIG_PATH": str(args.dir / "delivery.json"),
+        })
+
+    def up(self, install=True):
+        self.start("wardens_module", install)
+        opened = self.call("lez_core", "open", self.wallet / "wallet_config.json", self.wallet / "storage.json",
+                           "str:", "true")
+        assert opened == 0, f"{self.name}: lez_core does not open the wallet: {opened}"
+
+    def ready(self):
+        status = self.wardens("status")
+        if status["error"]:
+            self.trouble = status["error"]
+        return status["node"] and status
+
+    def cohort(self):
+        node = self.wardens("status")["node"]
+        return node["cohorts"][0] if node and node["cohorts"] else None
+
+    def finish(self, number, seconds=600):
+        def ended():
+            job = self.wardens("job", number)
+            return job["state"] != "waiting" and job
+        job = until(f"{self.name}: job {number}", seconds, ended)
+        if job["state"] == "failed":
+            raise RuntimeError(f"{self.name}: {job['what']}: {job['error']}")
+        return job["result"]
+
+
+def hex_account(text):
+    digits = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    value = 0
+    for letter in text:
+        value = value * 58 + digits.index(letter)
+    return value.to_bytes(32, "big").hex()
+
+
+class Lez:
+    def __init__(self, args):
+        self.args, self.dir = args, args.dir / "lez"
+        self.bin = args.lez / "target/release"
+        self.dir.mkdir()
+        config = json.loads((args.lez / "lez/sequencer/service/networks/local.json").read_text())
+        config.pop("gossip", None)
+        config.update(block_create_timeout="1s", home=str(self.dir / "data"))
+        (self.dir / "config.json").write_text(json.dumps(config))
+        with open(self.dir / "setup.log", "w") as out:
+            subprocess.run([self.bin / "sequencer_service", "setup", self.dir / "data", "--config",
+                            self.dir / "config.json", "--funding-public-key", FUNDING_KEY, "--create-channel"],
+                           stdout=out, stderr=out, check=True)
+        self.log = open(self.dir / "sequencer.log", "w")
+        self.process = subprocess.Popen(
+            [self.bin / "sequencer_service", "start", self.dir / "data", "--rpc-listen-address",
+             f"127.0.0.1:{args.port}", "--metrics-listen-address", f"127.0.0.1:{args.port + 3}"],
+            stdout=self.log, stderr=self.log, env={**os.environ, "RUST_LOG": "warn"})
+
+    def wallet(self, name, keys):
+        """A wallet with these keys. Returns its directory and accounts."""
+        home = self.args.dir / "wallets" / name
+        home.mkdir(parents=True, mode=0o700)
+        config = json.loads((self.args.lez / "lez/wallet/configs/debug/wallet_config.json").read_text())
+        config["sequencer"]["sequencer_addr"] = f"http://127.0.0.1:{self.args.port}"
+        config.update(seq_poll_timeout="1s", seq_poll_max_retries=120, seq_tx_poll_max_blocks=120)
+        (home / "wallet_config.json").write_text(json.dumps(config))
+        env = {**os.environ, "LEE_WALLET_HOME_DIR": str(home), "LEE_WALLET_PASSWORD": ""}
+        accounts = []
+        for key in keys:
+            done = subprocess.run([self.bin / "wallet", "account", "import", "public", "--secret", key], env=env,
+                                  capture_output=True, text=True)
+            found = re.search(r"Public/(\w+)", done.stdout + done.stderr)
+            if done.returncode or not found:
+                raise RuntimeError(f"wallet {name}: {done.stdout} {done.stderr}")
+            accounts.append(found.group(1))
+        return home, accounts
+
+
+def memory():
+    """What all of this uses, in GB: each page once."""
+    total = 0
+    for process in Path("/proc").iterdir():
+        try:
+            if process.name.isdigit() and re.search(rb"logos|sequencer_service", (process / "cmdline").read_bytes()):
+                total += int(re.search(r"Pss:\s+(\d+)", (process / "smaps_rollup").read_text()).group(1))
+        except (OSError, AttributeError):
+            pass
+    return round(total / 1e6, 1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for name in ["dir", "lez", "logosctl", "devnet"]:
+        parser.add_argument(f"--{name}", type=lambda path: Path(path).resolve(), required=True)
+    for name, default in [("seats", 16), ("threshold", 11), ("secrets", 64), ("port", 3100), ("at-once", 4)]:
+        parser.add_argument(f"--{name}", type=int, default=default)
+    parser.add_argument("--keep", action="store_true", help="leave everything running at the end")
+    parser.add_argument("packages", nargs="+", type=lambda path: Path(path).resolve())
+    args = parser.parse_args()
+    args.dir.mkdir(parents=True)
+    running, processes, daemons = [], [], []
+    try:
+        run(args, processes, daemons)
+        log("all done")
+        if args.keep:
+            log("everything keeps running until this is interrupted")
+            signal.pause()
+    finally:
+        with ThreadPoolExecutor(8) as pool:
+            for stopping in [pool.submit(daemon.stop) for daemon in daemons]:
+                if stopping.exception():
+                    log(f"did not stop: {str(stopping.exception())[:200]}")
+        for process in processes:
+            process.terminate()
+
+
+def run(args, processes, daemons):
+    lez = Lez(args)
+    processes.append(lez.process)
+    keys = [secrets.token_hex(32) for _ in range(args.seats)]
+    operator, accounts = until("the sequencer answers", 60, lambda: lez.wallet("operator", [PAYER_SECRET, *keys]))
+    wallets = [lez.wallet(f"warden-{index}", [key])[0] for index, key in enumerate(keys)]
+    log("LEZ is up")
+
+    env = {**os.environ, "LEE_WALLET_HOME_DIR": str(operator), "LEE_WALLET_PASSWORD": ""}
+    devnet_log = args.dir / "devnet.log"
+    with open(devnet_log, "w") as out:
+        processes.append(subprocess.Popen(
+            [args.devnet, PAYER, str(args.seats), str(args.threshold), str(300_000_000_000), *accounts[1:]],
+            env=env, stdout=out, stderr=out))
+    registry = ThreadingHTTPServer(("127.0.0.1", args.port + 1), Registry)
+    threading.Thread(target=registry.serve_forever, daemon=True).start()
+
+    boot = Daemon(args, "boot")
+    daemons.append(boot)
+    boot.start("delivery_module")
+    config = {**NETWORK, "numShardsInNetwork": 8, "listenAddress": "127.0.0.1", "tcpPort": args.port + 2,
+              "nodekey": BOOT_KEY, "relay": True, "store": True, "filter": False, "lightpush": False,
+              "peerExchange": False, "storeMessageDbUrl": f"sqlite://{boot.dir}/store.sqlite3"}
+    (args.dir / "boot.json").write_text(json.dumps(config))
+    boot.call("delivery_module", "createNode", "str:" + json.dumps(config))
+    boot.call("delivery_module", "start")
+    address = f"/ip4/127.0.0.1/tcp/{args.port + 2}/p2p/{BOOT_PEER}"
+    chat = {"mode": "Core", "messagingOverrides": {**NETWORK, "numShardsInCluster": 8, "entryNodes": [address],
+                                                   "storenode": address}}
+    (args.dir / "delivery.json").write_text(json.dumps(chat))
+    log("the delivery network and the contact registry are up")
+
+    wardens = [Warden(args, i, hex_account(account), wallets[i]) for i, account in enumerate(accounts[1:])]
+    daemons.extend(wardens)
+    with ThreadPoolExecutor(args.at_once) as pool:
+        list(pool.map(Warden.up, wardens))
+    log(f"{len(wardens)} wardens have their modules, in {memory()} GB")
+
+    def deployed():
+        if processes[1].poll() is not None:
+            raise RuntimeError(f"wardens-devnet: {devnet_log.read_text()[-1500:]}")
+        return re.search(r"devnet: (\w+)", devnet_log.read_text())
+    program = until("the program is deployed", 600, deployed).group(1)
+    log(f"the program is {program}")
+
+    def join(warden):
+        warden.wardens("configure", "str:" + json.dumps(
+            {"program": program, "account": warden.account, "times": TIMES}))
+        until(f"{warden.name} is in the chat", 300, warden.ready)
+        for attempt in range(8):
+            try:
+                return warden.finish(warden.wardens("register_warden", f"str:{BOND}")["job"])
+            except RuntimeError as error:
+                # Another one's registration came first.
+                if attempt == 7:
+                    raise
+                log(f"again: {str(error)[:300]}")
+                time.sleep(2 + warden.index)
+    with ThreadPoolExecutor(args.at_once) as pool:
+        list(pool.map(join, wardens))
+    log("all wardens are registered")
+
+    first = wardens[0]
+    caller = {"account": first.account}
+    extension = {"requesters": [caller], "events": [{"action": "release", "raiser": caller}]}
+    extension = first.finish(first.wardens("register_extension", "str:" + json.dumps(extension))["job"])["id"]
+    recipient = first.wardens("status")["node"]["share_key"]
+    until("the cohort has formed", 1800, lambda: any(
+        (warden.cohort() or {}).get("phase") == "open" for warden in wardens[:3]), 5)
+    log("the cohort has formed")
+
+    jobs = [first.wardens("request_secret", "str:" + json.dumps(
+        {"extension": extension, "events": [0], "recipient": recipient, "value": "1000",
+         "context": number.to_bytes(32, "big").hex()}))["job"] for number in range(args.secrets)]
+    requested = [first.finish(job, 1800)["id"] for job in jobs]
+    asked = time.monotonic()
+    log(f"{len(requested)} secrets are requested")
+
+    said = {}
+
+    def progress():
+        for warden in wardens:
+            status = warden.wardens("status")
+            for event in status["events"] or []:
+                key = (warden.index, event["at"], event["what"])
+                if key not in said:
+                    said[key] = True
+                    log(f"{warden.name}: {event['what'][:300]}")
+            if status["error"]:
+                log(f"{warden.name}: error: {status['error'][:300]}")
+        cohort = first.cohort()
+        if cohort:
+            log(f"in the group: {[(w.cohort() or {}).get('in_group') for w in wardens]}; active {cohort['active']}, "
+                f"waiting {cohort['waiting']}, run {cohort['run']}")
+        return cohort and cohort["active"] == args.secrets
+    until("the secrets are active", 7200, progress, 20)
+    found = [first.wardens("secret", f"str:{secret}")["state"] for secret in requested]
+    assert all(state["state"] == "active" for state in found), found
+    assert len({state["key"] for state in found}) == len(found), "each has a key of its own"
+    runs = first.wardens("cohort", 0)["runs"]
+    log(f"{len(found)} secrets are active, {time.monotonic() - asked:.0f} s after they were requested, in {runs} runs; "
+        f"{memory()} GB")
+
+    def holds(warden):
+        return list((warden.dir / "core").rglob("batch-0-*"))
+    until("every warden has its shares", 600, lambda: all(map(holds, wardens)), 5)
+    log("every warden has its shares")
+
+    last = wardens[-1]
+    last.stop()
+    last.up(install=False)
+    until(f"{last.name} is back in the chat", 300, last.ready)
+    log(f"{last.name} has restarted, and lost its groups")
+    until("it is let back in", 1800, lambda: (last.cohort() or {}).get("in_group") == args.seats, 5)
+    log(f"{last.name} was let back into the group")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

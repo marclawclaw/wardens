@@ -1,8 +1,36 @@
-# wardens_module's crate joins this workspace as its root package (milestone 3).
-# The module builder copies only this directory, so the libraries live in it.
+# wardens_module, and the libraries it is made of. The module builder copies only this directory, so they live in it.
 [workspace]
 resolver = "2"
-members = ["core", "threshold"]
+members = ["core", "node", "threshold"]
+
+[package]
+name = "wardens_module"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/marclawclaw/wardens"
+description = "A warden as a Logos Core module, on chat_module and lez_core."
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = ["logos_module"]
+# Without it, what does not touch Logos Core can be built and tested alone.
+logos_module = ["dep:logos-rust-sdk"]
+
+[dependencies]
+borsh = { version = "1.5", features = ["derive"] }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+wardens-core = { path = "core" }
+wardens-node = { path = "node" }
+wardens-threshold = { path = "threshold" }
+# The module builder puts it there. Elsewhere, see ../README.md.
+logos-rust-sdk = { path = "../logos-rust-sdk-src", optional = true }
 
 [profile.release]
 overflow-checks = true

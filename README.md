@@ -8,15 +8,16 @@ audit each step.
 Secrets are Ed25519 scalars. What an application does with one is its own business: wardens watch nothing but LEZ, and
 anything specific to an application is an extension.
 
-**Status: early development. Only the threshold engine and part of the LEZ program exist. Nothing is audited; do not use it for anything of
-value.**
+**Status: early development. A cohort can form and generate secrets, but not release them yet. Nothing is audited; do
+not use it for anything of value.**
 
 | Part | Where | State |
 | --- | --- | --- |
 | Threshold engine | [`module/rust-lib/threshold`](module/rust-lib/threshold) | DKG, release, derivation, handover, repair, refresh, reshare |
 | Program rules | [`module/rust-lib/core`](module/rust-lib/core) | Joining, the stake pool, the beacon, cohort draws, extensions, secret requests and their assignment, DKG anchors and fraud proofs, penalties, summonses. To do: releases, derivations, and replacing a warden |
 | `wardens` LEZ program | [`program/`](program) | Runs the rules above on a local LEZ v0.4.1 sequencer |
-| `wardens_module`, the Logos Core module | `module/` | To do |
+| A warden's node | [`module/rust-lib/node`](module/rust-lib/node) | Forms cohorts, generates secrets over Logos Chat, checks in, summons wardens that are silent, and recovers lost shares. To do: releases, and replacing a warden |
+| `wardens_module`, the Logos Core module | [`module/`](module) | Runs the node on `lez_core` and `chat_module` |
 | `wardens_ui`, the Basecamp app | `ui/` | To do |
 
 ## Threshold engine
@@ -37,7 +38,7 @@ disputed by its receiver with evidence that anyone can check.
 
 ```sh
 cd module/rust-lib
-cargo test
+cargo test --workspace --exclude wardens_module
 ```
 
 The tests take a secret through every operation, for cohorts of 4, 16 and 32 at every threshold, with absent seats and
