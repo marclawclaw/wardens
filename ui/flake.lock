@@ -128716,11 +128716,11 @@
       },
       "locked": {
         "dir": "module",
-        "lastModified": 1797766446,
-        "narHash": "sha256-KPp8VG/Z18PQ1x6Vori93RDZppPpN7laej+/JvfM9jE=",
+        "lastModified": 1797767694,
+        "narHash": "sha256-bs8em2T++ciEzP4+noZ5YGr1u21wDgxj1SR34vlLeck=",
         "owner": "marclawclaw",
         "repo": "wardens",
-        "rev": "6af840e86dc856a02c37996569b53913e3a8607c",
+        "rev": "0bd5f75303767990140ae17eef9bc7a0e333d1b9",
         "type": "github"
       },
       "original": {
