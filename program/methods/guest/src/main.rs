@@ -45,8 +45,8 @@ fn handle_message(input: &ReceiveInput, message: Message) -> Response {
                     Authority::None => (vec![], vec![]),
                     Authority::Seed(seed) => (vec![PdaSeed::new(seed)], vec![]),
                     Authority::Signed => {
-                        assert!(caller == Caller::Account(call.to.account), "wardens: only the caller pays");
-                        assert!(input.grants.contains(&to), "wardens: the caller signs the payment too");
+                        // A program that calls passes on the signature of whoever pays for the request.
+                        assert!(input.grants.contains(&to), "wardens: whoever pays signs the payment");
                         (vec![], vec![to])
                     }
                 };

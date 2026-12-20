@@ -7,10 +7,13 @@ use alloc::vec::Vec;
 use borsh::{BorshDeserialize, BorshSerialize};
 use wardens_threshold::{Params, Point, SecretId};
 
-use crate::anchor::{Cohort, Warden};
+use crate::bond::PoolRoot;
+use crate::cohort::{Cohort, Phase};
 use crate::draw::point;
+use crate::formation::Formation;
 use crate::hash::hash;
-use crate::store::{Key, Record, Store};
+use crate::pool::Node;
+use crate::store::{Key, Payment, Record, Store};
 use crate::tokens::Asset;
 use crate::AccountId;
 
@@ -43,6 +46,10 @@ pub enum Error {
     WrongBeacon,
     /// Not the capacities recorded with the request.
     WrongSnapshot,
+    /// Not the draw that the pool and the beacon give.
+    WrongDraw,
+    /// The proof is not for the warden's place in the pool as it is now.
+    WrongPlace,
     /// The challenge does not show a fault.
     Unfounded,
 }
@@ -78,6 +85,28 @@ pub struct Config {
     pub asset: Asset,
     /// What each seat of a cohort puts up from its warden's bond. It covers that cohort's secrets and nothing else.
     pub seat_bond: u128,
+    /// New cohorts are drawn while the cohorts together have less of their seats' bonds free than this, counting one seat
+    /// for each.
+    pub capacity_target: u128,
+    /// How long a draw may take from its start, the wait for the beacon included, in milliseconds. Shorter than
+    /// `unbonding_time`.
+    pub draw_time: u64,
+    /// How long drawn wardens have to say that they are here, in milliseconds.
+    pub ready_time: u64,
+    /// How many of them must be. At least `quorum`, and `t + 2` where there are that many seats.
+    pub ready_quorum: u16,
+    /// What a request pays, in millionths of the value it declares. Without it, requests could fill a cohort so that a
+    /// secret drawn to it goes elsewhere.
+    pub fee: u32,
+    /// What a warden pays for being away when it is drawn or summoned.
+    pub fine: u128,
+    /// The part of a fine or of a seat's bond that goes to whoever showed the fault, in percent. The rest stays with the
+    /// program, so that a warden which shows its own fault still loses.
+    pub reward: u8,
+    /// What it costs to summon a warden. It should cover the warden's answer.
+    pub summons_fee: u128,
+    /// How long a warden has to answer a summons, in milliseconds.
+    pub answer_time: u64,
     /// Who brings entropy for the beacon. A program, except on a devnet.
     pub beacon_source: Caller,
     /// How far ahead of real time the source's timestamps can be, in milliseconds. Two hours for Monero's blocks.
@@ -94,6 +123,34 @@ pub struct Config {
     pub challenge_time: u64,
 }
 
+impl Config {
+    /// The least a warden can be drawn with: a seat's bond, and a fine on top.
+    pub fn least_stake(&self) -> u128 {
+        self.seat_bond.saturating_add(self.fine)
+    }
+
+    fn sound(&self) -> bool {
+        let (n, t) = (self.params.n(), self.params.t());
+        // The cohorts' capacities must add up without overflow.
+        self.margin > 100
+            && (1..=u128::MAX / MAX_COHORTS as u128).contains(&self.seat_bond)
+            && self.seat_bond.checked_add(self.fine).is_some()
+            && (t..=n).contains(&self.quorum.into())
+            && (n.min(t + 2).max(self.quorum.into())..=n).contains(&self.ready_quorum.into())
+            && (self.beacon_margin..self.unbonding_time).contains(&self.draw_time)
+            && self.fee <= MILLION
+            && self.reward <= 100
+    }
+}
+
+const MILLION: u32 = 1_000_000;
+
+/// `percent` of `amount`, rounded down.
+pub(crate) fn part(amount: u128, percent: u8) -> u128 {
+    let percent = u128::from(percent);
+    amount / 100 * percent + amount % 100 * percent / 100
+}
+
 /// The program's configuration and counters.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Head {
@@ -101,6 +158,14 @@ pub struct Head {
     pub beacons: u64,
     pub requests: u64,
     pub cohorts: u64,
+    /// What the program keeps of fees, fines and bonds. Nothing spends it yet.
+    pub kept: u128,
+}
+
+impl Head {
+    pub(crate) fn keep(&mut self, amount: u128) {
+        self.kept = self.kept.saturating_add(amount);
+    }
 }
 
 impl Record for Head {
@@ -190,6 +255,8 @@ pub struct Request {
     pub value: u128,
     /// The requester's own reference.
     pub context: [u8; 32],
+    /// The account that pays the fee. It signs the payment, whoever the requester is.
+    pub payer: AccountId,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -223,15 +290,13 @@ pub enum State {
 
 /// Starts the program, once.
 pub fn initialize(store: &mut Store, config: Config) -> Result<(), Error> {
-    // The cohorts' capacities must add up without overflow.
-    if config.margin <= 100 || !(1..=u128::MAX / MAX_COHORTS as u128).contains(&config.seat_bond) {
+    if !config.sound() {
         return Err(Error::Invalid);
     }
-    if !(config.params.t()..=config.params.n()).contains(&config.quorum.into()) {
-        return Err(Error::Invalid);
-    }
-    store.create(&(), &Head { config, beacons: 0, requests: 0, cohorts: 0 })?;
-    store.create(&(), &Capacities::default())
+    store.create(&(), &Head { config, beacons: 0, requests: 0, cohorts: 0, kept: 0 })?;
+    store.create(&(), &Capacities::default())?;
+    store.create(&(), &PoolRoot(Node::empty()))?;
+    store.create(&(), &Formation::None)
 }
 
 /// Anyone may register an extension: it gains power only over the secrets requested under it.
@@ -274,26 +339,16 @@ pub fn post_beacon(
     Ok(number)
 }
 
-/// Adds a cohort that can hold secrets. For the instruction that forms cohorts, once it has checked the draw.
-pub fn open_cohort(store: &mut Store, seats: &[Warden]) -> Result<u64, Error> {
-    let mut head: Head = store.get(&())?;
-    let repeated = seats.iter().enumerate().any(|(i, warden)| {
-        seats[..i].iter().any(|other| other.account == warden.account || other.share_key == warden.share_key)
-    });
-    if seats.len() != head.config.params.n() || repeated {
-        return Err(Error::Invalid);
+/// The beacon value `number`, if it is the first whose entropy cannot have existed at `since`. A source waits until its
+/// entropy is final, and anyone may have seen it by then, so the first value posted after `since` would not do.
+pub(crate) fn first_beacon_after(store: &Store, config: &Config, number: u64, since: u64) -> Result<Beacon, Error> {
+    let after = since.saturating_add(config.beacon_margin);
+    let beacon: Beacon = store.get(&number)?;
+    let earlier = number.checked_sub(1).map(|earlier| store.get::<Beacon>(&earlier)).transpose()?;
+    if beacon.made_at <= after || earlier.is_some_and(|earlier| earlier.made_at > after) {
+        return Err(Error::WrongBeacon);
     }
-    let mut capacities: Capacities = store.get(&())?;
-    if capacities.0.len() >= MAX_COHORTS {
-        return Err(Error::Full);
-    }
-    let cohort = head.cohorts;
-    head.cohorts += 1;
-    capacities.0.push(Capacity { cohort, free: head.config.seat_bond });
-    store.create(&cohort, &Cohort { seats: seats.to_vec(), runs: 0, busy: false })?;
-    store.put(&(), &capacities)?;
-    store.put(&(), &head)?;
-    Ok(cohort)
+    Ok(beacon)
 }
 
 /// What a secret worth `value` reserves of each seat's bond, so that any `t` seats lose at least `margin` percent of it.
@@ -322,6 +377,9 @@ pub fn request_secret(store: &mut Store, caller: Caller, now: u64, request: &Req
     let contents = borsh::to_vec(&(caller, request)).expect("writing to memory");
     let id = hash("secret", &[&head.config.program, &head.requests.to_le_bytes(), &contents]);
     head.requests += 1;
+    let fee = request.value.checked_mul(head.config.fee.into()).ok_or(Error::TooMuch)?.div_ceil(MILLION.into());
+    head.keep(fee);
+    store.pay(Payment::In { from: request.payer, amount: fee });
     let capacities = store.get::<Capacities>(&())?.digest();
     let secret = Secret {
         requester: caller,
@@ -341,14 +399,13 @@ pub fn request_secret(store: &mut Store, caller: Caller, now: u64, request: &Req
 /// Assigns a pending secret to a cohort. Anyone may post it. While the cohort drawn has room, the outcome does not depend
 /// on who posts it or when:
 ///
-/// * The randomness is the first beacon value made more than [`Config::beacon_margin`] after the request. That is the
-///   first whose entropy cannot have existed at the request. The next value posted could have: a source waits until its
-///   entropy is final, and anyone may have seen it by then.
+/// * The randomness is the first beacon value whose entropy cannot have existed at the request.
 /// * The odds go by the capacities at the time of the request, in `snapshot`. The present ones could be moved once the
 ///   beacon is known.
 ///
-/// A cohort drawn that has filled up since is left out and the draw goes on, so whoever reserves that much capacity can
-/// force another draw. If none has room, the secret waits as if requested now, and the result is `None`.
+/// A cohort drawn that has filled up or closed since is left out and the draw goes on. Whoever wants to force that pays the
+/// fee for as much capacity, or a seat's bond. If no cohort has room, the secret waits as if requested now, and the result
+/// is `None`.
 pub fn assign(
     store: &mut Store,
     now: u64,
@@ -364,12 +421,7 @@ pub fn assign(
     if snapshot.digest() != capacities {
         return Err(Error::WrongSnapshot);
     }
-    let after = since.saturating_add(head.config.beacon_margin);
-    let randomness: Beacon = store.get(&beacon)?;
-    let earlier = beacon.checked_sub(1).map(|earlier| store.get::<Beacon>(&earlier)).transpose()?;
-    if randomness.made_at <= after || earlier.is_some_and(|earlier| earlier.made_at > after) {
-        return Err(Error::WrongBeacon);
-    }
+    let randomness = first_beacon_after(store, &head.config, beacon, since)?;
 
     let seed = hash("assign", &[id, &randomness.value]);
     let mut current: Capacities = store.get(&())?;
@@ -388,8 +440,14 @@ pub fn assign(
             None => true,
         });
         let drawn = candidates.remove(drawn.ok_or(Error::Corrupt)?);
-        let room = current.0.iter_mut().find(|c| c.cohort == drawn.cohort && c.free >= secret.reservation);
-        if let Some(cohort) = room {
+        let Some(position) = current.0.iter().position(|capacity| capacity.cohort == drawn.cohort) else { continue };
+        if store.get::<Cohort>(&drawn.cohort)?.phase != Phase::Open {
+            // Whatever closed it left it in the list, so as not to depend on a record that changes all the time.
+            current.0.remove(position);
+            continue;
+        }
+        let cohort = &mut current.0[position];
+        if cohort.free >= secret.reservation {
             cohort.free -= secret.reservation;
             secret.state = State::Assigned { cohort: cohort.cohort };
             store.put(&(), &current)?;
@@ -397,9 +455,27 @@ pub fn assign(
             return Ok(Some(drawn.cohort));
         }
     }
+    store.put(&(), &current)?;
     secret.state = State::Pending { since: now, capacities: current.digest() };
     store.put(id, &secret)?;
     Ok(None)
+}
+
+/// Anyone has a secret that a closed cohort never generated wait for another, as if requested now.
+pub fn reassign(store: &mut Store, now: u64, id: &SecretId) -> Result<(), Error> {
+    let mut secret: Secret = store.get(id)?;
+    let State::Assigned { cohort } = secret.state else { return Err(Error::WrongState) };
+    let holder: Cohort = store.get(&cohort)?;
+    // Its last run may yet make the secret.
+    if holder.phase != Phase::Closed || holder.busy {
+        return Err(Error::WrongState);
+    }
+    // What room it had left does not count any more, for this secret's next draw or for starting another cohort's.
+    let mut capacities: Capacities = store.get(&())?;
+    capacities.0.retain(|capacity| capacity.cohort != cohort);
+    store.put(&(), &capacities)?;
+    secret.state = State::Pending { since: now, capacities: capacities.digest() };
+    store.put(id, &secret)
 }
 
 #[cfg(test)]

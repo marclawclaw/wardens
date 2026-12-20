@@ -9,43 +9,14 @@ use alloc::vec::Vec;
 use borsh::{BorshDeserialize, BorshSerialize};
 use wardens_threshold::{evidence, Ephemeral, Opening, Operation, Params, Point, Scope, Seat, SecretId};
 
+use crate::cohort::{Cohort, Phase};
 use crate::hash::hash;
-use crate::program::{Caller, Config, Error, Head, Secret, State};
-use crate::store::{Record, Store};
+use crate::program::{part, Caller, Config, Error, Head, Secret, State};
+use crate::store::{Payment, Record, Store};
 use crate::transcript::{Anchor, Bytes32, Dealt, Header, Layout, Leaf, Piece, Transcript};
-use crate::AccountId;
 
 /// Secrets per run.
 pub const MAX_BATCH: usize = 64;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct Warden {
-    pub account: AccountId,
-    /// Its share key, checked when it registered.
-    pub share_key: Bytes32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct Cohort {
-    /// In seat order.
-    pub seats: Vec<Warden>,
-    /// Runs started. A run's number is in every message of it, so each attempt is a new run.
-    pub runs: u64,
-    /// The last run is not over.
-    pub busy: bool,
-}
-
-impl Record for Cohort {
-    const TAG: u8 = 5;
-    type Id = u64;
-}
-
-impl Cohort {
-    fn seat(&self, account: &AccountId) -> Result<Seat, Error> {
-        let position = self.seats.iter().position(|warden| warden.account == *account).ok_or(Error::Forbidden)?;
-        Ok(position as Seat + 1)
-    }
-}
 
 /// A cohort's run over a batch of secrets.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -75,7 +46,7 @@ pub enum Stage {
     Active {
         anchor: Anchor,
     },
-    /// Given up, or shown wrong. These seats are at fault.
+    /// Given up, or shown wrong. These seats were at fault.
     Failed {
         guilty: Vec<Seat>,
     },
@@ -108,7 +79,7 @@ pub fn scope(config: &Config, cohort: u64, run: u64) -> Scope {
 pub fn start_run(store: &mut Store, caller: Caller, now: u64, cohort: u64, secrets: &[SecretId]) -> Result<u64, Error> {
     let mut record: Cohort = store.get(&cohort)?;
     record.seat(&caller.account()?)?;
-    if record.busy {
+    if record.phase != Phase::Open || record.busy {
         return Err(Error::WrongState);
     }
     let repeated = secrets.iter().enumerate().any(|(i, secret)| secrets[..i].contains(secret));
@@ -164,12 +135,19 @@ pub fn accept(
     Ok(())
 }
 
-fn finish(store: &mut Store, cohort: u64, run: u64, mut record: Run, stage: Stage) -> Result<(), Error> {
+/// Ends a run. `holder` is the cohort's record.
+fn finish(
+    store: &mut Store,
+    cohort: u64,
+    run: u64,
+    mut holder: Cohort,
+    mut record: Run,
+    stage: Stage,
+) -> Result<(), Error> {
     record.stage = stage;
     store.put(&(cohort, run), &record)?;
-    let mut cohort_record: Cohort = store.get(&cohort)?;
-    cohort_record.busy = false;
-    store.put(&cohort, &cohort_record)
+    holder.busy = false;
+    store.put(&cohort, &holder)
 }
 
 /// Gives up on a run that has no anchor in time. Its secrets stay with the cohort, for another run.
@@ -178,7 +156,8 @@ pub fn expire(store: &mut Store, now: u64, cohort: u64, run: u64) -> Result<(), 
     let record: Run = store.get(&(cohort, run))?;
     match record.stage {
         Stage::Dealing { since } if now >= since.saturating_add(config.run_time) => {
-            finish(store, cohort, run, record, Stage::Failed { guilty: Vec::new() })
+            let holder = store.get(&cohort)?;
+            finish(store, cohort, run, holder, record, Stage::Failed { guilty: Vec::new() })
         }
         _ => Err(Error::WrongState),
     }
@@ -192,12 +171,14 @@ pub fn activate(store: &mut Store, now: u64, cohort: u64, run: u64) -> Result<()
     if now < since.saturating_add(config.challenge_time) {
         return Err(Error::WrongState);
     }
+    let mut holder: Cohort = store.get(&cohort)?;
     for (item, (id, key)) in record.secrets.iter().zip(&anchor.keys).enumerate() {
         let mut secret: Secret = store.get(id)?;
         secret.state = State::Active { cohort, run, item: item as u16, key: *key };
+        holder.held = holder.held.checked_add(secret.reservation).ok_or(Error::Corrupt)?;
         store.put(id, &secret)?;
     }
-    finish(store, cohort, run, record, Stage::Active { anchor })
+    finish(store, cohort, run, holder, record, Stage::Active { anchor })
 }
 
 /// Something wrong in an anchored transcript, with the pieces that show it. Secrets and dealers go by their position in
@@ -352,29 +333,42 @@ fn judge(
     wrong.then_some(Guilty::Accepted).ok_or(Error::Unfounded)
 }
 
-/// Anyone shows an anchor wrong before its secrets are active. Returns the seats at fault. The secrets stay with the
-/// cohort, for another run.
+/// Anyone shows an anchor wrong before its secrets are active. Returns the seats at fault. They lose their bond, part of it
+/// to the caller, and the cohort closes, so its secrets can go to another: see [`crate::program::reassign`].
+///
+/// This needs no record that others keep changing, since a challenge that is not in time is worth nothing.
 pub fn challenge(
     store: &mut Store,
+    caller: Caller,
     now: u64,
     cohort: u64,
     run: u64,
     challenge: &Challenge,
 ) -> Result<Vec<Seat>, Error> {
-    let config = store.get::<Head>(&())?.config;
-    let seats = store.get::<Cohort>(&cohort)?.seats;
+    let to = caller.account()?;
+    let mut head: Head = store.get(&())?;
+    let config = &head.config;
+    let mut holder: Cohort = store.get(&cohort)?;
     let record: Run = store.get(&(cohort, run))?;
     let Stage::Anchored { since, anchor, accepted } = record.stage.clone() else { return Err(Error::WrongState) };
     if now >= since.saturating_add(config.challenge_time) {
         return Err(Error::WrongState);
     }
-    let share_key = |seat: Seat| seats.get(usize::from(seat).checked_sub(1)?).map(|warden| warden.share_key);
-    let scope = scope(&config, cohort, run);
+    let share_key = |seat: Seat| holder.warden(seat).ok().map(|warden| warden.share_key);
+    let scope = scope(config, cohort, run);
     let guilty = match judge(&scope, config.params, &record.secrets, share_key, &anchor, challenge)? {
         Guilty::Dealer(seat) => alloc::vec![seat],
         Guilty::Accepted => accepted,
     };
-    finish(store, cohort, run, record, Stage::Failed { guilty: guilty.clone() })?;
+    let mut taken = 0u128;
+    for &seat in &guilty {
+        taken = taken.checked_add(holder.exclude(seat)?).ok_or(Error::Corrupt)?;
+    }
+    let reward = part(taken, config.reward);
+    store.pay(Payment::Out { to, amount: reward });
+    head.keep(taken - reward);
+    store.put(&(), &head)?;
+    finish(store, cohort, run, holder, record, Stage::Failed { guilty: guilty.clone() })?;
     Ok(guilty)
 }
 

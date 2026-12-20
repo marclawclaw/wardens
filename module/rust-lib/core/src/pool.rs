@@ -128,6 +128,19 @@ impl Pool {
         Self { slots }
     }
 
+    /// The first empty slot.
+    pub fn vacant(&self) -> Option<u16> {
+        u16::try_from(self.slots.iter().position(Option::is_none).unwrap_or(self.slots.len())).ok()
+    }
+
+    pub fn set(&mut self, slot: u16, leaf: Option<Leaf>) {
+        let slot = usize::from(slot);
+        if slot >= self.slots.len() {
+            self.slots.resize(slot + 1, None);
+        }
+        self.slots[slot] = leaf;
+    }
+
     /// The root, and a proof for each of `slots`.
     pub fn prove(&self, slots: &[u16]) -> Result<(Node, Vec<Proof>), Error> {
         let mut proofs: Vec<_> = slots

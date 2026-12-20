@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::convert::Infallible;
 use std::prelude::v1::*;
 use std::vec;
 
@@ -9,67 +8,30 @@ use rand_chacha::ChaCha20Rng;
 use wardens_threshold::EncryptionSecret;
 
 use super::*;
-use crate::store::dry_run;
+use crate::testing::{self, Chain, HOUR, SOURCE};
 
-const SOURCE: Caller = Caller::Program([1; 32]);
 const REQUESTER: Caller = Caller::Program([2; 32]);
 const RAISER: Caller = Caller::Program([3; 32]);
-const HOUR: u64 = 3_600_000;
+const PAYER: AccountId = [4; 32];
 
-/// The program as LEZ runs it: each instruction sees only the records a dry run found it needs.
-struct Chain {
-    records: BTreeMap<Key, Vec<u8>>,
-    now: u64,
-    extension: [u8; 32],
+fn chain_with(seat_bond: u128) -> Chain {
+    let mut chain = Chain::new(Config { seat_bond, ..testing::config(16, 11) });
+    chain.run(|store| register_extension(store, &extension())).unwrap();
+    chain
+}
+
+fn extension_id() -> [u8; 32] {
+    hash("extension", &[&borsh::to_vec(&extension()).unwrap()])
 }
 
 impl Chain {
-    fn new(seat_bond: u128) -> Self {
-        let mut chain = Chain { records: BTreeMap::new(), now: 100 * HOUR, extension: [0; 32] };
-        let params = Params::new(16, 11).unwrap();
-        let config = Config {
-            program: [9; 32],
-            params,
-            margin: 150,
-            asset: crate::tokens::Asset::Native,
-            seat_bond,
-            beacon_source: SOURCE,
-            beacon_margin: 2 * HOUR,
-            unbonding_time: 50,
-            quorum: 14,
-            run_time: HOUR,
-            challenge_time: 24 * HOUR,
-        };
-        chain.run(|store| initialize(store, config.clone())).unwrap();
-        chain.extension = chain.run(|store| register_extension(store, &extension())).unwrap();
-        chain
-    }
-
-    fn run<T>(&mut self, mut f: impl FnMut(&mut Store) -> Result<T, Error>) -> Result<T, Error> {
-        let fetch = |key: &Key| Ok::<_, Infallible>(self.records.get(key).cloned());
-        let (first, store) = dry_run(fetch, &mut f).unwrap();
-        // The records found are enough for the program, and lead it to the same writes.
-        let mut strict = Store::new(store.loaded().clone());
-        let result = f(&mut strict);
-        assert_eq!(result.is_ok(), first.is_ok());
-        assert_eq!(strict.written(), store.written());
-        if result.is_ok() {
-            self.records.extend(strict.written().clone());
-        }
-        result
-    }
-
-    fn read<R: Record>(&self, id: &R::Id) -> R {
-        R::try_from_slice(&self.records[&crate::store::key::<R>(id)]).unwrap()
-    }
-
     fn capacities(&self) -> Capacities {
         self.read(&())
     }
 
     fn cohorts(&mut self, count: usize) {
         for _ in 0..count {
-            self.run(|store| open_cohort(store, &seats(16))).unwrap();
+            self.cohort(1..=16);
         }
     }
 
@@ -80,7 +42,7 @@ impl Chain {
 
     fn sound(&self, value: u128) -> Request {
         let recipient = EncryptionSecret::from_bytes([5; 32]).unwrap().public().eighth();
-        Request { extension: self.extension, events: vec![0, 2], recipient, value, context: [0; 32] }
+        Request { extension: extension_id(), events: vec![0, 2], recipient, value, context: [0; 32], payer: PAYER }
     }
 
     fn beacon(&mut self, entropy: u8, made_at: u64) -> Result<u64, Error> {
@@ -94,10 +56,6 @@ impl Chain {
     }
 }
 
-fn seats(count: u8) -> Vec<Warden> {
-    (1..=count).map(|i| Warden { account: [i; 32], share_key: [i + 100; 32] }).collect()
-}
-
 fn extension() -> Extension {
     let event = |action| EventType { action, raiser: RAISER };
     Extension {
@@ -108,13 +66,13 @@ fn extension() -> Extension {
 
 #[test]
 fn an_extension_is_registered_once_and_never_changes() {
-    let mut chain = Chain::new(1000);
+    let mut chain = chain_with(1000);
     assert_eq!(chain.run(|store| register_extension(store, &extension())), Err(Error::Exists));
     let mut other = extension();
     other.events[0].raiser = Caller::Account([3; 32]);
     let id = chain.run(|store| register_extension(store, &other)).unwrap();
-    assert_ne!(id, chain.extension);
-    assert_eq!(chain.read::<Extension>(&chain.extension), extension());
+    assert_ne!(id, extension_id());
+    assert_eq!(chain.read::<Extension>(&extension_id()), extension());
     for (requesters, events) in [(0, 1), (1, 0), (17, 1), (1, 17)] {
         let event = extension().events[0];
         let extension = Extension { requesters: vec![REQUESTER; requesters], events: vec![event; events] };
@@ -124,7 +82,7 @@ fn an_extension_is_registered_once_and_never_changes() {
 
 #[test]
 fn a_request_fixes_its_policy() {
-    let mut chain = Chain::new(1000);
+    let mut chain = chain_with(1000);
     let now = chain.now;
     let sound = chain.sound(100);
     let id = chain.request(100).unwrap();
@@ -157,7 +115,7 @@ fn a_request_fixes_its_policy() {
 /// Any `t` colluders lose at least `m` times the value.
 #[test]
 fn reservations_cover_the_value() {
-    let chain = Chain::new(1000);
+    let chain = chain_with(1000);
     let config = chain.read::<Head>(&()).config;
     for value in (1..500).chain([u64::MAX.into()]) {
         let reserved = reservation(&config, value).unwrap() * config.params.t() as u128;
@@ -172,7 +130,7 @@ fn reservations_cover_the_value() {
 
 #[test]
 fn only_the_source_feeds_the_beacon_and_its_time_never_goes_back() {
-    let mut chain = Chain::new(1000);
+    let mut chain = chain_with(1000);
     let now = chain.now;
     assert_eq!(chain.run(|store| post_beacon(store, REQUESTER, now, &[1; 32], now)), Err(Error::Forbidden));
     assert_eq!(chain.beacon(1, now + 2 * HOUR + 1), Err(Error::Invalid));
@@ -185,7 +143,7 @@ fn only_the_source_feeds_the_beacon_and_its_time_never_goes_back() {
 
 #[test]
 fn the_beacon_must_be_the_first_made_after_the_request() {
-    let mut chain = Chain::new(1000);
+    let mut chain = chain_with(1000);
     chain.cohorts(8);
     let snapshot = chain.capacities();
     let id = chain.request(10).unwrap();
@@ -208,13 +166,13 @@ fn the_beacon_must_be_the_first_made_after_the_request() {
 /// Once the beacon is known, nothing anyone does to the other cohorts' capacity, or by waiting, changes the outcome.
 #[test]
 fn an_assignment_cannot_be_steered() {
-    let mut chain = Chain::new(1000);
+    let mut chain = chain_with(1000);
     chain.cohorts(8);
     let snapshot = chain.capacities();
     let id = chain.request(10).unwrap();
     chain.now += 5 * HOUR;
     chain.beacon(1, chain.now).unwrap();
-    let mut honest = Chain { records: chain.records.clone(), ..chain };
+    let mut honest = chain.clone();
     let expected = honest.assign(&id, 0, &snapshot).unwrap();
 
     // More cohorts, and other secrets taking room.
@@ -234,7 +192,7 @@ fn an_assignment_cannot_be_steered() {
 
 #[test]
 fn a_secret_without_room_waits_for_new_randomness() {
-    let mut chain = Chain::new(1000);
+    let mut chain = chain_with(1000);
     let empty = chain.capacities();
     let id = chain.request(7_333).unwrap();
     chain.now += 5 * HOUR;
@@ -259,7 +217,7 @@ fn a_secret_without_room_waits_for_new_randomness() {
 #[test]
 fn cohorts_are_drawn_by_capacity_and_never_overcommitted() {
     let rng = &mut ChaCha20Rng::seed_from_u64(1);
-    let mut chain = Chain::new(100_000);
+    let mut chain = chain_with(100_000);
     chain.cohorts(5);
     let mut reserved = BTreeMap::new();
     for round in 0..60 {
@@ -291,44 +249,33 @@ fn cohorts_are_drawn_by_capacity_and_never_overcommitted() {
 
 #[test]
 fn the_program_starts_once_with_a_sound_configuration() {
-    let mut chain = Chain::new(u128::MAX / MAX_COHORTS as u128);
+    let mut chain = chain_with(u128::MAX / MAX_COHORTS as u128);
     let config = chain.read::<Head>(&()).config;
     assert_eq!(chain.run(|store| initialize(store, config.clone())), Err(Error::Exists));
     let wrong = [
         Config { margin: 100, ..config.clone() },
         Config { seat_bond: 0, ..config.clone() },
         Config { quorum: 10, ..config.clone() },
-        Config { quorum: 17, ..config.clone() },
+        Config { quorum: 17, ready_quorum: 17, ..config.clone() },
+        Config { quorum: 14, ..config.clone() },
+        Config { ready_quorum: 12, ..config.clone() },
+        Config { ready_quorum: 17, ..config.clone() },
+        Config { fine: u128::MAX, ..config.clone() },
+        Config { fee: MILLION + 1, ..config.clone() },
+        Config { reward: 101, ..config.clone() },
+        Config { draw_time: config.unbonding_time, ..config.clone() },
+        Config { draw_time: config.beacon_margin - 1, ..config.clone() },
         Config { seat_bond: config.seat_bond + 1, ..config },
     ];
     for config in wrong {
-        let mut store = Store::new([(vec![0], None), (vec![3], None)]);
+        let mut store = Store::new([0, 3, 10, 11].map(|tag| (vec![tag], None)));
         assert_eq!(initialize(&mut store, config), Err(Error::Invalid));
     }
 }
 
 #[test]
-fn a_cohort_has_as_many_wardens_as_seats() {
-    let mut chain = Chain::new(1000);
-    let mut account = seats(16);
-    account[3].account = account[0].account;
-    let mut key = seats(16);
-    key[3].share_key = key[0].share_key;
-    for seats in [seats(15), seats(17), account, key] {
-        assert_eq!(chain.run(|store| open_cohort(store, &seats)), Err(Error::Invalid));
-    }
-}
-
-#[test]
-fn cohort_places_are_limited() {
-    let mut chain = Chain::new(1000);
-    chain.cohorts(MAX_COHORTS);
-    assert_eq!(chain.run(|store| open_cohort(store, &seats(16))), Err(Error::Full));
-}
-
-#[test]
 fn a_run_without_its_records_fails() {
-    let chain = Chain::new(1000);
+    let chain = chain_with(1000);
     let request = chain.sound(10);
     let mut store = Store::new([]);
     let error = request_secret(&mut store, REQUESTER, chain.now, &request).unwrap_err();
@@ -342,4 +289,71 @@ fn a_run_reads_what_it_wrote() {
     let full = Capacities(vec![Capacity { cohort: 1, free: 0 }]);
     store.put(&(), &full).unwrap();
     assert_eq!(store.get::<Capacities>(&()), Ok(full));
+}
+
+#[test]
+fn a_request_pays_by_its_value() {
+    let mut chain = Chain::new(Config { fee: 2_500, ..testing::config(16, 11) });
+    chain.run(|store| register_extension(store, &extension())).unwrap();
+    for (value, fee) in [(1, 1), (400, 1), (401, 2), (7_333, 19)] {
+        chain.request(value).unwrap();
+        assert_eq!(chain.paid, vec![Payment::In { from: PAYER, amount: fee }]);
+    }
+    assert_eq!(chain.read::<Head>(&()).kept, 23);
+    chain.cohorts(1);
+    let mut free = chain_with(1000);
+    free.request(1).unwrap();
+    assert!(free.paid.is_empty());
+}
+
+#[test]
+fn a_part_is_rounded_down_and_never_overflows() {
+    for (amount, percent, expected) in [(0, 50, 0), (99, 50, 49), (101, 99, 99), (250, 10, 25), (7, 0, 0)] {
+        assert_eq!(part(amount, percent), expected);
+    }
+    assert_eq!(part(u128::MAX, 100), u128::MAX);
+}
+
+/// A cohort that closes takes no more secrets, and the ones it never made go elsewhere.
+#[test]
+fn a_closed_cohort_gives_back_what_it_did_not_make() {
+    let mut chain = chain_with(1000);
+    chain.cohorts(1);
+    let snapshot = chain.capacities();
+    let ids = [chain.request(10).unwrap(), chain.request(20).unwrap()];
+    chain.now += 5 * HOUR;
+    let beacon = chain.beacon(1, chain.now).unwrap();
+    assert_eq!(chain.assign(&ids[0], beacon, &snapshot), Ok(Some(0)));
+    let reassign = |chain: &mut Chain, id: &SecretId| {
+        let now = chain.now;
+        chain.run(|store| reassign(store, now, id))
+    };
+    assert_eq!(reassign(&mut chain, &ids[0]), Err(Error::WrongState), "the cohort is open");
+    let mut cohort: Cohort = chain.read(&0);
+    (cohort.phase, cohort.busy) = (Phase::Closed, true);
+    chain.write(&0, &cohort);
+
+    let mut other = chain.clone();
+    other.write(&0, &Cohort { busy: false, ..cohort.clone() });
+    reassign(&mut other, &ids[0]).unwrap();
+    assert_eq!(other.capacities(), Capacities::default());
+
+    // Drawn, but closed since.
+    assert_eq!(chain.assign(&ids[1], beacon, &snapshot), Ok(None));
+    assert_eq!(chain.capacities(), Capacities::default());
+    assert_eq!(reassign(&mut chain, &ids[1]), Err(Error::WrongState), "it is with no cohort");
+    assert_eq!(reassign(&mut chain, &ids[0]), Err(Error::WrongState), "the last run may make it");
+    cohort.busy = false;
+    chain.write(&0, &cohort);
+    reassign(&mut chain, &ids[0]).unwrap();
+    let waiting = State::Pending { since: chain.now, capacities: Capacities::default().digest() };
+    assert!(ids.iter().all(|id| chain.read::<Secret>(id).state == waiting));
+
+    chain.cohorts(1);
+    let snapshot = chain.capacities();
+    assert_eq!(chain.assign(&ids[0], beacon, &Capacities::default()), Err(Error::WrongBeacon), "by a new beacon");
+    let id = chain.request(10).unwrap();
+    chain.now += 5 * HOUR;
+    let beacon = chain.beacon(2, chain.now).unwrap();
+    assert_eq!(chain.assign(&id, beacon, &snapshot), Ok(Some(1)));
 }

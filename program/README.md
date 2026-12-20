@@ -20,9 +20,6 @@ For LEZ v0.4.1. The rules are in [`wardens-core`](../module/rust-lib/core), whic
 cargo build --release -p wardens-methods     # needs the RISC Zero toolchain (rzup)
 ```
 
-The `devnet` feature adds an instruction that seats a cohort without a draw. **Never deploy it where anything is at
-stake.** It is there because the draw's instruction is not written yet.
-
 ## Run it on a local sequencer
 
 Build LEZ v0.4.1's sequencer with `--features standalone`, start it, and have a wallet with a funded account in
@@ -32,9 +29,10 @@ Build LEZ v0.4.1's sequencer with `--features standalone`, start it, and have a 
 cargo run --release -p wardens-smoke -- <funded account> [<seats> <threshold> <secrets>]
 ```
 
-It deploys the `devnet` build, seats a cohort, requests secrets and assigns them by a beacon. The cohort then generates
-them three times: with a wrong key in the anchor, which anyone can challenge; with a dealer that cheats one seat, which
-that seat challenges; and honestly, after which the secrets are active. It also sends four messages that the program
-must refuse. The default is 2 secrets at 3 of 5.
+It deploys the program and takes it through all it can do: wardens put up bonds and a cohort is drawn, with one warden
+that does not show up; the cohort makes a batch of secrets; one warden answers a summons and another loses its seat for
+not answering; a dealer cheats in the next batch, is shown to, and its cohort's secrets go to a new one; that one claims a
+wrong key and is shown to. At the end the escrow must hold what the records say. On the way it sends four messages that
+the program must refuse. The default is 2 secrets at 3 of 6.
 
 `cycles/` measures single checks without a sequencer. [docs/cycles.md](../docs/cycles.md) has the numbers.

@@ -5,12 +5,14 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use wardens_threshold::{Schnorr, Seat, SecretId};
 
 use crate::anchor::{self, Challenge};
-use crate::bond;
 use crate::hash::hash;
+use crate::pool::Proof;
 use crate::program::{self, Caller, Capacities, Config, Error, Extension, Head, Request};
 use crate::store::{self, Key, Payment, Store};
+use crate::summons::{self, Answer, SummonsId};
 use crate::tokens::Asset;
 use crate::transcript::Anchor;
+use crate::{bond, formation};
 
 /// How far a block's time may be past a message's `now`, in milliseconds. A program cannot read the time, so it makes the
 /// transaction valid only for blocks in `now..now + MAX_CLOCK_SKEW`.
@@ -44,6 +46,9 @@ pub enum Instruction {
         beacon: u64,
         snapshot: Capacities,
     },
+    Reassign {
+        secret: SecretId,
+    },
     StartRun {
         cohort: u64,
         secrets: Vec<SecretId>,
@@ -68,19 +73,45 @@ pub enum Instruction {
     },
     Register {
         key: [u8; 32],
-        proof: Schnorr,
+        possession: Schnorr,
         bond: u128,
+        proof: Proof,
     },
     AddBond {
         amount: u128,
+        proof: Proof,
     },
     Unbond {
         amount: u128,
+        proof: Proof,
     },
     CollectBond,
-    #[cfg(feature = "devnet")]
-    OpenCohort {
-        seats: Vec<anchor::Warden>,
+    Rejoin {
+        proof: Proof,
+    },
+    StartDraw,
+    PostDraw {
+        beacon: u64,
+        proofs: Vec<Proof>,
+    },
+    Ready {
+        cohort: u64,
+    },
+    Form {
+        proofs: Vec<Proof>,
+    },
+    Summon {
+        cohort: u64,
+        seat: Seat,
+        secrets: Vec<SecretId>,
+    },
+    Answer {
+        summons: SummonsId,
+        answer: Option<Answer>,
+    },
+    LoseSeat {
+        summons: SummonsId,
+        proof: Proof,
     },
 }
 
@@ -93,6 +124,8 @@ pub enum Outcome {
     /// The cohort a secret went to, if one had room.
     Assigned(Option<u64>),
     Guilty(Vec<Seat>),
+    /// Whether enough of the wardens drawn were here.
+    Formed(bool),
 }
 
 pub fn execute(store: &mut Store, caller: Caller, now: u64, instruction: &Instruction) -> Result<Outcome, Error> {
@@ -107,6 +140,7 @@ pub fn execute(store: &mut Store, caller: Caller, now: u64, instruction: &Instru
         Instruction::Assign { secret, beacon, snapshot } => {
             program::assign(store, now, secret, *beacon, snapshot).map(Outcome::Assigned)
         }
+        Instruction::Reassign { secret } => program::reassign(store, now, secret).map(done),
         Instruction::StartRun { cohort, secrets } => {
             anchor::start_run(store, caller, now, *cohort, secrets).map(Outcome::Number)
         }
@@ -114,16 +148,30 @@ pub fn execute(store: &mut Store, caller: Caller, now: u64, instruction: &Instru
             anchor::accept(store, caller, now, *cohort, *run, anchor).map(done)
         }
         Instruction::Challenge { cohort, run, challenge } => {
-            anchor::challenge(store, now, *cohort, *run, challenge).map(Outcome::Guilty)
+            anchor::challenge(store, caller, now, *cohort, *run, challenge).map(Outcome::Guilty)
         }
         Instruction::Expire { cohort, run } => anchor::expire(store, now, *cohort, *run).map(done),
         Instruction::Activate { cohort, run } => anchor::activate(store, now, *cohort, *run).map(done),
-        Instruction::Register { key, proof, bond } => bond::register(store, caller, *key, proof, *bond).map(done),
-        Instruction::AddBond { amount } => bond::add(store, caller, *amount).map(done),
-        Instruction::Unbond { amount } => bond::unbond(store, caller, now, *amount).map(done),
+        Instruction::Register { key, possession, bond, proof } => {
+            bond::register(store, caller, *key, possession, *bond, proof).map(done)
+        }
+        Instruction::AddBond { amount, proof } => bond::add(store, caller, *amount, proof).map(done),
+        Instruction::Unbond { amount, proof } => bond::unbond(store, caller, now, *amount, proof).map(done),
         Instruction::CollectBond => bond::collect(store, caller, now).map(done),
-        #[cfg(feature = "devnet")]
-        Instruction::OpenCohort { seats } => program::open_cohort(store, seats).map(Outcome::Number),
+        Instruction::Rejoin { proof } => bond::rejoin(store, caller, proof).map(done),
+        Instruction::StartDraw => formation::start_draw(store, now).map(done),
+        Instruction::PostDraw { beacon, proofs } => {
+            formation::post_draw(store, now, *beacon, proofs).map(Outcome::Number)
+        }
+        Instruction::Ready { cohort } => formation::ready(store, caller, now, *cohort).map(done),
+        Instruction::Form { proofs } => formation::form(store, now, proofs).map(Outcome::Formed),
+        Instruction::Summon { cohort, seat, secrets } => {
+            summons::summon(store, caller, now, *cohort, *seat, secrets).map(done)
+        }
+        Instruction::Answer { summons, answer } => {
+            summons::answer(store, caller, now, summons, answer.as_ref()).map(done)
+        }
+        Instruction::LoseSeat { summons, proof } => summons::lose_seat(store, now, summons, proof).map(done),
     }
 }
 
@@ -196,24 +244,10 @@ mod tests {
     use std::prelude::v1::*;
     use std::vec;
 
-    use wardens_threshold::Params;
-
     use super::*;
 
     fn config() -> Config {
-        Config {
-            program: [9; 32],
-            params: Params::new(3, 2).unwrap(),
-            margin: 150,
-            asset: crate::tokens::Asset::Native,
-            seat_bond: 1000,
-            beacon_source: Caller::Account([1; 32]),
-            beacon_margin: 0,
-            unbonding_time: 50,
-            quorum: 2,
-            run_time: 1,
-            challenge_time: 1,
-        }
+        Config { beacon_source: Caller::Account([1; 32]), ..crate::testing::config(3, 2) }
     }
 
     /// Sends a message as LEZ would, all or nothing.
@@ -235,13 +269,13 @@ mod tests {
     #[test]
     fn a_message_runs_on_the_records_there_are() {
         let mut records = BTreeMap::new();
-        let capacities = store::key::<Capacities>(&());
         let initialize = Instruction::Initialize(config());
-        assert_eq!(send(&mut records, &initialize, vec![]), Err(Error::NotLoaded(capacities.clone())));
-        send(&mut records, &initialize, vec![(capacities.clone(), None)]).unwrap();
+        assert_eq!(send(&mut records, &initialize, vec![]), Err(Error::NotLoaded(store::key::<Capacities>(&()))));
+        let claims: Vec<Claim> = [3, 10, 11].map(|tag| (vec![tag], None)).to_vec();
+        send(&mut records, &initialize, claims.clone()).unwrap();
         // A lie about a record is found by the record.
         let held = records.clone();
-        assert_eq!(send(&mut records, &initialize, vec![(capacities.clone(), None)]), Err(Error::Exists));
+        assert_eq!(send(&mut records, &initialize, claims), Err(Error::Exists));
 
         let post = Instruction::PostBeacon { entropy: [1; 32], made_at: 0 };
         let first = store::key::<program::Beacon>(&0);
@@ -262,7 +296,7 @@ mod tests {
     fn claims_come_once_and_not_for_the_root() {
         let records = BTreeMap::from([(
             root_key(),
-            borsh::to_vec(&Head { config: config(), beacons: 0, requests: 0, cohorts: 0 }).unwrap(),
+            borsh::to_vec(&Head { config: config(), beacons: 0, requests: 0, cohorts: 0, kept: 0 }).unwrap(),
         )]);
         let post = Instruction::PostBeacon { entropy: [1; 32], made_at: 0 };
         let claim = |key: Key| (key, None);

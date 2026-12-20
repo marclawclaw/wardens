@@ -3,7 +3,7 @@ use borsh::BorshDeserialize;
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use risc0_zkvm::guest::env;
 use wardens_core::anchor::{self, Challenge};
-use wardens_core::program::Error;
+use wardens_core::program::{Caller, Error};
 use wardens_core::store::Store;
 use wardens_threshold::derive::{Derivation, Part};
 use wardens_threshold::release::{Contribution, Release};
@@ -60,7 +60,7 @@ fn main() {
         let result = measure(r, &format!("challenge: {name}"), || {
             let challenge = Challenge::try_from_slice(challenge).unwrap();
             let mut store = Store::new(input.records.iter().cloned());
-            anchor::challenge(&mut store, 0, 0, 0, &challenge)
+            anchor::challenge(&mut store, Caller::Account([0; 32]), 0, 0, 0, &challenge)
         });
         // The transcript is sound, so each does all its work in vain.
         assert_eq!(result, Err(Error::Unfounded), "{name}");

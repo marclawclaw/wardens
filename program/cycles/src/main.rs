@@ -3,7 +3,8 @@ use curve25519_dalek::Scalar;
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
 use risc0_zkvm::{default_executor, ExecutorEnv};
-use wardens_core::anchor::{self, Challenge, Cohort, Run, Stage, Warden, MAX_BATCH};
+use wardens_core::anchor::{self, Challenge, Run, Stage, MAX_BATCH};
+use wardens_core::cohort::{Cohort, Phase, Standing, Warden};
 use wardens_core::program::{Caller, Config, Head};
 use wardens_core::store::{key, Key};
 use wardens_core::transcript::{Leaf, Transcript};
@@ -24,6 +25,15 @@ fn anchored(params: Params, rng: &mut ChaCha20Rng) -> (Vec<(Key, Option<Vec<u8>>
         margin: 150,
         asset: wardens_core::tokens::Asset::Native,
         seat_bond: 1,
+        capacity_target: 1,
+        draw_time: 0,
+        ready_time: 1,
+        ready_quorum: params.n() as u16,
+        fee: 0,
+        fine: 1,
+        reward: 50,
+        summons_fee: 1,
+        answer_time: 1,
         beacon_source: Caller::Account([2; 32]),
         beacon_margin: 0,
         unbonding_time: 1,
@@ -35,6 +45,8 @@ fn anchored(params: Params, rng: &mut ChaCha20Rng) -> (Vec<(Key, Option<Vec<u8>>
     let warden = |(seat, key): (u16, &EncryptionSecret)| Warden {
         account: [seat as u8; 32],
         share_key: *key.public().as_bytes(),
+        bond: 1,
+        standing: Standing::Seated,
     };
     let seats = params.seats().zip(&keys).map(warden).collect();
     let secrets: Vec<_> = (0..MAX_BATCH).map(|i| [i as u8; 32]).collect();
@@ -45,9 +57,12 @@ fn anchored(params: Params, rng: &mut ChaCha20Rng) -> (Vec<(Key, Option<Vec<u8>>
     let transcript = Transcript::new(params, MAX_BATCH, &qualified).unwrap();
 
     let stage = Stage::Anchored { since: 0, anchor: transcript.anchor(), accepted: params.seats().collect() };
+    let (pool, phase) = (pool::Node::empty(), Phase::Open);
+    let cohort = Cohort { seats, pool, beacon: 0, phase, held: 0, runs: 1, busy: true };
+    let head = Head { config, beacons: 0, requests: 0, cohorts: 1, kept: 0 };
     let records = vec![
-        (key::<Head>(&()), Some(borsh::to_vec(&Head { config, beacons: 0, requests: 0, cohorts: 1 }).unwrap())),
-        (key::<Cohort>(&0), Some(borsh::to_vec(&Cohort { seats, runs: 1, busy: true }).unwrap())),
+        (key::<Head>(&()), Some(borsh::to_vec(&head).unwrap())),
+        (key::<Cohort>(&0), Some(borsh::to_vec(&cohort).unwrap())),
         (key::<Run>(&(0, 0)), Some(borsh::to_vec(&Run { secrets, stage }).unwrap())),
     ];
 

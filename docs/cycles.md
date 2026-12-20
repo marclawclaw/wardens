@@ -16,20 +16,20 @@ executor, with RISC Zero's accelerated field arithmetic and SHA-256. `cargo run 
 | Check a derived part | 1,575,168 | 1,568,004 |
 | Combine `t` derived parts, checks included | 29,613,641 | 59,911,190 |
 | Interpolate `P` from `t` public shares | 12,747,638 | 26,078,759 |
-| Check a cohort's draw from a pool of up to 65,536 wardens, decoding included | 965,770 | 1,949,514 |
+| Check a cohort's draw from a pool of up to 65,536 wardens, decoding included | 969,055 | 1,956,168 |
 
 Challenges to the anchor of a full batch of 64 secrets, reading the records included:
 
 | What is wrong | 11 of 16 | 22 of 32 | Message, 22 of 32 |
 | --- | ---: | ---: | ---: |
-| A leaf is malformed | 146,711 | 200,907 | 2.2 KB |
-| A point is outside the subgroup | 1,171,422 | 1,225,618 | 2.2 KB |
-| An ephemeral key is not proven | 902,507 | 912,007 | 0.5 KB |
-| A constant term is not proven | 939,735 | 999,076 | 2.2 KB |
-| A sum over the dealers | 2,242,041 | 5,631,216 | 71 KB |
-| `P` is not the sum | 111,127 | 133,762 | 1.1 KB |
-| A public share | 927,753 | 1,717,842 | 1.5 KB |
-| An encrypted share | 4,005,559 | 4,845,812 | 2.8 KB |
+| A leaf is malformed | 152,755 | 209,219 | 2.2 KB |
+| A point is outside the subgroup | 1,177,470 | 1,233,934 | 2.2 KB |
+| An ephemeral key is not proven | 908,551 | 920,319 | 0.5 KB |
+| A constant term is not proven | 945,779 | 1,007,388 | 2.2 KB |
+| A sum over the dealers | 2,248,053 | 5,639,464 | 71 KB |
+| `P` is not the sum | 117,171 | 142,074 | 1.1 KB |
+| A public share | 933,795 | 1,726,152 | 1.5 KB |
+| An encrypted share | 4,011,611 | 4,854,132 | 2.8 KB |
 
 ## Whole transactions
 
