@@ -30,8 +30,7 @@ use wardens_core::cohort::{Cohort, Phase, Standing};
 use wardens_core::message::{Instruction, Message, Outcome};
 use wardens_core::pool::{self, Pool, Proof};
 use wardens_core::program::{
-    Action, Beacon, Caller, Capacities, Config, Error, EventType, Extension, Head, Request, Secret, State,
-    MAX_CLOCK_SKEW,
+    Action, Beacon, Caller, Config, Error, EventType, Extension, Head, Request, Secret, State, MAX_CLOCK_SKEW,
 };
 use wardens_core::store;
 use wardens_core::summons::{self, Answer, Summons, SummonsId, MAX_ASKED};
@@ -264,7 +263,7 @@ impl Smoke {
         let here = n - usize::from(absent);
         let drawn: Vec<_> = self.seats[..here].iter().map(|(account, _)| *account).collect();
         for warden in drawn {
-            self.client.send("say ready", warden, Instruction::Ready { cohort: number }).await?;
+            self.client.send("say ready", warden, Instruction::Ready { cohort: number, chat: [7; 32] }).await?;
         }
         if absent {
             let Phase::Gathering { since } = cohort.phase else { bail!("{cohort:?}") };
@@ -309,11 +308,9 @@ impl Smoke {
     }
 
     async fn assign(&mut self) -> Result<()> {
-        // The capacities have not changed since the requests, so all share a snapshot.
-        let snapshot: Capacities = self.client.read(&()).await?;
         let beacon = self.beacon().await?;
         for secret in self.secrets.clone() {
-            let assign = Instruction::Assign { secret, beacon, snapshot: snapshot.clone() };
+            let assign = Instruction::Assign { secret, beacon };
             let outcome = self.client.send("assign a secret", self.payer, assign).await?;
             ensure!(outcome == Outcome::Assigned(Some(self.cohort)), "not assigned: {outcome:?}");
         }
@@ -408,10 +405,9 @@ impl Smoke {
         }
         self.form(false).await?;
         // They wait for a cohort that was there when they were taken back, and there was none.
-        let none = Capacities::default();
         let beacon = self.beacons - 1;
         for secret in self.secrets.clone() {
-            let assign = Instruction::Assign { secret, beacon, snapshot: none.clone() };
+            let assign = Instruction::Assign { secret, beacon };
             let outcome = self.client.send("find no cohort", self.payer, assign).await?;
             ensure!(outcome == Outcome::Assigned(None), "{outcome:?}");
         }

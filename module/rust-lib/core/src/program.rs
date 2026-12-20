@@ -50,8 +50,6 @@ pub enum Error {
     WrongState,
     /// Not the first beacon value that came into being after the request.
     WrongBeacon,
-    /// Not the capacities recorded with the request.
-    WrongSnapshot,
     /// Not the draw that the pool and the beacon give.
     WrongDraw,
     /// The proof is not for the warden's place in the pool as it is now.
@@ -172,6 +170,8 @@ pub struct Head {
     pub kept: u128,
     /// A secret found no cohort with room since the last one formed.
     pub short: bool,
+    /// Slots of the pool that ever had a warden, the first ones. [`crate::bond::SlotOwner`] says whose they are.
+    pub slots: u32,
 }
 
 impl Head {
@@ -250,9 +250,32 @@ impl Record for Capacities {
 }
 
 impl Capacities {
-    fn digest(&self) -> [u8; 32] {
-        hash("capacities", &[&borsh::to_vec(self).expect("writing to memory")])
+    /// Keeps these capacities for an assignment to go by, under their digest.
+    fn keep(&self, store: &mut Store) -> Result<[u8; 32], Error> {
+        let digest = hash("capacities", &[&borsh::to_vec(self).expect("writing to memory")]);
+        if store.find::<Snapshot>(&digest)?.is_none() {
+            store.put(&digest, &Snapshot(self.clone()))?;
+        }
+        Ok(digest)
     }
+}
+
+/// The capacities as they were when a secret began to wait, by their digest.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Snapshot(pub Capacities);
+
+impl Record for Snapshot {
+    const TAG: u8 = 16;
+    type Id = [u8; 32];
+}
+
+/// The secret that a request was for, by the request's number, so that wardens find it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Requested(pub SecretId);
+
+impl Record for Requested {
+    const TAG: u8 = 15;
+    type Id = u64;
 }
 
 /// What a requester asks for.
@@ -292,7 +315,7 @@ impl Record for Secret {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum State {
-    /// Waiting for a beacon value. `capacities` is the digest of [`Capacities`] at `since`, which the assignment goes by.
+    /// Waiting for a beacon value. `capacities` names the [`Snapshot`] of `since`, which the assignment goes by.
     Pending { since: u64, capacities: [u8; 32] },
     /// Reserved at a cohort `since` then, which has yet to generate it. `run` is the last that tried.
     Assigned { cohort: u64, since: u64, run: Option<u64> },
@@ -305,7 +328,7 @@ pub fn initialize(store: &mut Store, config: Config) -> Result<(), Error> {
     if !config.sound() {
         return Err(Error::Invalid);
     }
-    store.create(&(), &Head { config, beacons: 0, requests: 0, cohorts: 0, kept: 0, short: false })?;
+    store.create(&(), &Head { config, beacons: 0, requests: 0, cohorts: 0, kept: 0, short: false, slots: 0 })?;
     store.create(&(), &Capacities::default())?;
     store.create(&(), &PoolRoot(Node::empty()))?;
     store.create(&(), &Formation::None)
@@ -389,11 +412,12 @@ pub fn request_secret(store: &mut Store, caller: Caller, now: u64, request: &Req
     }
     let contents = borsh::to_vec(&(caller, request)).expect("writing to memory");
     let id = hash("secret", &[&head.config.program, &head.requests.to_le_bytes(), &contents]);
+    store.create(&head.requests, &Requested(id))?;
     head.requests += 1;
     let fee = request.value.checked_mul(head.config.fee.into()).ok_or(Error::TooMuch)?.div_ceil(MILLION.into());
     head.keep(fee);
     store.pay(Payment::In { from: request.payer, amount: fee });
-    let capacities = store.get::<Capacities>(&())?.digest();
+    let capacities = store.get::<Capacities>(&())?.keep(store)?;
     let secret = Secret {
         requester: caller,
         extension: request.extension,
@@ -413,32 +437,22 @@ pub fn request_secret(store: &mut Store, caller: Caller, now: u64, request: &Req
 /// on who posts it or when:
 ///
 /// * The randomness is the first beacon value whose entropy cannot have existed at the request.
-/// * The odds go by the capacities at the time of the request, in `snapshot`. The present ones could be moved once the
-///   beacon is known.
+/// * The odds go by the capacities at the time of the request. The present ones could be moved once the beacon is known.
 ///
 /// A cohort drawn that has filled up or closed since is left out and the draw goes on. Whoever wants to force that pays the
 /// fee for as much capacity, or loses enough seats to close the cohort. If no cohort has room, the secret waits as if
 /// requested now, and the result is `None`.
-pub fn assign(
-    store: &mut Store,
-    now: u64,
-    id: &SecretId,
-    beacon: u64,
-    snapshot: &Capacities,
-) -> Result<Option<u64>, Error> {
+pub fn assign(store: &mut Store, now: u64, id: &SecretId, beacon: u64) -> Result<Option<u64>, Error> {
     let mut head: Head = store.get(&())?;
     let mut secret: Secret = store.get(id)?;
     let State::Pending { since, capacities } = secret.state else {
         return Err(Error::WrongState);
     };
-    if snapshot.digest() != capacities {
-        return Err(Error::WrongSnapshot);
-    }
     let randomness = first_beacon_after(store, &head.config, beacon, since)?;
 
     let seed = hash("assign", &[id, &randomness.value]);
     let mut current: Capacities = store.get(&())?;
-    let mut candidates = snapshot.0.clone();
+    let mut candidates = store.get::<Snapshot>(&capacities)?.0 .0;
     for k in 0.. {
         let total: u128 = candidates.iter().map(|candidate| candidate.free).sum();
         if total == 0 {
@@ -472,7 +486,7 @@ pub fn assign(
     head.short = true;
     store.put(&(), &head)?;
     store.put(&(), &current)?;
-    secret.state = State::Pending { since: now, capacities: current.digest() };
+    secret.state = State::Pending { since: now, capacities: current.keep(store)? };
     store.put(id, &secret)?;
     Ok(None)
 }
@@ -511,7 +525,7 @@ pub fn reassign(store: &mut Store, now: u64, id: &SecretId) -> Result<(), Error>
         store.put(&(), &capacities)?;
         capacities
     };
-    secret.state = State::Pending { since: now, capacities: capacities.digest() };
+    secret.state = State::Pending { since: now, capacities: capacities.keep(store)? };
     store.put(id, &secret)
 }
 

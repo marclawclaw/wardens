@@ -6,7 +6,7 @@ use lee_core::{
     account::{AccountId, Actor},
     program::{PdaSeed, ReceiveInput, Response, SyncMessage},
 };
-use wardens_core::message::{root_key, run_record, run_root, seed, Effects, Instruction, Message};
+use wardens_core::message::{root_key, run_list, run_record, run_root, seed, Effects, Instruction, Message};
 use wardens_core::program::{Caller, MAX_CLOCK_SKEW};
 use wardens_core::store::Key;
 use wardens_core::tokens::{plan, Authority};
@@ -27,12 +27,12 @@ fn handle_message(input: &ReceiveInput, message: Message) -> Response {
             if let Instruction::Initialize(config) = &instruction {
                 assert_eq!(config.program, *program.value(), "wardens: another program's configuration");
             }
-            let Effects { head, applies, payments, asset } =
+            let Effects { head, records, payments, asset } =
                 run_root(&input.pre_state, caller, now, &instruction, claims)
                     .unwrap_or_else(|error| panic!("wardens: {error:?}"));
             let mut response = head.map_or_else(Response::keep_state, Response::set_state);
-            for message in applies {
-                let Message::Apply { key, .. } = &message else { unreachable!() };
+            for message in records {
+                let key = message.record().expect("the root writes to records alone");
                 let to = SyncMessage::new(record(program, key), &message);
                 response = response.send(to.with_pda_seeds(vec![PdaSeed::new(seed(key))]));
             }
@@ -56,14 +56,26 @@ fn handle_message(input: &ReceiveInput, message: Message) -> Response {
             response.try_timestamp_window(now..now.saturating_add(MAX_CLOCK_SKEW)).expect("wardens: time window")
         }
         Message::Apply { key, expect, write } => {
-            assert_eq!(input.from, Some(root), "wardens: records answer to the root alone");
-            assert!(input.is_authorized(), "wardens: the root names the record's seed");
-            assert_eq!(input.receiver, record(program, &key), "wardens: another record");
+            check_root(input, &key);
             let write = run_record(&input.pre_state, expect, write);
             let write = write.unwrap_or_else(|| panic!("wardens: record {key:02x?} does not hold what was claimed"));
             write.map_or_else(Response::keep_state, Response::set_state)
         }
+        Message::List(change) => {
+            check_root(input, &change.key);
+            let write = run_list(&input.pre_state, &change);
+            let write = write.unwrap_or_else(|| panic!("wardens: list {:02x?} takes no more", change.key));
+            write.map_or_else(Response::keep_state, Response::set_state)
+        }
     }
+}
+
+/// That this is the actor of the record `key`, and the root sent the message.
+fn check_root(input: &ReceiveInput, key: &Key) {
+    let program = input.receiver.program_account_id;
+    assert_eq!(input.from, Some(record(program, &root_key())), "wardens: records answer to the root alone");
+    assert!(input.is_authorized(), "wardens: the root names the record's seed");
+    assert_eq!(input.receiver, record(program, key), "wardens: another record");
 }
 
 fn check_caller(input: &ReceiveInput, caller: Caller) {

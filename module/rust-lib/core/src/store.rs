@@ -35,11 +35,29 @@ pub enum Payment {
     Out { to: AccountId, amount: u128 },
 }
 
+/// A list that a record holds, to which accounts are added, and from which they are taken, without anyone saying what it
+/// held. So a message that does that does not fail because of another that did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct List(pub Vec<AccountId>);
+
+/// The most that fit in a list.
+pub const MAX_LISTED: usize = 2048;
+
+/// A change to a [`List`].
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Change {
+    pub key: Key,
+    pub account: AccountId,
+    /// Adds the account, or else takes it out. If that is so already, nothing happens.
+    pub add: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Store {
     loaded: BTreeMap<Key, Option<Vec<u8>>>,
     written: BTreeMap<Key, Vec<u8>>,
     payments: Vec<Payment>,
+    changes: Vec<Change>,
 }
 
 impl Store {
@@ -84,6 +102,15 @@ impl Store {
         if amount > 0 {
             self.payments.push(payment);
         }
+    }
+
+    /// Adds an account to a list, or takes it out.
+    pub fn list(&mut self, key: Key, account: AccountId, add: bool) {
+        self.changes.push(Change { key, account, add });
+    }
+
+    pub fn changes(&self) -> &[Change] {
+        &self.changes
     }
 
     pub fn payments(&self) -> &[Payment] {

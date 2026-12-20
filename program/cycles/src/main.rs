@@ -66,7 +66,7 @@ fn anchored(params: Params, rng: &mut ChaCha20Rng) -> (Vec<(Key, Option<Vec<u8>>
     let stage = Stage::Anchored { since: 0, anchor: transcript.anchor(), accepted: params.seats().collect() };
     let (pool, phase) = (pool::Node::empty(), Phase::Open);
     let cohort = Cohort { seats, pool, beacon: 0, phase, held: 0, runs: 1, busy: true, made: 0 };
-    let head = Head { config, beacons: 0, requests: 0, cohorts: 1, kept: 0, short: false };
+    let head = Head { config, beacons: 0, requests: 0, cohorts: 1, kept: 0, short: false, slots: 0 };
     let records = vec![
         (key::<Head>(&()), Some(borsh::to_vec(&head).unwrap())),
         (key::<Cohort>(&0), Some(borsh::to_vec(&cohort).unwrap())),

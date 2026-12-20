@@ -51,7 +51,7 @@ impl Chain {
 
     fn ready(&mut self, cohort: u64, seat: u16) -> Result<(), Error> {
         let (now, caller) = (self.now, Caller::Account(self.warden(cohort, seat)));
-        self.run(|store| ready(store, caller, now, cohort))
+        self.run(|store| ready(store, caller, now, cohort, [seat as u8; 32]))
     }
 
     fn form_proofs(&self, cohort: u64) -> Vec<Proof> {
@@ -94,10 +94,10 @@ fn drawn_wardens_form_a_cohort() {
     assert_eq!(chain.ready(cohort, 1), Err(Error::Exists));
     let outside = (1..=WARDENS).map(account).find(|id| record.seats.iter().all(|seat| seat.account != *id)).unwrap();
     let now = chain.now;
-    let result = chain.run(|store| super::ready(store, Caller::Account(outside), now, cohort));
+    let result = chain.run(|store| super::ready(store, Caller::Account(outside), now, cohort, [0; 32]));
     assert_eq!(result, Err(Error::Forbidden));
     let named = Caller::Program(chain.warden(cohort, 5));
-    assert_eq!(chain.run(|store| super::ready(store, named, now, cohort)), Err(Error::Forbidden));
+    assert_eq!(chain.run(|store| super::ready(store, named, now, cohort, [0; 32])), Err(Error::Forbidden));
     chain.ready(cohort, 5).unwrap();
     chain.now += 1;
     assert_eq!(chain.form(cohort), Ok(true));

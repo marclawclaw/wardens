@@ -2,6 +2,8 @@
 //!
 //! A registered warden is in the pool while its bond is enough for a seat, so every change to a bond changes the pool in
 //! the same step. Seats take their bond with them: what a [`Registration`] holds is only what no seat has.
+use alloc::vec::Vec;
+
 use borsh::{BorshDeserialize, BorshSerialize};
 use wardens_threshold::{share_key, Point, Schnorr};
 
@@ -50,6 +52,15 @@ pub struct KeyOwner(pub AccountId);
 impl Record for KeyOwner {
     const TAG: u8 = 9;
     type Id = [u8; 32];
+}
+
+/// The last warden to take a slot of the pool. It is still there if its [`Registration::place`] says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct SlotOwner(pub AccountId);
+
+impl Record for SlotOwner {
+    const TAG: u8 = 14;
+    type Id = u16;
 }
 
 /// The root of the pool as it is now.
@@ -104,21 +115,28 @@ impl Registration {
     }
 }
 
-/// Makes the pool hold what `registration` has at stake. `proof` is for the warden's slot or, if it has none, an empty one
-/// of its choice. Where the stake is the same, the proof is not looked at.
+/// Makes the pool hold what `registration` has at stake. `proof` is for the warden's slot or, if it has none, for one
+/// that is empty, up to the first that never had a warden. Where the stake is the same, the proof is not looked at. The
+/// caller stores `head`.
 pub(crate) fn place(
     store: &mut Store,
-    config: &Config,
+    head: &mut Head,
     account: &AccountId,
     registration: &mut Registration,
     proof: &Proof,
 ) -> Result<(), Error> {
-    let stake = registration.stake(config);
+    let stake = registration.stake(&head.config);
     if registration.place.map_or(0, |place| place.stake) == stake {
         return Ok(());
     }
-    if registration.place.map_or(proof.leaf.is_some(), |place| place.slot != proof.slot) {
-        return Err(Error::WrongPlace);
+    match registration.place {
+        Some(place) if place.slot == proof.slot => {}
+        // Wardens read the slots one after another to know the pool, so there are no gaps.
+        None if proof.leaf.is_none() && u32::from(proof.slot) <= head.slots => {
+            head.slots = head.slots.max(u32::from(proof.slot) + 1);
+            store.put(&proof.slot, &SlotOwner(*account))?;
+        }
+        _ => return Err(Error::WrongPlace),
     }
     let root = store.get::<PoolRoot>(&())?.0;
     let leaf = (stake > 0).then_some(Leaf { warden: *account, stake });
@@ -139,8 +157,9 @@ pub fn register(
     proof: &Proof,
 ) -> Result<(), Error> {
     let account = caller.account()?;
-    let config = store.get::<Head>(&())?.config;
-    check_unfrozen(store, &config, now)?;
+    let mut head: Head = store.get(&())?;
+    let config = &head.config;
+    check_unfrozen(store, config, now)?;
     if bond < config.least_stake() {
         return Err(Error::Bond);
     }
@@ -152,7 +171,8 @@ pub fn register(
     if store.find::<Registration>(&account)?.is_some() {
         return Err(Error::Exists);
     }
-    place(store, &config, &account, &mut registration, proof)?;
+    place(store, &mut head, &account, &mut registration, proof)?;
+    store.put(&(), &head)?;
     store.create(&account, &registration)?;
     // It stays after the warden leaves: shares encrypted to the key may still be around.
     store.create(key.as_bytes(), &KeyOwner(account))?;
@@ -169,11 +189,12 @@ fn update<T>(
     change: impl FnOnce(&Config, &mut Registration) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let account = caller.account()?;
-    let config = store.get::<Head>(&())?.config;
-    check_unfrozen(store, &config, now)?;
+    let mut head: Head = store.get(&())?;
+    check_unfrozen(store, &head.config, now)?;
     let mut registration: Registration = store.get(&account)?;
-    let result = change(&config, &mut registration)?;
-    place(store, &config, &account, &mut registration, proof)?;
+    let result = change(&head.config, &mut registration)?;
+    place(store, &mut head, &account, &mut registration, proof)?;
+    store.put(&(), &head)?;
     store.put(&account, &registration)?;
     Ok(result)
 }
@@ -232,6 +253,18 @@ pub fn collect(store: &mut Store, caller: Caller, now: u64) -> Result<(), Error>
     store.put(&account, &registration)?;
     store.pay(Payment::Out { to: account, amount });
     Ok(())
+}
+
+/// For clients: the pool as the records have it.
+pub fn pool(store: &Store) -> Result<Pool, Error> {
+    let mut slots = Vec::new();
+    for slot in 0..store.get::<Head>(&())?.slots {
+        let slot = slot as u16;
+        let SlotOwner(warden) = store.get(&slot)?;
+        let place = store.get::<Registration>(&warden)?.place.filter(|place| place.slot == slot);
+        slots.push(place.map(|place| Leaf { warden, stake: place.stake }));
+    }
+    Ok(Pool::new(slots))
 }
 
 #[cfg(test)]
