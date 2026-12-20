@@ -14,7 +14,7 @@ value.**
 | Part | Where | State |
 | --- | --- | --- |
 | Threshold engine | [`module/rust-lib/threshold`](module/rust-lib/threshold) | DKG, release, derivation, handover, repair, refresh, reshare |
-| Program rules | [`module/rust-lib/core`](module/rust-lib/core) | Started: the stake pool, the cohort draw, extensions, the beacon, secret requests and their assignment |
+| Program rules | [`module/rust-lib/core`](module/rust-lib/core) | Started: the stake pool, the cohort draw, extensions, the beacon, secret requests and their assignment, DKG anchors and fraud proofs |
 | `wardens` LEZ program | `program/` | To do |
 | `wardens_module`, the Logos Core module | `module/` | To do |
 | `wardens_ui`, the Basecamp app | `ui/` | To do |

@@ -498,6 +498,7 @@ name = "wardens-core"
 version = "0.1.0"
 dependencies = [
  "borsh",
+ "curve25519-dalek",
  "rand",
  "rand_chacha",
  "sha2",

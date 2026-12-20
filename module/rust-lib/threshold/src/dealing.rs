@@ -115,6 +115,11 @@ impl Qualified {
         self.deals.iter().map(|deal| deal.dealer).collect()
     }
 
+    /// Their deals, in the same order.
+    pub fn deals(&self) -> &[Deal] {
+        &self.deals
+    }
+
     pub(crate) fn require(self, needed: usize) -> Result<Self, Error> {
         if self.deals.len() < needed {
             return Err(Error::NotEnough { needed, have: self.deals.len(), faults: self.faults });

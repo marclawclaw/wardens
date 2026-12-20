@@ -122,6 +122,25 @@ proportion to the value they declare**, which the program does not ask for yet.
 says how much the cohort can take, and a warden's other cohorts cannot use it up. The room is taken at the assignment,
 not at the activation, so that a cohort is never assigned more than it can cover.
 
+### A DKG's transcript carries sums that nobody needs but a challenger
+
+Checking a seat's public share from the dealers' commitments takes all `q·t` of them, about 700 points for 22 of 32,
+which no transaction can decode. The transcript also holds, for each secret, the sums of the dealers' commitments. Then
+either a sum is wrong, which `q` points show, or the public share does not follow from the sums, which `t` points show.
+
+### Who accepts an anchor answers for it
+
+The program checks nothing about an anchor when it is posted. Everything a warden can check in a transcript has a
+challenge, and `find_fault` makes the same checks, so a warden that runs it before accepting is never at fault. If a
+challenge holds, every warden that accepted is. A wrong encrypted share is the exception: only the seat it is for can
+see it, so the dealer alone is at fault.
+
+An anchor needs `quorum` acceptances, at least `t`, so that an honest warden is among them and has the transcript to
+hand out. Each seat may put forward its own anchor, so a bad one does not block a good one.
+
+After a failed run the secrets stay with their cohort, which starts another run. **Nothing is slashed yet**: the program
+records the seats at fault.
+
 ### An extension's id is its hash
 
 Nobody can change an extension that secrets depend on, or register another's id first.

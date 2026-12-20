@@ -2,6 +2,9 @@
 use borsh::BorshDeserialize;
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use risc0_zkvm::guest::env;
+use wardens_core::anchor::{self, Challenge};
+use wardens_core::program::Error;
+use wardens_core::store::Store;
 use wardens_threshold::derive::{Derivation, Part};
 use wardens_threshold::release::{Contribution, Release};
 use wardens_threshold::{interpolate_public, Opening, Operation, Point, PublicKeyPackage, Verdict};
@@ -53,5 +56,14 @@ fn main() {
         wardens_core::draw::verify(&input.pool, &BEACON, input.seats.into(), &proofs).unwrap()
     });
     assert_eq!(wardens.len(), usize::from(input.seats));
+    for (name, challenge) in &input.challenges {
+        let result = measure(r, &format!("challenge: {name}"), || {
+            let challenge = Challenge::try_from_slice(challenge).unwrap();
+            let mut store = Store::new(input.records.iter().cloned());
+            anchor::challenge(&mut store, 0, 0, 0, &challenge)
+        });
+        // The transcript is sound, so each does all its work in vain.
+        assert_eq!(result, Err(Error::Unfounded), "{name}");
+    }
     env::commit(&report);
 }

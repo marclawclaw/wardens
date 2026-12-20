@@ -23,6 +23,7 @@ mod channel;
 mod dealing;
 pub mod derive;
 pub mod dkg;
+pub mod evidence;
 mod group;
 mod hash;
 mod proof;
