@@ -11,9 +11,9 @@ use wardens_threshold::EncryptionSecret;
 use super::*;
 use crate::store::dry_run;
 
-const SOURCE: AccountId = [1; 32];
-const REQUESTER: AccountId = [2; 32];
-const RAISER: AccountId = [3; 32];
+const SOURCE: Caller = Caller::Program([1; 32]);
+const REQUESTER: Caller = Caller::Program([2; 32]);
+const RAISER: Caller = Caller::Program([3; 32]);
 const HOUR: u64 = 3_600_000;
 
 /// The program as LEZ runs it: each instruction sees only the records a dry run found it needs.
@@ -109,7 +109,7 @@ fn an_extension_is_registered_once_and_never_changes() {
     let mut chain = Chain::new(1000);
     assert_eq!(chain.run(|store| register_extension(store, &extension())), Err(Error::Exists));
     let mut other = extension();
-    other.events[0].raiser = [4; 32];
+    other.events[0].raiser = Caller::Account([3; 32]);
     let id = chain.run(|store| register_extension(store, &other)).unwrap();
     assert_ne!(id, chain.extension);
     assert_eq!(chain.read::<Extension>(&chain.extension), extension());
@@ -132,6 +132,9 @@ fn a_request_fixes_its_policy() {
     assert_ne!(chain.request(100).unwrap(), id);
 
     assert_eq!(chain.run(|store| request_secret(store, RAISER, now, &sound)), Err(Error::Forbidden));
+    // Signed by the program's account, which is not the program.
+    let signed = Caller::Account([2; 32]);
+    assert_eq!(chain.run(|store| request_secret(store, signed, now, &sound)), Err(Error::Forbidden));
     let wrong = [
         Request { events: vec![], ..sound.clone() },
         Request { events: vec![3], ..sound.clone() },

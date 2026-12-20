@@ -40,7 +40,7 @@ impl World {
             params: Params::new(N, T).unwrap(),
             margin: 150,
             seat_bond: 1000,
-            beacon_source: [1; 32],
+            beacon_source: Caller::Program([1; 32]),
             beacon_margin: 0,
             quorum: QUORUM,
             run_time: RUN_TIME,
@@ -82,12 +82,12 @@ impl World {
     }
 
     fn start(&mut self, seat: Seat, now: u64, secrets: &[SecretId]) -> Result<u64, Error> {
-        let caller = [seat as u8; 32];
+        let caller = Caller::Account([seat as u8; 32]);
         self.run(|store| start_run(store, caller, now, 0, secrets))
     }
 
     fn accept(&mut self, seat: Seat, run: u64, anchor: &Anchor) -> Result<(), Error> {
-        self.run(|store| accept(store, [seat as u8; 32], START, 0, run, anchor))
+        self.run(|store| accept(store, Caller::Account([seat as u8; 32]), START, 0, run, anchor))
     }
 
     /// Starts a run and has a quorum accept the anchor.
@@ -131,7 +131,7 @@ impl World {
 
 fn secret(state: State) -> Secret {
     Secret {
-        requester: [0; 32],
+        requester: Caller::Program([0; 32]),
         extension: [0; 32],
         events: vec![0],
         recipient: [0; 32],
@@ -182,6 +182,8 @@ fn only_seated_wardens_run_one_batch_at_a_time() {
     let mut world = World::new(3);
     let secrets = world.secrets.clone();
     assert_eq!(world.start(6, START, &secrets), Err(Error::Forbidden));
+    let program = Caller::Program([1; 32]);
+    assert_eq!(world.run(|store| start_run(store, program, START, 0, &secrets)), Err(Error::Forbidden));
     for wrong in [vec![], vec![[1; 32], [1; 32]]] {
         assert_eq!(world.start(1, START, &wrong), Err(Error::Invalid));
     }

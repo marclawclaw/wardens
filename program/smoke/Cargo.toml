@@ -1,0 +1,24 @@
+[package]
+name = "wardens-smoke"
+description = "Deploys the wardens program to a LEZ v0.4.1 sequencer and has a cohort generate secrets"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+wardens-methods = { path = "../methods", features = ["devnet"] }
+wardens-core = { path = "../../module/rust-lib/core", features = ["devnet"] }
+wardens-threshold = { path = "../../module/rust-lib/threshold" }
+lee = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
+lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["host"] }
+common = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
+wallet = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
+sequencer_service_rpc = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["client"] }
+program_loader_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
+risc0-binfmt = "3.0.6"
+curve25519-dalek = "4.1.3"
+borsh = "1.5"
+rand = "0.8"
+anyhow = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

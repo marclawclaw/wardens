@@ -15,7 +15,7 @@ use crate::AccountId;
 
 /// Cohorts that can hold secrets at a time. Their capacities are one record, which every assignment reads.
 pub const MAX_COHORTS: usize = 256;
-/// Programs an extension lets request secrets, and event types it declares.
+/// Callers an extension lets request secrets, and event types it declares.
 pub const MAX_DECLARED: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +44,26 @@ pub enum Error {
     Unfounded,
 }
 
+/// Who calls an instruction. A program's id is an account like any other, and whoever deployed it may hold that account's
+/// key, so a signature by it is not a call from the program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum Caller {
+    /// An account that signed the transaction.
+    Account(AccountId),
+    /// A LEZ program that sent the message.
+    Program(AccountId),
+}
+
+impl Caller {
+    /// The account that signed. For what only people do.
+    pub(crate) fn account(self) -> Result<AccountId, Error> {
+        match self {
+            Self::Account(account) => Ok(account),
+            Self::Program(_) => Err(Error::Forbidden),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Config {
     /// This deployment's account, so that ids differ between deployments.
@@ -53,8 +73,8 @@ pub struct Config {
     pub margin: u16,
     /// What each seat of a cohort puts up from its warden's bond. It covers that cohort's secrets and nothing else.
     pub seat_bond: u128,
-    /// The program that brings entropy for the beacon.
-    pub beacon_source: AccountId,
+    /// Who brings entropy for the beacon. A program, except on a devnet.
+    pub beacon_source: Caller,
     /// How far ahead of real time the source's timestamps can be, in milliseconds. Two hours for Monero's blocks.
     pub beacon_margin: u64,
     /// The acceptances that make an anchor a run's. At least `t`, so that one is from an honest warden while fewer than
@@ -83,8 +103,8 @@ impl Record for Head {
 /// What an application adds to Wardens. Its id is its hash, so it never changes and nobody can take another's.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Extension {
-    /// The programs that may request secrets under it.
-    pub requesters: Vec<AccountId>,
+    /// Who may request secrets under it.
+    pub requesters: Vec<Caller>,
     pub events: Vec<EventType>,
 }
 
@@ -96,8 +116,8 @@ impl Record for Extension {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct EventType {
     pub action: Action,
-    /// The only program that may raise it.
-    pub raiser: AccountId,
+    /// The only one that may raise it.
+    pub raiser: Caller,
 }
 
 /// What an event makes a cohort do.
@@ -166,7 +186,7 @@ pub struct Request {
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Secret {
-    pub requester: AccountId,
+    pub requester: Caller,
     pub extension: [u8; 32],
     pub events: Vec<u8>,
     /// The recipient's key, a point of the prime-order subgroup.
@@ -221,7 +241,7 @@ pub fn register_extension(store: &mut Store, extension: &Extension) -> Result<[u
 /// timestamp. The source passes on every piece of entropy once, in order: one that could skip some would choose.
 pub fn post_beacon(
     store: &mut Store,
-    caller: AccountId,
+    caller: Caller,
     now: u64,
     entropy: &[u8; 32],
     made_at: u64,
@@ -275,7 +295,7 @@ pub fn reservation(config: &Config, value: u128) -> Result<u128, Error> {
 }
 
 /// A requester asks for a secret. It waits for [`assign`].
-pub fn request_secret(store: &mut Store, caller: AccountId, now: u64, request: &Request) -> Result<SecretId, Error> {
+pub fn request_secret(store: &mut Store, caller: Caller, now: u64, request: &Request) -> Result<SecretId, Error> {
     let mut head: Head = store.get(&())?;
     let extension: Extension = store.get(&request.extension)?;
     if !extension.requesters.contains(&caller) {
@@ -291,8 +311,8 @@ pub fn request_secret(store: &mut Store, caller: AccountId, now: u64, request: &
     if reservation > head.config.seat_bond {
         return Err(Error::TooMuch);
     }
-    let contents = borsh::to_vec(request).expect("writing to memory");
-    let id = hash("secret", &[&head.config.program, &head.requests.to_le_bytes(), &caller, &contents]);
+    let contents = borsh::to_vec(&(caller, request)).expect("writing to memory");
+    let id = hash("secret", &[&head.config.program, &head.requests.to_le_bytes(), &contents]);
     head.requests += 1;
     let capacities = store.get::<Capacities>(&())?.digest();
     let secret = Secret {

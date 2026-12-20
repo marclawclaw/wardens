@@ -10,6 +10,7 @@ pub mod anchor;
 pub mod draw;
 mod hash;
 pub mod merkle;
+pub mod message;
 pub mod pool;
 pub mod program;
 pub mod store;

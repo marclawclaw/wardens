@@ -1,0 +1,9 @@
+# The `wardens` LEZ program, against LEZ v0.4.1. A workspace of its own because LEZ pins its dependencies; the guest is
+# another, built for RISC Zero.
+[workspace]
+members = ["methods", "smoke"]
+exclude = ["methods/guest", "cycles"]
+resolver = "2"
+
+[profile.release]
+overflow-checks = true
