@@ -31,6 +31,29 @@ complains about it. It costs 64 bytes per message and one proof check on LEZ.
 
 **The `wardens` program must check this proof when a contribution is posted.**
 
+### A message's seat is not proof of its sender
+
+Anyone can make a message that names another seat and passes every check: the ephemeral key's proof shows that the sender
+made the key, not who the sender is. Judged by its contents, a forged message has the seat it names blamed.
+
+**The `wardens` program must refuse a message whose seat is not held by the posting account, and `wardens_module` must
+drop one whose seat is not its Chat sender's.** Complaints need no such check: their evidence can only be made with the
+complaining seat's key.
+
+### An unfounded complaint after a handover exposes a live share
+
+A recipient can open any contribution made to it, correct ones included. After a release that hardly matters. After a
+handover the share is in use until the refresh. The incoming warden knows it anyway and could publish it by other means,
+so nothing can prevent this; what matters is the consequence. **The program must refresh the cohort at once, and must not
+slash the leaving warden for a leaked share once its handover is posted.**
+
+### No share key twice in a cohort
+
+A warden with two seats' key would hold two shares, so a cohort with a repeated key is refused, and so is a repair for a
+warden that already has a seat. Share keys are public, and a copied one would block every cohort that draws both
+wardens. **Registration must therefore require a proof that the warden knows its share key's secret, and refuse a key
+already registered.**
+
 ### A release share is checked by its recipient only
 
 Nobody else can tell whether a contribution holds `s_i`: proving it publicly needs a proof about a hash. The design's
@@ -82,5 +105,7 @@ stake" holds for each candidate, and for a cohort up to that bound.
 - **A reshare restarts if one dealer fails**, because the constant terms `λ_i·s_i` depend on who deals. With old wardens
   dealing `s_i` and the successor applying `λ_i`, it could drop a bad dealer and go on. That matters most when a cohort
   is at `t + 1` and has one warden to spare. Not done: it departs from the design.
-- **Secrecy is argued, not proven.** The tests check the structure the arguments rest on. The engine has had no external
-  review.
+- **`frost-core` leaves the parts of a split share in freed memory.** Its repair function returns them in a type that does
+  not erase itself. The engine erases what it holds itself.
+- **Secrecy is argued, not proven.** The tests check the structure the arguments rest on. One independent review, by
+  another AI agent, is done and its findings are fixed; no person outside the project has reviewed the engine.

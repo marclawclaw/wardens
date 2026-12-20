@@ -9,7 +9,9 @@
 //! arithmetic are `frost-core`'s. Its DKG and refresh are not used: they abort on the first bad dealer and leave nobody
 //! to blame.
 //!
-//! The crate does no I/O and reads no clock. Callers authenticate who sent a message and agree on the set of messages.
+//! The crate does no I/O and reads no clock. Callers agree on the set of messages, and **must drop any message whose seat
+//! is not its sender's**: the seat in a message is only what the message says. The proofs in it do not authenticate it,
+//! so a message taken from anyone else would have an honest seat blamed.
 #![no_std]
 #![forbid(unsafe_code)]
 

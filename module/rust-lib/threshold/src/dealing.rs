@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 use crate::channel::{Channel, EncryptionSecret, Ephemeral, Opening, Operation, Scope, Sender};
 use crate::group::evaluate;
+use crate::hash::Hash;
 use crate::proof::Schnorr;
 use crate::{Error, Fault, Params, Point, Seat, SecretId, Verdict, WireScalar};
 
@@ -23,12 +24,13 @@ pub struct Recipients {
 }
 
 impl Recipients {
-    /// `keys` in seat order.
+    /// `keys` in seat order, no two alike: a warden with two seats' key would hold two shares.
     pub fn new(params: Params, keys: Vec<Point>) -> Result<Self, Error> {
         if keys.len() != params.n() {
             return Err(Error::InvalidParams);
         }
-        if keys.iter().any(Point::is_identity) {
+        let distinct: BTreeSet<_> = keys.iter().map(Point::as_bytes).collect();
+        if distinct.len() != keys.len() || keys.iter().any(Point::is_identity) {
             return Err(Error::InvalidKey);
         }
         Ok(Self { params, keys })
@@ -98,6 +100,8 @@ pub(crate) enum Constants {
 /// The deals that count, and who is at fault in the run.
 #[derive(Clone, Debug)]
 pub struct Qualified {
+    /// The round the deals were checked for.
+    round: [u8; 32],
     pub(crate) deals: Vec<Deal>,
     /// Dealers left out, and why.
     pub faults: Vec<(Seat, Fault)>,
@@ -118,15 +122,22 @@ impl Qualified {
         Ok(self)
     }
 
-    /// The commitments to the sum of the qualified polynomials, for one secret.
-    pub(crate) fn sum(&self, item: usize, t: usize) -> Vec<EdwardsPoint> {
-        let mut sum = alloc::vec![EdwardsPoint::identity(); t];
+    /// The commitments to the sum of the qualified polynomials, for each secret. Refuses another round's deals, which
+    /// were checked against other rules.
+    pub(crate) fn sums(&self, round: &Round) -> Result<Vec<Vec<EdwardsPoint>>, Error> {
+        self.belongs_to(round)?;
+        let mut sums =
+            alloc::vec![alloc::vec![EdwardsPoint::identity(); round.recipients.params.t()]; round.secrets.len()];
         for deal in &self.deals {
-            for (total, commitment) in sum.iter_mut().zip(&deal.secrets[item].commitments) {
-                *total += commitment.element();
+            for (sum, dealt) in sums.iter_mut().zip(&deal.secrets) {
+                sum.iter_mut().zip(&dealt.commitments).for_each(|(total, commitment)| *total += commitment.element());
             }
         }
-        sum
+        Ok(sums)
+    }
+
+    fn belongs_to(&self, round: &Round) -> Result<(), Error> {
+        (self.round == round.digest()).then_some(()).ok_or(Error::InvalidBatch)
     }
 }
 
@@ -144,6 +155,13 @@ impl Round {
         &self.recipients
     }
 
+    fn digest(&self) -> [u8; 32] {
+        let params = &self.recipients.params;
+        let hash = self.scope.hash("round").number(params.n() as u64).number(params.t() as u64);
+        let hash = self.recipients.keys.iter().fold(hash, Hash::point);
+        self.secrets.iter().fold(hash, |hash, secret| hash.bytes(secret)).digest()
+    }
+
     pub(crate) fn expect(&self, operation: Operation) -> Result<(), Error> {
         (self.scope.operation == operation).then_some(()).ok_or(Error::WrongOperation)
     }
@@ -157,6 +175,7 @@ impl Round {
         key: &EncryptionSecret,
         rng: &mut R,
     ) -> Result<Vec<Complaint>, Error> {
+        qualified.belongs_to(self)?;
         let mut complaints = Vec::new();
         for deal in &qualified.deals {
             complaints.extend(self.receive(deal, seat, key, rng)?.err());
@@ -305,7 +324,8 @@ impl Round {
         complaints: &[Complaint],
         constants: impl Fn(Seat) -> Option<Constants>,
     ) -> Qualified {
-        let mut qualified = Qualified { deals: Vec::new(), faults: Vec::new(), unfounded: Vec::new() };
+        let mut qualified =
+            Qualified { round: self.digest(), deals: Vec::new(), faults: Vec::new(), unfounded: Vec::new() };
         let dealers: BTreeSet<_> = deals.iter().map(|deal| deal.dealer).collect();
         for dealer in dealers {
             let Some(constants) = constants(dealer) else { continue };
@@ -348,6 +368,7 @@ impl Round {
         key: &EncryptionSecret,
         rng: &mut R,
     ) -> Result<Result<Vec<Zeroizing<Scalar>>, Complaint>, Error> {
+        qualified.belongs_to(self)?;
         let mut sums = alloc::vec![Zeroizing::new(Scalar::ZERO); self.secrets.len()];
         for deal in &qualified.deals {
             match self.receive(deal, seat, key, rng)? {

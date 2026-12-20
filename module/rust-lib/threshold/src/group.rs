@@ -98,10 +98,17 @@ impl BorshDeserialize for WireScalar {
 }
 
 /// A cohort's size `n` and threshold `t`. A threshold of 1 would hand every warden the secret.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize)]
 pub struct Params {
     n: u16,
     t: u16,
+}
+
+impl BorshDeserialize for Params {
+    fn deserialize_reader<R: Read>(reader: &mut R) -> IoResult<Self> {
+        let (n, t) = <(u16, u16)>::deserialize_reader(reader)?;
+        Self::new(n, t).map_err(|_| IoError::new(ErrorKind::InvalidData, "not a cohort's size and threshold"))
+    }
 }
 
 impl Params {
@@ -201,14 +208,21 @@ pub(crate) fn key_package(package: &PublicKeyPackage, seat: Seat, share: &Scalar
 pub(crate) fn seat_of(package: &PublicKeyPackage, key: &KeyPackage) -> Result<Seat, Error> {
     let seat = params(package)?.seats().find(|&seat| identifier(seat).is_ok_and(|id| id == *key.identifier()));
     let seat = seat.ok_or(Error::InvalidSeat)?;
-    if package.verifying_shares().get(key.identifier()) != Some(key.verifying_share()) {
+    // The share itself, not the public share the package says it has: a warden whose store is damaged must find out
+    // before it sends something it is blamed for.
+    if Point::base(&key.signing_share().to_scalar()) != public_share(package, seat)? {
         return Err(Error::Inconsistent);
     }
     Ok(seat)
 }
 
-/// The public key that these seats' public shares interpolate to. It is `P` for any `t` seats of a sound secret.
+/// The public key that these seats' public shares interpolate to. It is `P` for any `t` seats or more of a sound
+/// secret, and fewer are refused.
 pub fn interpolate_public(package: &PublicKeyPackage, seats: &[Seat]) -> Result<Point, Error> {
+    let needed = params(package)?.t();
+    if seats.len() < needed {
+        return Err(Error::NotEnough { needed, have: seats.len(), faults: Vec::new() });
+    }
     let mut sum = EdwardsPoint::identity();
     for (&seat, coefficient) in seats.iter().zip(lagrange(seats, None)?) {
         sum += public_share(package, seat)?.element() * coefficient;

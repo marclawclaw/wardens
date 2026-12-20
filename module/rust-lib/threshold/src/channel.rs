@@ -39,7 +39,7 @@ pub struct Scope {
 }
 
 impl Scope {
-    fn hash(&self, domain: &str) -> Hash {
+    pub(crate) fn hash(&self, domain: &str) -> Hash {
         Hash::new(domain).number(self.operation as u64).bytes(&self.cohort).number(self.run)
     }
 

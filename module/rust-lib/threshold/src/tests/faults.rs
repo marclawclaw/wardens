@@ -286,6 +286,92 @@ fn bad_inputs_are_refused() {
     }
 }
 
+/// Decoding is where a threshold of 1, which hands every warden the secret, would slip in.
+#[test]
+fn cohort_parameters_are_checked_when_decoded() {
+    let params = Params::new(16, 11).unwrap();
+    assert_eq!(Params::try_from_slice(&borsh::to_vec(&params).unwrap()).unwrap(), params);
+    for (n, t) in [(4u16, 0u16), (4, 1), (4, 5), (0, 0), (256, 4)] {
+        assert!(Params::try_from_slice(&borsh::to_vec(&(n, t)).unwrap()).is_err());
+    }
+}
+
+#[test]
+fn qualified_deals_count_only_in_their_own_round() {
+    let rng = &mut rng(14);
+    let cohort = Cohort::with_secrets(4, 2, 2, rng);
+    let qualify = |round: &Round, rng: &mut _| {
+        let deals: Vec<_> = (1..=4).map(|seat| dkg::deal(round, seat, rng).unwrap()).collect();
+        dkg::qualify(round, &deals, &[]).unwrap()
+    };
+    let one = cohort.round(Operation::Dkg, 1, 1);
+    let two = cohort.round(Operation::Dkg, 1, 2);
+    let qualified = qualify(&one, rng);
+    assert!(dkg::public_packages(&one, &qualified).is_ok());
+    assert_eq!(dkg::public_packages(&two, &qualified).unwrap_err(), Error::InvalidBatch);
+    assert_eq!(two.complaints(&qualified, 1, cohort.key(1), rng).unwrap_err(), Error::InvalidBatch);
+
+    // A reshare's deals add up to the secret itself: in a refresh they would double it.
+    let reshared = Round::new(scope(Operation::Reshare, 1), ids(2), cohort.recipients.clone()).unwrap();
+    let reshare = Reshare::new(&reshared, &cohort.publics, vec![1, 2]).unwrap();
+    let deals: Vec<_> = (0..2).map(|i| reshare.deal(&cohort.shares[i], rng).unwrap()).collect();
+    let qualified = reshare.qualify(&deals, &[]).unwrap();
+    let refreshed = cohort.round(Operation::Refresh, 1, 2);
+    let error = refresh::public_packages(&refreshed, &qualified, &cohort.publics).unwrap_err();
+    assert_eq!(error, Error::InvalidBatch);
+    let error = refresh::public_packages(&reshared, &qualified, &cohort.publics).unwrap_err();
+    assert_eq!(error, Error::WrongOperation);
+}
+
+#[test]
+fn no_warden_gets_two_shares() {
+    let rng = &mut rng(15);
+    let cohort = Cohort::with_secrets(5, 3, 1, rng);
+    let mut keys: Vec<_> = cohort.keys.iter().map(EncryptionSecret::public).collect();
+    for seat in 1..=5 {
+        let repair =
+            Repair::new(COHORT, 1, ids(1), &cohort.publics, &cohort.recipients, 5, vec![1, 2, 3], keys[seat - 1]);
+        assert!(matches!(repair, Err(Error::InvalidKey)));
+    }
+    keys[3] = keys[0];
+    assert!(matches!(Recipients::new(cohort.params, keys), Err(Error::InvalidKey)));
+}
+
+#[test]
+fn too_few_public_shares_do_not_interpolate() {
+    let rng = &mut rng(16);
+    let cohort = Cohort::with_secrets(5, 3, 1, rng);
+    let interpolate = |seats: &[u16]| crate::interpolate_public(&cohort.publics[0], seats);
+    for seats in [&[][..], &[1, 2]] {
+        assert!(matches!(interpolate(seats), Err(Error::NotEnough { needed: 3, .. })));
+    }
+    for seats in [&[5, 1, 2][..], &[1, 2, 3, 4, 5]] {
+        assert_eq!(interpolate(seats).unwrap(), cohort.public_keys()[0]);
+    }
+    assert_eq!(interpolate(&[1, 2, 2]), Err(Error::InvalidSeat));
+}
+
+/// A warden whose stored share is damaged finds out before it sends something it would be slashed for.
+#[test]
+fn a_damaged_share_is_not_sent() {
+    let rng = &mut rng(17);
+    let cohort = Cohort::with_secrets(4, 2, 1, rng);
+    let good = cohort.share(1, 0);
+    let damaged = crate::KeyPackage::new(
+        *good.identifier(),
+        frost_core::keys::SigningShare::new(Scalar::ONE),
+        *good.verifying_share(),
+        *good.verifying_key(),
+        *good.min_signers(),
+    );
+    let public = &cohort.publics[0];
+    let to = EncryptionSecret::random(rng).public();
+    let release = Release::new(scope(Operation::Release, 1), ids(1)[0], public, to).unwrap();
+    assert_eq!(release.contribute(&damaged, rng).unwrap_err(), Error::Inconsistent);
+    let derivation = Derivation::new(scope(Operation::Derive, 1), ids(1)[0], public, to).unwrap();
+    assert_eq!(derivation.part(&damaged, rng).unwrap_err(), Error::Inconsistent);
+}
+
 #[test]
 fn only_canonical_prime_order_encodings_decode() {
     let point = Point::base(&Scalar::from(42u8));

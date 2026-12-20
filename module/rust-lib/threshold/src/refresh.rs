@@ -6,6 +6,7 @@
 //! The steps are those of [`crate::dkg`]. A constant term other than zero would move `P`, so it disqualifies its dealer.
 use alloc::vec::Vec;
 
+use curve25519_dalek::traits::IsIdentity;
 use curve25519_dalek::Scalar;
 use rand_core::{CryptoRng, RngCore};
 use zeroize::Zeroizing;
@@ -37,22 +38,26 @@ pub fn public_packages(
     qualified: &Qualified,
     old: &[PublicKeyPackage],
 ) -> Result<Vec<PublicKeyPackage>, Error> {
+    round.expect(Operation::Refresh)?;
     let params = round.recipients.params();
     if old.len() != round.secrets.len() {
         return Err(Error::InvalidBatch);
     }
+    let sums = qualified.sums(round)?;
     old.iter()
-        .enumerate()
-        .map(|(item, old)| {
+        .zip(&sums)
+        .map(|(old, sum)| {
             if group::params(old)? != *params {
                 return Err(Error::InvalidParams);
             }
-            let sum = qualified.sum(item, params.t());
+            if !sum[0].is_identity() {
+                return Err(Error::Inconsistent);
+            }
             let shares = params
                 .seats()
-                .map(|seat| Ok(public_share(old, seat)?.element() + evaluate(&sum, seat)))
+                .map(|seat| Ok(public_share(old, seat)?.element() + evaluate(sum, seat)))
                 .collect::<Result<Vec<_>, Error>>()?;
-            public_package(old.verifying_key().to_element() + sum[0], shares.into_iter(), params)
+            public_package(old.verifying_key().to_element(), shares.into_iter(), params)
         })
         .collect()
 }
