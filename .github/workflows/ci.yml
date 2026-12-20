@@ -38,3 +38,22 @@ jobs:
       - run: cargo clippy -p wardens_module --no-default-features --all-targets --locked -- -D warnings
       - run: cargo test --workspace --exclude wardens_module --locked
       - run: cargo test -p wardens_module --no-default-features --locked
+
+  ui:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: logos-co/logos-design-system
+          # The revision that Basecamp has, whose controls the app runs with.
+          ref: 2c1c107c90eff1cee37d3949c86c63fce42f9e59
+          path: logos-design-system
+      - uses: cachix/install-nix-action@v31
+      - run: >
+          nix shell --inputs-from github:logos-co/logos-module-builder/c1572d8
+          nixpkgs#qt6.qtdeclarative nixpkgs#qt6.qtsvg
+          -c tests/run.sh "$GITHUB_WORKSPACE/logos-design-system/src/qml"

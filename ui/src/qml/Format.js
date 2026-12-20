@@ -1,0 +1,70 @@
+.pragma library
+
+function read(json, fallback) {
+    try {
+        return json ? JSON.parse(json) : fallback
+    } catch (error) {
+        return fallback
+    }
+}
+
+function short_(hex) {
+    return hex && hex.length > 20 ? hex.slice(0, 8) + "…" + hex.slice(-8) : hex || ""
+}
+
+/// Digits in groups of three. Amounts are larger than a number can hold.
+function amount(digits) {
+    return String(digits || "0").replace(/\B(?=(\d{3})+(?!\d))/g, "\u202f")
+}
+
+function time(ms) {
+    return ms ? new Date(ms).toLocaleString(Qt.locale(), "d MMM yyyy, hh:mm") : ""
+}
+
+function isId(text) {
+    return /^[0-9a-fA-F]{64}$/.test(text.trim())
+}
+
+function isAmount(text) {
+    return /^[1-9]\d{0,37}$/.test(text.trim())
+}
+
+/// The latest job of a kind about something, or null.
+function job(jobs, what, subject) {
+    return jobs.find(job => job.what === what && job.subject === subject) || null
+}
+
+/// What an audit found, in a line.
+function evidence(check) {
+    if (check.reason)
+        return check.reason
+    const e = check.evidence || {}
+    switch (check.name) {
+    case "cohort":
+        return qsTr("Cohort %1: %2 wardens, drawn again from beacon value %3.").arg(e.cohort).arg(e.wardens.length).arg(e.beacon)
+    case "assignment":
+        return qsTr("Cohort %1, drawn again among %2 from beacon value %3.").arg(e.cohort).arg(e.cohortsListed).arg(e.beacon)
+    case "key":
+        return qsTr("%1 wardens dealt, and each proved that it knew its part.").arg(e.dealers.length)
+    case "shares":
+        return qsTr("Every public share fits the key, and %1 wardens accepted them.").arg(e.acceptedBy.length)
+    case "encryptedShares":
+        return qsTr("Nobody showed a wrong one in the time to do so.")
+    case "unchanged":
+        return qsTr("Its shares were never passed on or renewed.")
+    case "held":
+        return e.held ? qsTr("%1 wardens have their seats, and it takes %2.").arg(e.seated.length).arg(e.needed)
+                      : qsTr("It is over, so nobody has to.")
+    case "events":
+        return e.events.length === 0 ? qsTr("Nothing was done with it.") : e.events.map(event =>
+            qsTr("Event %1: %2, %3 parts.").arg(event.event).arg(action(event.action)).arg(event.parts.length)).join(" ")
+    case "opened":
+        return qsTr("Event %1 opens to the secret of this key.").arg(e.event)
+    }
+    return ""
+}
+
+function action(name) {
+    return ({ release: qsTr("release"), releaseToNamed: qsTr("release to a named key"), derive: qsTr("derived value"),
+              retire: qsTr("retirement") })[name] || name
+}

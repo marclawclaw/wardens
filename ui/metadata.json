@@ -1,0 +1,25 @@
+{
+  "name": "wardens_ui",
+  "display_name": "Wardens",
+  "version": "0.1.0",
+  "type": "ui_qml",
+  "interface": "universal",
+  "category": "security",
+  "description": "Run a warden, audit secrets, and open what is released to you.",
+  "author": "marclawclaw",
+  "main": "wardens_ui_plugin",
+  "backend": "module",
+  "icon": "src/icons/wardens.png",
+  "view": "qml/Main.qml",
+  "dependencies": [
+    { "name": "wardens_module", "version": "~0.1.0" }
+  ],
+  "provides": [],
+  "uses": [],
+  "codegen": { "rep": "src/wardens_ui.rep" },
+  "nix": {
+    "packages": { "build": [], "runtime": [] },
+    "external_libraries": [],
+    "cmake": { "find_packages": [], "extra_sources": [], "extra_include_dirs": [], "extra_link_libraries": [] }
+  }
+}
