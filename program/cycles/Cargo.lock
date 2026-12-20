@@ -2754,6 +2754,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "wardens-core"
+version = "0.1.0"
+dependencies = [
+ "borsh",
+ "sha2",
+]
+
+[[package]]
 name = "wardens-cycles"
 version = "0.1.0"
 dependencies = [
@@ -2763,6 +2771,7 @@ dependencies = [
  "rand_chacha",
  "rand_core 0.6.4",
  "risc0-zkvm",
+ "wardens-core",
  "wardens-cycles-methods",
  "wardens-threshold",
 ]
