@@ -22,6 +22,29 @@ node starts once it is configured, and again whenever the module is loaded while
 Every method answers with JSON: `{ "ok": true, "result": … }` or `{ "ok": false, "error": … }`. What takes a transaction
 is a job, and `job` says how it went. [`rust-lib/src/glue.rs`](rust-lib/src/glue.rs) describes each method.
 
+### Releases
+
+```sh
+logosctl call wardens_module raise_event 'str:{"secret": "<hex>", "event": 0}'
+logosctl call wardens_module open_release str:<secret> str: str:/path/to/new/file
+```
+
+`event` is the event's position in the secret's extension. The program accepts it only from whom the extension names. The
+wardens give their shares once the event is final, by default ten minutes later.
+
+`open_release` is for the recipient: a secret can be opened here if it was requested for the `recipient_key` in `status`.
+It writes the secret to a new file and never shows it. If a share is wrong, it says whose. That takes a dossier as the
+second argument, and then `dispute_release` shows it to the program, which makes that share public.
+
+### Audits
+
+```sh
+logosctl call wardens_module save_dossier str:<secret> str:/path/to/dossier   # a warden of its cohort
+logosctl call wardens_module audit str:<secret> str:/path/to/dossier          # anyone
+```
+
+Without a dossier an audit checks what LEZ alone can tell. Nothing in a dossier is secret.
+
 **Keep the module's directory.** It has the warden's share key. Without the key its shares are lost, it cannot answer when
 it is summoned, and it pays a fine for each seat.
 
@@ -50,7 +73,8 @@ git clone https://github.com/logos-co/logos-rust-sdk logos-rust-sdk-src
 
 [`e2e/cohort.py`](e2e/cohort.py) starts a whole network on this machine: LEZ's standalone sequencer, a delivery node, a
 contact registry for Logos Chat, and a Logos Core daemon for each warden. The wardens register, a cohort is drawn and
-generates a batch of secrets. Then one of them restarts and is let back in.
+generates a batch of secrets. Then one of them restarts and is let back in. At last a value is derived from one secret, the
+secret is released and opened, and two others audit it.
 
 ```sh
 nix build github:logos-co/logos-logoscore-cli/0.4.0#ctl -o logoscore

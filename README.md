@@ -8,17 +8,17 @@ audit each step.
 Secrets are Ed25519 scalars. What an application does with one is its own business: wardens watch nothing but LEZ, and
 anything specific to an application is an extension.
 
-**Status: early development. A cohort can form and generate secrets, but not release them yet. Nothing is audited; do
-not use it for anything of value.**
+**Status: early development. A cohort can form, generate secrets, and release them. A warden that is lost cannot be
+replaced yet. No one has audited the code; do not use it for anything of value.**
 
 | Part | Where | State |
 | --- | --- | --- |
 | Threshold engine | [`module/rust-lib/threshold`](module/rust-lib/threshold) | DKG, release, derivation, handover, repair, refresh, reshare |
-| Program rules | [`module/rust-lib/core`](module/rust-lib/core) | Joining, the stake pool, the beacon, cohort draws, extensions, secret requests and their assignment, DKG anchors and fraud proofs, penalties, summonses. To do: releases, derivations, and replacing a warden |
+| Program rules | [`module/rust-lib/core`](module/rust-lib/core) | Joining, the stake pool, the beacon, cohort draws, extensions, secret requests and their assignment, DKG anchors and fraud proofs, penalties, summonses, releases and derivations. To do: replacing a warden |
 | `wardens` LEZ program | [`program/`](program) | Runs the rules above on a local LEZ v0.4.1 sequencer |
-| A warden's node | [`module/rust-lib/node`](module/rust-lib/node) | Forms cohorts, generates secrets over Logos Chat, checks in, summons wardens that are silent, and recovers lost shares. To do: releases, and replacing a warden |
+| A warden's node | [`module/rust-lib/node`](module/rust-lib/node) | Forms cohorts, generates secrets over Logos Chat, checks in, summons wardens that are silent, recovers lost shares, serves the events of a policy, and audits secrets. To do: replacing a warden |
 | `wardens_module`, the Logos Core module | [`module/`](module) | Runs the node on `lez_core` and `chat_module` |
-| `wardens_ui`, the Basecamp app | `ui/` | To do |
+| `wardens_ui`, the Basecamp app | [`ui/`](ui) | Bonds, cohorts, secrets and their audits, and releases |
 
 ## Threshold engine
 

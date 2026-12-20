@@ -1,11 +1,14 @@
 //! The program's records as JSON, and what callers send. Bytes are hex, and amounts are decimal strings.
 use serde::Deserialize;
 use serde_json::{json, Value};
+use wardens_core::bond::Registration;
 use wardens_core::cohort::{Cohort, Phase, Standing};
-use wardens_core::message::Outcome;
+use wardens_core::message::{Instruction, Outcome};
 use wardens_core::program::{Action, Caller, EventType, Extension, Head, Request, Secret, State};
+use wardens_core::release::{Event, Gift};
 use wardens_core::tokens::Asset;
 use wardens_core::AccountId;
+use wardens_node::audit::action;
 
 use crate::bytes32;
 
@@ -36,6 +39,18 @@ pub fn secret(secret: &Secret) -> Value {
         "context": hex::encode(secret.context),
         "state": state,
         "lastEvent": secret.last,
+    })
+}
+
+pub fn warden(registration: &Registration) -> Value {
+    json!({
+        "bond": registration.bond.to_string(),
+        "unbonding": registration.unbonding.map(|unbonding| {
+            json!({ "amount": unbonding.amount.to_string(), "ready": unbonding.ready })
+        }),
+        "shareKey": hex::encode(registration.share_key),
+        "away": registration.away,
+        "inPool": registration.place.is_some(),
     })
 }
 
@@ -78,6 +93,7 @@ pub fn program(head: &Head) -> Value {
         "wardenSlots": head.slots,
         "cohorts": head.cohorts,
         "secrets": head.requests,
+        "events": head.events,
         "beacons": head.beacons,
     })
 }
@@ -124,8 +140,8 @@ struct EventJson {
     raiser: CallerJson,
 }
 
-/// `{ "requesters": [caller], "events": [{ "action": "release" | "releaseToNamed" | "derive", "raiser": caller }] }`, where a caller is
-/// `{ "account": hex }` or `{ "program": hex }`.
+/// `{ "requesters": [caller], "events": [{ "action": "release" | "releaseToNamed" | "derive" | "retire", "raiser": caller }] }`,
+/// where a caller is `{ "account": hex }` or `{ "program": hex }`.
 pub fn extension(text: &str) -> Result<Extension, String> {
     let read: ExtensionJson = serde_json::from_str(text).map_err(|error| format!("not an extension: {error}"))?;
     let event = |event: EventJson| {
@@ -133,6 +149,7 @@ pub fn extension(text: &str) -> Result<Extension, String> {
             "release" => Action::Release,
             "releaseToNamed" => Action::ReleaseToNamed,
             "derive" => Action::Derive,
+            "retire" => Action::Retire,
             other => return Err(format!("there is no action {other:?}")),
         };
         Ok(EventType { action, raiser: event.raiser.read()? })
@@ -166,6 +183,38 @@ pub fn request(text: &str, payer: AccountId) -> Result<Request, String> {
     })
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RaiseJson {
+    secret: String,
+    event: u8,
+    #[serde(default)]
+    point: Option<String>,
+}
+
+/// `{ "secret": hex, "event": position, "point"?: hex }`.
+pub fn raise(text: &str) -> Result<Instruction, String> {
+    let read: RaiseJson = serde_json::from_str(text).map_err(|error| format!("not an event: {error}"))?;
+    let point = read.point.as_deref().map(bytes32).transpose()?;
+    Ok(Instruction::RaiseEvent { secret: bytes32(&read.secret)?, kind: read.event, point })
+}
+
+/// An event and the parts given for it.
+pub fn event(event: &Event, gifts: &[Gift]) -> Value {
+    let parts = gifts.iter().map(|gift| json!({ "seat": gift.given.seat(), "at": gift.at, "wrong": gift.bad }));
+    json!({
+        "secret": hex::encode(event.secret),
+        "event": event.kind,
+        "action": action(event.action),
+        "point": hex::encode(event.point),
+        "since": event.since,
+        "previous": event.previous,
+        "cohort": event.cohort,
+        "parts": parts.collect::<Vec<_>>(),
+        "done": event.done.is_some(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +237,10 @@ mod tests {
         let read = request(&text, [3; 32]).unwrap();
         assert_eq!((read.value, read.payer, read.recipient), (u128::MAX, [3; 32], [2; 32]));
         assert!(request(&text.replace("3402", "-402"), [3; 32]).is_err());
+        let text = format!(r#"{{ "secret": "{one}", "event": 2 }}"#);
+        assert_eq!(raise(&text), Ok(Instruction::RaiseEvent { secret: [1; 32], kind: 2, point: None }));
+        let text = format!(r#"{{ "secret": "{one}", "event": 2, "point": "{two}" }}"#);
+        assert_eq!(raise(&text), Ok(Instruction::RaiseEvent { secret: [1; 32], kind: 2, point: Some([2; 32]) }));
+        assert!(raise(&text.replace("point", "key")).is_err());
     }
 }

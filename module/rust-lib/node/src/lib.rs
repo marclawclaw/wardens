@@ -124,6 +124,8 @@ pub struct Node {
     /// Its account in Logos Chat.
     chat: Address,
     key: EncryptionSecret,
+    /// What secrets can be released to, for this node to open.
+    recipient: EncryptionSecret,
     timing: Timing,
     vault: Box<dyn Vault + Send>,
     rng: ChaCha20Rng,
@@ -150,6 +152,7 @@ pub struct Node {
 }
 
 const KEY_FILE: &str = "share-key";
+const RECIPIENT_FILE: &str = "recipient-key";
 
 /// The key in a file of the vault, or a new one if there is none.
 fn own_key(vault: &dyn Vault, file: &str, rng: &mut ChaCha20Rng) -> Result<EncryptionSecret> {
@@ -184,10 +187,12 @@ impl Node {
     pub fn new(account: AccountId, chat: Address, timing: Timing, vault: Box<dyn Vault + Send>) -> Result<Self> {
         let mut rng = ChaCha20Rng::from_entropy();
         let key = own_key(&*vault, KEY_FILE, &mut rng)?;
+        let recipient = own_key(&*vault, RECIPIENT_FILE, &mut rng)?;
         Ok(Self {
             account,
             chat,
             key,
+            recipient,
             timing,
             vault,
             rng,
@@ -370,6 +375,7 @@ impl Node {
             account: hex::encode(self.account),
             chat: hex::encode(self.chat),
             share_key: hex::encode(self.key.public().eighth()),
+            recipient_key: hex::encode(self.recipient.public().eighth()),
             cohorts,
         }
     }
@@ -388,6 +394,8 @@ pub struct Status {
     pub chat: String,
     /// As it is registered.
     pub share_key: String,
+    /// As a request or an event names it, for a release that this node is to open.
+    pub recipient_key: String,
     pub cohorts: Vec<CohortStatus>,
 }
 
