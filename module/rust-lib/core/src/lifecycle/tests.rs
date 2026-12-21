@@ -838,8 +838,8 @@ fn rows_make_the_transcript() {
     let params = world.chain.config().params;
     assert_eq!(Transcript::from_rows(params, 2, &rows), Some(transcript.clone()));
     assert_eq!(Transcript::from_rows(params, 3, &rows), None);
-    for item in 0..2 {
-        assert_eq!(transcript.publics(item), Some(held.publics[item].clone()));
+    for (item, publics) in held.publics.iter().enumerate() {
+        assert_eq!(transcript.publics(item), Some(publics.clone()));
     }
     assert_eq!(transcript.publics(2), None);
     let mut short = rows.clone();
