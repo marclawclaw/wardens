@@ -99,7 +99,8 @@ With `--lockbox ../program/target/release/lockbox-demo`, no warden requests the 
 uses. At 2 of 4 with 3 boxes, the wardens made the boxes' keys, and the lockbox read them from the `wardens` program. Its
 owner had the wardens compute a tag, its referee said a box was due and the wardens released it to the recipient, a
 warden, which opened it; the referee handed another box to a key of the demo's, which opened it, and the owner cancelled
-the last one. The audits passed. Neither the wardens nor their modules know anything of the lockbox.
+the last one. The audits passed. At 11 of 16 with 64 boxes, the 64 keys were active 684 seconds after the boxes were
+opened, in two runs, and the rest went as at 2 of 4. Neither the wardens nor their modules know anything of the lockbox.
 
 By default it is 16 wardens, any 11 of which hold a secret, and 64 secrets. On one machine with 16 cores, with a delivery
 node for every 8 wardens, all 64 were active 497 seconds after they were requested, in two runs of 22 and 42, and the
