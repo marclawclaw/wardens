@@ -92,6 +92,23 @@ The largest is the challenge, for the same reason as the wrong encrypted share: 
 A wrong sum was not sent to a sequencer. Its check is the largest above, 5.8M cycles, and the records around it cost some
 0.4M to 0.7M more, as for the other challenges.
 
+### An application's program, and misuse
+
+At 3 of 6 (the smoke test's default). A call through `lockbox`, the example application, costs what the call costs when
+sent straight, and some 30K to 60K cycles for the lockbox's own state.
+
+| Transaction | Cycles |
+| --- | ---: |
+| Request a secret, straight | 199,465 |
+| Open a box, which requests one through the lockbox | 226,084 |
+| Read a box's key from Wardens (`Message::Read`) | 59,840 |
+| Raise a release, straight | 178,432 |
+| Release a box through the lockbox | 213,903 |
+| Ask for a tag (a derivation) through the lockbox | 285,943 |
+| Hand a box to another key | 285,843 |
+| Cancel a box (retire its secret) | 303,380 |
+| Show a secret that got out (`ReportMisuse`) | 1,623,304 |
+
 ## What follows for the `wardens` program
 
 - **The prime-order check is the largest cost, and avoidable.** Decoding multiplies by the group order, which costs more
