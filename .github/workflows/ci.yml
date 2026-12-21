@@ -104,4 +104,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: program
-      - run: cargo build --release -p wardens-methods --locked
+      # Cargo doesn't show the guest's build, and would skip it after a cache hit: clear its output, make the build script
+      # run, and check that both programs came out.
+      - run: |
+          rm -rf target/riscv-guest
+          touch methods/build.rs
+          cargo build --release -p wardens-methods --locked
+          ls -l target/riscv-guest/wardens-methods/wardens-guest/riscv32im-risc0-zkvm-elf/release/{wardens,lockbox}.bin
