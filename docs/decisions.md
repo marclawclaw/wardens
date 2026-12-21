@@ -101,11 +101,11 @@ stake" holds for each candidate, and for a cohort up to that bound.
 
 ### Assignment waits for a beacon value whose entropy is younger than the request
 
-The design takes the first beacon value after the request. But entropy reaches LEZ late: a Monero block hash is final
-only after confirmations, and by then everyone has seen it. A requester could look at the next value to come and time
+The design takes the first beacon value after the request. But entropy reaches LEZ late: a block hash from another
+chain is final only after confirmations, and by then everyone has seen it. A requester could look at the next value to come and time
 its request, or vary it, to get the cohort it wants. So each value carries the time its entropy was made, and a request
 takes the first one made more than `beacon_margin` later, where the margin covers how far ahead a source's clock may be
-(two hours for Monero). Two minutes are added, because a message's `now` may be that old when it takes effect: without
+(two hours, for a chain whose blocks may be timed that far ahead). Two minutes are added, because a message's `now` may be that old when it takes effect: without
 them, someone who has just seen the entropy could still make a request that claims to be from before it. The same holds
 for cohort draws. Generating a secret takes a day with its challenge window, so
 the wait does not add much.
@@ -196,7 +196,7 @@ another, since each needs the root that the last one left, and none of them goes
 
 A draw counts on the bonds in its pool. Two draws from the same pool could count on one bond twice. So a draw starts
 only when the last one's cohort has formed or failed, and the pool knows of its seats. A formation takes the beacon's
-margin and the time to say READY, so about ten a day with Monero's two hours.
+margin and the time to say READY, so about ten a day with a two-hour margin.
 
 ### No bond changes while a cohort is being drawn
 
