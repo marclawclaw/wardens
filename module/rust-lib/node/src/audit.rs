@@ -12,12 +12,10 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use wardens_core::anchor::{self, find_fault, Past, Proposal, Run, Stage, MAX_BATCH};
 use wardens_core::cohort::{Cohort, Standing};
+use wardens_core::lifecycle::estate;
 use wardens_core::message::Instruction;
 use wardens_core::pool::Proof;
-use wardens_core::lifecycle::estate;
-use wardens_core::program::{
-    order, Action, Beacon, Caller, Config, Drawn, Extension, Head, Secret, Snapshot, State,
-};
+use wardens_core::program::{order, Action, Beacon, Caller, Config, Drawn, Extension, Head, Secret, Snapshot, State};
 use wardens_core::release::{scope, Event, Gift, Given};
 use wardens_core::transcript::{Anchor, Leaf, Row, Transcript};
 use wardens_core::{draw, formation};
