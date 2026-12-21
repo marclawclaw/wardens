@@ -6,7 +6,10 @@ Around them: LEZ's standalone sequencer, a delivery node that the others join an
 registry for Logos Chat. Nothing leaves the machine.
 
     cohort.py --dir <new directory> --lez <LEZ v0.4.1, built> --logosctl <its path> --devnet <wardens-devnet's path> \\
-        [--seats 16 --threshold 11 --secrets 64] <module>.lgx...
+        [--seats 16 --threshold 11 --secrets 64] [--lockbox <lockbox-demo's path>] <module>.lgx...
+
+With --lockbox, the secrets are not requested by a warden: they are the boxes of `lockbox`, an example application that
+keeps its keys with Wardens, and lockbox-demo has them used. The wardens serve its program as any other.
 
 See ../README.md for how to build these.
 """
@@ -231,6 +234,7 @@ def main():
         parser.add_argument(f"--{name}", type=lambda path: Path(path).resolve(), required=True)
     for name, default in [("seats", 16), ("threshold", 11), ("secrets", 64), ("port", 3100), ("at-once", 4)]:
         parser.add_argument(f"--{name}", type=int, default=default)
+    parser.add_argument("--lockbox", type=lambda path: Path(path).resolve(), help="lockbox-demo's path")
     parser.add_argument("--keep", action="store_true", help="leave everything running at the end")
     parser.add_argument("packages", nargs="+", type=lambda path: Path(path).resolve())
     args = parser.parse_args()
@@ -255,8 +259,10 @@ def run(args, processes, daemons):
     lez = Lez(args)
     processes.append(lez.process)
     keys = [secrets.token_hex(32) for _ in range(args.seats)]
+    # The lockbox's users pay from an account of their own: the operator's is busy with beacon values.
+    users = [secrets.token_hex(32)] if args.lockbox else []
     until("the sequencer listens", 60, lez.listens, 0.3)
-    operator, accounts = lez.wallet("operator", [PAYER_SECRET, *keys])
+    operator, accounts = lez.wallet("operator", [PAYER_SECRET, *keys, *users])
     wallets = [lez.wallet(f"warden-{index}", [key])[0] for index, key in enumerate(keys)]
     log("LEZ is up")
 
@@ -287,7 +293,7 @@ def run(args, processes, daemons):
     log("the delivery network and the contact registry are up")
 
     wardens = [Warden(args, i, hex_account(account), wallets[i], nodes[i % len(nodes)])
-               for i, account in enumerate(accounts[1:])]
+               for i, account in enumerate(accounts[1:args.seats + 1])]
     daemons.extend(wardens)
     with ThreadPoolExecutor(args.at_once) as pool:
         list(pool.map(Warden.up, wardens))
@@ -321,10 +327,16 @@ def run(args, processes, daemons):
         (warden.cohort() or {}).get("phase") == "open" for warden in wardens[:3]), 5)
     log("the cohort has formed")
 
-    jobs = [first.wardens("request_secret", "str:" + json.dumps(
-        {"actions": ["release", "derive"], "recipient": recipient, "value": "1000",
-         "context": number.to_bytes(32, "big").hex()}))["job"] for number in range(args.secrets)]
-    requested = [first.finish(job, 1800)["id"] for job in jobs]
+    app = None
+    if args.lockbox:
+        app = Lockbox(args, lez, users[0], program, recipient)
+        processes.append(app.process)
+        requested = app.boxes()
+    else:
+        jobs = [first.wardens("request_secret", "str:" + json.dumps(
+            {"actions": ["release", "derive"], "recipient": recipient, "value": "1000",
+             "context": number.to_bytes(32, "big").hex()}))["job"] for number in range(args.secrets)]
+        requested = [first.finish(job, 1800)["id"] for job in jobs]
     asked = time.monotonic()
     log(f"{len(requested)} secrets are requested")
 
@@ -365,11 +377,49 @@ def run(args, processes, daemons):
     log(f"{last.name} has restarted, and lost its groups")
     until("it is let back in", 1800, lambda: (last.cohort() or {}).get("in_group") == args.seats, 5)
     log(f"{last.name} was let back into the group")
-    release(args, first, wardens[1], requested[0])
+    release(args, first, wardens[1], requested[0], app)
 
 
-def release(args, recipient, other, secret):
-    """The first warden raises the events and is the recipient. Another makes the dossier, and a third audits with it."""
+class Lockbox:
+    """lockbox-demo, for the users of the example application."""
+    def __init__(self, args, lez, key, program, recipient):
+        self.args, self.log = args, args.dir / "lockbox.log"
+        self.go = args.dir / "lockbox-go"
+        home, [account] = lez.wallet("lockbox", [key])
+        env = {**os.environ, "LEE_WALLET_HOME_DIR": str(home), "LEE_WALLET_PASSWORD": ""}
+        with open(self.log, "w") as out:
+            self.process = subprocess.Popen(
+                [args.lockbox, account, program, recipient, str(args.secrets), self.go], env=env, stdout=out,
+                stderr=out)
+
+    def said(self, pattern):
+        if self.process.poll() not in (None, 0):
+            raise RuntimeError(f"lockbox-demo: {self.log.read_text()[-1500:]}")
+        return re.findall(pattern, self.log.read_text(), re.M)
+
+    def boxes(self):
+        found = until("the boxes are open", 1800, lambda: (
+            lambda boxes: len(boxes) == self.args.secrets and boxes)(self.said(r"^box \d+: (\w+)$")), 5)
+        log(f"the lockbox has opened {len(found)} boxes, whose keys the wardens are to make")
+        return found
+
+    def use(self):
+        """Has the boxes used. Returns the box that is released to the recipient."""
+        self.go.touch()
+        released = until("the lockbox has a box released", 3600, lambda: self.said(r"^released: (\w+)$"), 5)[0]
+        for line in self.said(r"^box \d+ .*"):
+            log(f"lockbox: {line}")
+        return released
+
+    def finish(self):
+        until("the lockbox is done", 1800, lambda: self.said(r"^lockbox: done$"), 5)
+        assert self.process.wait(60) == 0, self.log.read_text()[-1500:]
+        log("the lockbox's owner has cancelled the last box")
+
+
+def release(args, recipient, other, secret, app):
+    """The first warden raises the events and is the recipient. Another makes the dossier, and a third audits with it.
+    With the lockbox, the lockbox raises them."""
     asked = time.monotonic()
     dossier = args.dir / "dossier"
     saved = other.finish(other.wardens("save_dossier", f"str:{secret}", f"str:{dossier}")["job"])
@@ -389,11 +439,19 @@ def release(args, recipient, other, secret):
                 recipient.wardens("event", number)), 5)
 
     audit(other, dossier, "passed", ["opened"])
-    # Any point will do.
-    derived = raise_event("derive", True, point=recipient.wardens("status")["node"]["share_key"])
-    log(f"a derived value has its {len(derived['parts'])} parts")
-    served = raise_event("release", False)
-    log(f"{len(served['parts'])} wardens gave their shares, {time.monotonic() - asked:.0f} s after the audit")
+    if app:
+        assert app.use() == secret
+        number = recipient.wardens("secret", f"str:{secret}")["lastEvent"]
+        served = until(f"event {number} is served", 1800, lambda: (
+            lambda found: len(found["parts"]) >= args.threshold and found)(recipient.wardens("event", number)), 5)
+        log(f"{len(served['parts'])} wardens gave their shares to the lockbox's recipient, "
+            f"{time.monotonic() - asked:.0f} s after the audit")
+    else:
+        # Any point will do.
+        derived = raise_event("derive", True, point=recipient.wardens("status")["node"]["share_key"])
+        log(f"a derived value has its {len(derived['parts'])} parts")
+        served = raise_event("release", False)
+        log(f"{len(served['parts'])} wardens gave their shares, {time.monotonic() - asked:.0f} s after the audit")
     out = args.dir / "released-secret"
     opened = recipient.finish(recipient.wardens("open_release", f"str:{secret}", "str:", f"str:{out}")["job"])
     assert opened["opened"] and out.stat().st_size == 32 and out.stat().st_mode & 0o77 == 0, opened
@@ -401,6 +459,8 @@ def release(args, recipient, other, secret):
     until("the release is over", 1800, lambda: recipient.wardens("secret", f"str:{secret}")["state"]["state"] == "over", 5)
     audit(recipient, dossier, "passed", [])
     audit(other, "", "passed", ["opened"])
+    if app:
+        app.finish()
 
 
 if __name__ == "__main__":

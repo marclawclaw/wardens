@@ -88,6 +88,19 @@ impl Client {
         Actor::new(AccountId::for_public_pda(&self.program, &PdaSeed::new(seed(key))), self.program)
     }
 
+    /// What `actor` holds, for its program.
+    #[allow(dead_code)] // Only the smoke test does.
+    pub async fn state_of(&self, actor: Actor) -> Result<Vec<u8>> {
+        let view = self.wallet.client_owned().get_account_view(actor).await.map_err(|e| anyhow!("{e}"))?;
+        Ok(view.map(|account| account.data.actor_state(actor.program_account_id).to_vec()).unwrap_or_default())
+    }
+
+    /// The actor of the record `key`.
+    #[allow(dead_code)] // Only the smoke test does.
+    pub fn record_of(&self, key: &Key) -> Actor {
+        self.record(key)
+    }
+
     pub async fn fetch(&self, key: &Key) -> Result<Option<Vec<u8>>> {
         let view = self.wallet.client_owned().get_account_view(self.record(key)).await.map_err(|e| anyhow!("{e}"))?;
         let held = view.map(|account| account.data.actor_state(self.program).to_vec());
@@ -135,7 +148,12 @@ impl Client {
     }
 
     async fn message(&self, signer: AccountId, instruction: Instruction) -> Result<(Outcome, Message)> {
-        let (caller, now) = (Caller::Account(*signer.value()), now_ms()? - LAG);
+        self.message_of(Caller::Account(*signer.value()), instruction).await
+    }
+
+    /// The message that runs `instruction` for `caller`, and its outcome now.
+    pub async fn message_of(&self, caller: Caller, instruction: Instruction) -> Result<(Outcome, Message)> {
+        let now = now_ms()? - LAG;
         let run = self.run(caller, now, &instruction).await?;
         let (outcome, claims) = run.map_err(|error| anyhow!("refused in the dry run: {error:?}"))?;
         Ok((outcome, Message::Execute { caller, now, instruction, claims }))
@@ -206,10 +224,9 @@ impl Client {
         })
     }
 
-    async fn submit(&mut self, what: &str, signer: AccountId, message: &Message, to: Option<Actor>) -> Result<bool> {
-        let root = self.record(&root_key());
-        let to = to.unwrap_or(root);
-        let mut actors = vec![(to, Authority::None), (Actor::new(signer, self.program), Authority::Signer)];
+    /// The actors that a message to the root reaches, and how many records.
+    async fn reaches(&self, message: &Message) -> Result<(Vec<(Actor, Authority)>, usize)> {
+        let mut actors = vec![(self.record(&root_key()), Authority::None)];
         let (records, plan) = self.reached(message).await?;
         actors.extend(records.iter().map(|key| (self.record(key), Authority::None)));
         let outside = |actor: &tokens::Actor| Actor::new(AccountId::new(actor.account), AccountId::new(actor.program));
@@ -218,19 +235,60 @@ impl Client {
             actors.push((outside(&call.to), if signed { Authority::Signer } else { Authority::None }));
         }
         actors.extend(plan.reached.iter().map(|actor| (outside(actor), Authority::None)));
+        Ok((actors, records.len()))
+    }
+
+    async fn submit(&mut self, what: &str, signer: AccountId, message: &Message, to: Option<Actor>) -> Result<bool> {
+        let to = to.unwrap_or(self.record(&root_key()));
+        let mut actors = vec![(to, Authority::None), (Actor::new(signer, self.program), Authority::Signer)];
+        let (reached, records) = self.reaches(message).await?;
+        actors.extend(reached);
         let mut evidence = Vec::new();
         if !self.started {
             // The root has no account yet, and nothing in the program to vouch for it.
             evidence.push(PublicAccountEvidence::Pda { program: self.program, seed: PdaSeed::new(seed(&root_key())) });
         }
         let receipt = self.transact(what, to, borsh::to_vec(message)?, actors, &[signer], evidence).await?;
+        self.count(what, receipt, records);
+        Ok(receipt.is_some())
+    }
+
+    /// Sends `command` to `entry`, an actor of another program, signed by `signers` there. That program goes on to
+    /// send `message` to the root, if there is one, and to read the records `reads`.
+    #[allow(dead_code)] // Only the smoke test does.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn through(
+        &mut self,
+        what: &str,
+        entry: Actor,
+        command: Vec<u8>,
+        signers: &[AccountId],
+        message: Option<&Message>,
+        reads: &[Key],
+        evidence: Vec<PublicAccountEvidence>,
+    ) -> Result<bool> {
+        let program = entry.program_account_id;
+        let mut actors = vec![(entry, Authority::None)];
+        actors.extend(signers.iter().map(|signer| (Actor::new(*signer, program), Authority::Signer)));
+        let mut records = reads.len();
+        if let Some(message) = message {
+            let (reached, count) = self.reaches(message).await?;
+            actors.extend(reached);
+            records += count;
+        }
+        actors.extend(reads.iter().map(|key| (self.record(key), Authority::None)));
+        let receipt = self.transact(what, entry, command, actors, signers, evidence).await?;
+        self.count(what, receipt, records);
+        Ok(receipt.is_some())
+    }
+
+    fn count(&mut self, what: &str, receipt: Option<(u64, u64)>, records: usize) {
         if let Some((cycles, bytes)) = receipt {
             let cost = self.costs.entry(what.into()).or_default();
             cost.cycles = cost.cycles.max(cycles);
             cost.bytes = cost.bytes.max(bytes);
-            cost.records = cost.records.max(records.len());
+            cost.records = cost.records.max(records);
         }
-        Ok(receipt.is_some())
     }
 
     /// Sends a transaction. Returns its cycles and bytes if it succeeds.

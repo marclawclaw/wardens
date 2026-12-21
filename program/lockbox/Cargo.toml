@@ -1,0 +1,11 @@
+[package]
+name = "lockbox"
+description = "An example application that keeps its keys with Wardens: its messages and records"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+wardens-core = { path = "../../module/rust-lib/core" }
+borsh = { version = "1.5", features = ["derive"] }
