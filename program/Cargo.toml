@@ -1,7 +1,7 @@
 # The `wardens` LEZ program, against LEZ v0.4.1. A workspace of its own because LEZ pins its dependencies; the guest is
 # another, built for RISC Zero.
 [workspace]
-members = ["methods", "smoke"]
+members = ["methods", "smoke", "lockbox"]
 exclude = ["methods/guest", "cycles"]
 resolver = "2"
 

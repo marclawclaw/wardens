@@ -29,11 +29,18 @@ Build LEZ v0.4.1's sequencer with `--features standalone`, start it, and have a 
 cargo run --release -p wardens-smoke -- <funded account> [<seats> <threshold> <secrets>]
 ```
 
-It deploys the program and takes it through all it can do: wardens put up bonds and a cohort is drawn, with one warden
-that does not show up; the cohort makes a batch of secrets; one warden answers a summons and another loses its seat for
-not answering; a dealer cheats in the next batch, is shown to, and its cohort's secrets go to a new one; that one claims a
-wrong key and is shown to. At the end the escrow must hold what the records say. On the way it sends four messages that
+It deploys the program and takes it through all it can do, as its first lines say: wardens put up bonds and a cohort is
+drawn, it makes secrets, releases and derives from them, and an application's program keeps keys with it; wardens cheat
+or go missing and are shown to, cohorts close and hand their secrets over, a warden leaves and is replaced, and a secret
+that got out costs its cohort. At the end the escrow must hold what the records say. On the way it sends messages that
 the program must refuse. The default is 2 secrets at 3 of 6. It takes some 15 minutes, most of it waiting: the beacon for a
 draw or an assignment is at least two minutes younger than what it decides.
+
+## `lockbox`, an example application
+
+`lockbox/` and `methods/guest/src/bin/lockbox.rs` are a program of another application, which keeps its keys with Wardens
+under rules of its own. It is built with the `wardens` program, but Wardens know nothing of it.
+[docs/applications.md](../docs/applications.md) says what it does, and how any application does the same.
+`lockbox-demo` has its users use it against real wardens (see [`module/README.md`](../module/README.md)).
 
 `cycles/` measures single checks without a sequencer. [docs/cycles.md](../docs/cycles.md) has the numbers.

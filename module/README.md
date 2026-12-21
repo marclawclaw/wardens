@@ -94,6 +94,13 @@ e2e/cohort.py --dir /tmp/cohort --lez <LEZ v0.4.1, built as ../program/README.md
 
 `--seats 4 --threshold 2 --secrets 2` is a small one.
 
+With `--lockbox ../program/target/release/lockbox-demo`, no warden requests the secrets: they are the boxes of
+[`lockbox`](../docs/applications.md), an example application with a program of its own, which `lockbox-demo` deploys and
+uses. At 2 of 4 with 3 boxes, the wardens made the boxes' keys, and the lockbox read them from the `wardens` program. Its
+owner had the wardens compute a tag, its referee said a box was due and the wardens released it to the recipient, a
+warden, which opened it; the referee handed another box to a key of the demo's, which opened it, and the owner cancelled
+the last one. The audits passed. Neither the wardens nor their modules know anything of the lockbox.
+
 By default it is 16 wardens, any 11 of which hold a secret, and 64 secrets. On one machine with 16 cores, with a delivery
 node for every 8 wardens, all 64 were active 497 seconds after they were requested, in two runs of 22 and 42, and the
 nodes took 5 GB together. A restarted warden was let back into its group, two wardens' audits passed, a derived value had

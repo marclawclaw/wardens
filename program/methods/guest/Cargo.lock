@@ -1156,6 +1156,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
+name = "lockbox"
+version = "0.1.0"
+dependencies = [
+ "borsh",
+ "wardens-core",
+]
+
+[[package]]
 name = "log"
 version = "0.4.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2128,6 +2136,7 @@ version = "0.1.0"
 dependencies = [
  "borsh",
  "lee_core",
+ "lockbox",
  "risc0-zkvm",
  "wardens-core",
 ]

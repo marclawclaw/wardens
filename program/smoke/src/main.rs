@@ -5,15 +5,17 @@
 //! 3. the cohort generates a batch of secrets;
 //! 4. a warden is summoned to show that it holds its shares, and does; another does not answer and loses its seat;
 //! 5. the cohort computes a value from one secret, releases another to its recipient, and deletes the first;
-//! 6. a dealer cheats one seat in the next batch, which that seat shows: the cohort closes, and its secrets go to another;
-//! 7. in the other, a warden gives no part in an event and loses its seat, and one gives a wrong share of a released secret,
+//! 6. an application's program, `lockbox`, keeps its keys with the wardens: it asks for them, reads them from the
+//!    program, and has them released, handed to another key, used for a derived value and deleted, under rules of its own;
+//! 7. a dealer cheats one seat in the next batch, which that seat shows: the cohort closes, and its secrets go to another;
+//! 8. in the other, a warden gives no part in an event and loses its seat, and one gives a wrong share of a released secret,
 //!    which the recipient shows;
-//! 8. the closed cohort's secret goes to a new cohort that is drawn as its heir, in a move whose dealers do not deal what
+//! 9. the closed cohort's secret goes to a new cohort that is drawn as its heir, in a move whose dealers do not deal what
 //!    they had, which anyone can show: the heir closes, and the next heir takes the secret;
-//! 9. in the heir, a warden leaves, another is drawn for its seat, and the cohort deals the secret anew; a share of the old
-//!    batch gets out, and costs the bond of the one that had it, and another warden takes back the bond of a seat it left;
-//! 10. a cohort claims a wrong key, which anyone can show;
-//! 11. someone puts a secret of the heir together, and shows it: its cohort pays.
+//! 10. in the heir, a warden leaves, another is drawn for its seat, and the cohort deals the secret anew; a share of the old
+//!     batch gets out, and costs the bond of the one that had it, and another warden takes back the bond of a seat it left;
+//! 11. a cohort claims a wrong key, which anyone can show;
+//! 12. someone puts a secret of the heir together, and shows it: its cohort pays.
 //!
 //! Along the way it sends messages the program must refuse. It prints what each transaction costs.
 //!
@@ -23,14 +25,17 @@
 //!
 //! Bonds are in LEZ's native token. With `TOKEN_BIN` and `HOLDINGS_BIN`, the token and ATA programs of `lez-programs`, they
 //! are in a new token of those.
+mod app;
 mod client;
 
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, Result};
+use app::App;
 use client::{now_ms, Client};
 use curve25519_dalek::Scalar;
 use lee::AccountId;
+use lockbox::Command;
 use rand::rngs::OsRng;
 use wardens_core::anchor::{self, Challenge, Past, Run, Source, Stage};
 use wardens_core::bond::Registration;
@@ -172,6 +177,7 @@ async fn main() -> Result<()> {
     let held = smoke.honest().await?;
     smoke.summons(&held.shares).await?;
     smoke.releases(&held).await?;
+    smoke.lockbox().await?;
     smoke.request(batch).await?;
     smoke.wrong_share().await?;
     smoke.move_on().await?;
@@ -181,12 +187,12 @@ async fn main() -> Result<()> {
     smoke.form(false).await?;
     let held = smoke.hand_over(closed, &held).await?;
     let (left, held) = smoke.repair(&held).await?;
-    let repaired = smoke.secrets.clone();
+    let repaired = smoke.secrets[0];
     smoke.request(batch).await?;
     smoke.wrong_key().await?;
     smoke.collect(unbonded).await?;
     smoke.take_bond(left).await?;
-    smoke.misuse(&repaired, &held).await?;
+    smoke.misuse(repaired, &held).await?;
     smoke.check_escrow().await?;
     smoke.client.report();
     Ok(())
@@ -562,8 +568,8 @@ impl Smoke {
         (event, scope): (u64, Scope),
         seats: &[Seat],
         wrong: Option<Seat>,
+        recipient: Point,
     ) -> Result<Vec<Contribution>> {
-        let recipient = self.recipient.public();
         let release = Release::new(scope, self.secrets[item], &held.publics[item], recipient).map_err(threshold)?;
         let mut given = Vec::new();
         for &seat in seats {
@@ -613,7 +619,7 @@ impl Smoke {
         ensure!(!self.is_over(1).await?, "a secret is over once a value is derived");
 
         let (event, _, scope) = self.raise(0, RELEASE, None).await?;
-        let given = self.give_shares(held, 0, (event, scope), &seats, None).await?;
+        let given = self.give_shares(held, 0, (event, scope), &seats, None, self.recipient.public()).await?;
         let complete = Instruction::Complete { event, seats: seats.clone() };
         let early = self.client.dry_run(me, &complete).await;
         ensure!(matches!(early, Err(Error::WrongState)), "a release is complete before its recipient can complain");
@@ -641,7 +647,107 @@ impl Smoke {
         Ok(())
     }
 
-    /// Seat 2 gives no part in an event, and seat 3 a wrong share.
+    /// The `lockbox` program, an application, opens three boxes, whose keys the cohort makes. Box 0 is released to its
+    /// recipient once a referee says it is due, box 2 is handed to another key, and box 1 gives a tag and is cancelled.
+    /// Wardens know nothing of those rules: each step is the lockbox's call.
+    async fn lockbox(&mut self) -> Result<()> {
+        let app = App::deploy(&mut self.client, wardens_methods::LOCKBOX_ELF).await?;
+        let (lockbox, payer) = (app.caller(), *self.payer.value());
+        let recipient = self.recipient.public().eighth();
+        let opened = app.open(&mut self.client, 0, recipient, self.payer, &[]).await?;
+        ensure!(opened.is_none(), "a box the owner did not sign");
+        println!("refused, as it must be: open a box the owner did not sign");
+        self.secrets.clear();
+        for number in 0..3 {
+            let secret = app.open(&mut self.client, number, recipient, self.payer, &[app.owner]).await?;
+            let secret = secret.ok_or(anyhow!("open a box: reverted"))?;
+            let held: Secret = self.client.read(&secret).await?;
+            ensure!(held.requester == lockbox && held.raiser == lockbox, "{held:?}");
+            self.secrets.push(secret);
+        }
+        let other = Instruction::RaiseEvent { secret: self.secrets[0], action: RELEASE, point: None, payer };
+        let other = self.client.dry_run(Caller::Account(payer), &other).await;
+        ensure!(matches!(other, Err(Error::Forbidden)), "an event raised by another than the lockbox: {other:?}");
+        self.assign().await?;
+        let held = self.honest().await?;
+        let mut keys = Vec::new();
+        for number in 0..3 {
+            let key = app.learn(&mut self.client, number).await?;
+            keys.push(Point::from_bytes(key).ok_or(anyhow!("a wrong key"))?);
+        }
+
+        let seats: Vec<Seat> = self.config.params.seats().take(self.config.params.t()).collect();
+        // Box 1: its owner asks for a tag, and the cohort computes it.
+        let base = EncryptionSecret::random(&mut OsRng).public();
+        let tag = |call| Command::Tag { number: 1, point: base.eighth(), payer, call };
+        let raise =
+            Instruction::RaiseEvent { secret: self.secrets[1], action: DERIVE, point: Some(base.eighth()), payer };
+        let refused = app.raise(&mut self.client, "ask for a tag", &[app.referee], raise.clone(), tag).await?;
+        ensure!(refused.is_none(), "a tag that the owner did not ask for");
+        println!("refused, as it must be: a tag that the owner did not ask for");
+        let event = app.raise(&mut self.client, "ask for a tag", &[app.owner], raise, tag).await?;
+        let event = event.ok_or(anyhow!("ask for a tag: reverted"))?;
+        let derivation = Derivation::new(self.scope(event).await?, self.secrets[1], &held.publics[1], base);
+        let derivation = derivation.map_err(threshold)?;
+        let mut parts = Vec::new();
+        for &seat in &seats {
+            let index = usize::from(seat) - 1;
+            let part = derivation.part(&held.shares[index][1], &mut OsRng).map_err(threshold)?;
+            let give = Instruction::Give { event, given: Given::Part(part), share: Some(self.share_piece(1, seat)?) };
+            self.client.send("give a part of a derived value", self.seats[index].0, give).await?;
+            parts.push(part);
+        }
+        self.complete(event, seats.clone()).await?;
+        let (value, faults) = derivation.combine(&parts).map_err(threshold)?;
+        ensure!(faults.is_empty() && value != keys[1], "{faults:?}");
+
+        // Box 0: not before the referee says so.
+        let release = Instruction::RaiseEvent { secret: self.secrets[0], action: RELEASE, point: None, payer };
+        let open = |call| Command::Release { number: 0, payer, call };
+        let early = app.raise(&mut self.client, "release a box", &[], release.clone(), open).await?;
+        ensure!(early.is_none(), "a box released before it is due");
+        println!("refused, as it must be: release a box that is not due");
+        ensure!(!app.due(&mut self.client, 0, app.owner).await?, "a box said to be due by its owner");
+        println!("refused, as it must be: a box said to be due by its owner");
+        ensure!(app.due(&mut self.client, 0, app.referee).await?, "say a box is due: reverted");
+        let released = app.raise(&mut self.client, "release a box", &[], release, open).await?;
+        let released = released.ok_or(anyhow!("release a box: reverted"))?;
+        let scope = self.scope(released).await?;
+        let given = self.give_shares(&held, 0, (released, scope), &seats, None, self.recipient.public()).await?;
+        let opened = open_right_shares(&scope, &self.secrets[0], &keys[0], seats.len(), &given, &self.recipient);
+        ensure!(matches!(opened, Ok(Some(_))), "the recipient cannot open box 0");
+
+        // Box 2: the referee hands it to another key.
+        let heir = EncryptionSecret::random(&mut OsRng);
+        let hand = |call| Command::Hand { number: 2, to: heir.public().eighth(), payer, call };
+        let point = Some(heir.public().eighth());
+        let named = Instruction::RaiseEvent { secret: self.secrets[2], action: Action::ReleaseToNamed, point, payer };
+        let handed = app.raise(&mut self.client, "hand a box to another key", &[app.referee], named, hand).await?;
+        let handed = handed.ok_or(anyhow!("hand a box to another key: reverted"))?;
+        let scope = self.scope(handed).await?;
+        let given = self.give_shares(&held, 2, (handed, scope), &seats, None, heir.public()).await?;
+        let opened = open_right_shares(&scope, &self.secrets[2], &keys[2], seats.len(), &given, &heir);
+        ensure!(matches!(opened, Ok(Some(_))), "the other key cannot open box 2");
+        self.wait_for_complaints(released, &seats).await?;
+        self.wait_for_complaints(handed, &seats).await?;
+        self.complete(released, seats.clone()).await?;
+        self.complete(handed, seats).await?;
+        ensure!(self.is_over(0).await? && self.is_over(2).await?, "a box that was opened is not over");
+
+        // Box 1: its owner cancels it.
+        let cancel = |call| Command::Cancel { number: 1, payer, call };
+        let retire = Instruction::RaiseEvent { secret: self.secrets[1], action: RETIRE, point: None, payer };
+        let done = app.raise(&mut self.client, "cancel a box", &[app.owner], retire, cancel).await?;
+        ensure!(done.is_some() && self.is_over(1).await?, "a cancelled box is not over");
+        println!("an application kept three keys with the wardens, under rules of its own");
+        Ok(())
+    }
+
+    async fn scope(&self, event: u64) -> Result<Scope> {
+        Ok(release::scope(&self.config, event, &self.client.read::<Event>(&event).await?))
+    }
+
+    /// Seat 2 gives no part in an event, and seat 3 a wrong share.    /// Seat 2 gives no part in an event, and seat 3 a wrong share.
     async fn failed_releases(&mut self, held: &Held) -> Result<()> {
         let payer = self.payer;
         let base = EncryptionSecret::random(&mut OsRng).public();
@@ -657,7 +763,7 @@ impl Smoke {
         let (event, _, scope) = self.raise(1, RELEASE, None).await?;
         let all: Vec<Seat> = self.config.params.seats().filter(|&seat| seat != 2).collect();
         let seats = &all[..self.config.params.t() + 1];
-        let given = self.give_shares(held, 1, (event, scope), seats, Some(3)).await?;
+        let given = self.give_shares(held, 1, (event, scope), seats, Some(3), self.recipient.public()).await?;
         let release =
             Release::new(scope, self.secrets[1], &held.publics[1], self.recipient.public()).map_err(threshold)?;
         let opened = release.open_bundle(&given, &self.recipient, &mut OsRng).map_err(threshold)?;
@@ -990,8 +1096,8 @@ impl Smoke {
         Ok(())
     }
 
-    /// Someone has put one of `secrets` together from the shares of `t` seats, and shows it. `held` is what the seats hold.
-    async fn misuse(&mut self, secrets: &[SecretId], held: &Held) -> Result<()> {
+    /// Someone has put secret `id` together from the shares of `t` seats, and shows it. `held` is what the seats hold.
+    async fn misuse(&mut self, id: SecretId, held: &Held) -> Result<()> {
         let (payer, t) = (self.payer, self.config.params.t());
         let seats: Vec<Scalar> = (1..=t as u64).map(Scalar::from).collect();
         let whole = seats.iter().enumerate().fold(Scalar::ZERO, |sum, (i, x)| {
@@ -999,12 +1105,12 @@ impl Smoke {
             let lambda = others.fold(Scalar::ONE, |product, y| product * y * (y - x).invert());
             sum + lambda * held.shares[i][0].signing_share().to_scalar()
         });
-        let id = secrets[0];
         let question = misuse_question(&self.config, &id, payer.value());
         let proof = possession::prove_whole(&question, &id, &whole, &mut OsRng);
-        let other = Instruction::ReportMisuse { secret: secrets[1], proof };
-        let wrong = self.client.dry_run(Caller::Account(*payer.value()), &other).await;
-        ensure!(matches!(wrong, Err(Error::Invalid)), "another secret's proof: {wrong:?}");
+        // Whoever saw that proof cannot send it as their own.
+        let copied = Caller::Account(*self.seats[0].0.value());
+        let copied = self.client.dry_run(copied, &Instruction::ReportMisuse { secret: id, proof }).await;
+        ensure!(matches!(copied, Err(Error::Invalid)), "a proof that names another: {copied:?}");
         self.client.send("show a secret that got out", payer, Instruction::ReportMisuse { secret: id, proof }).await?;
         let state = self.client.read::<Secret>(&id).await?.state;
         ensure!(matches!(state, State::Over { .. }), "{state:?}");
