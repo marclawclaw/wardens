@@ -58,3 +58,50 @@ jobs:
           nix shell --inputs-from github:logos-co/logos-module-builder/c1572d8
           nixpkgs#qt6.qtdeclarative nixpkgs#qt6.qtsvg
           -c tests/run.sh "$GITHUB_WORKSPACE/logos-design-system/src/qml"
+
+  # The LEZ program's host side: the smoke test, the demo and the lockbox. The guests are built in the next job.
+  program:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: program
+    env:
+      RISC0_SKIP_BUILD: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: program
+      - run: cargo fmt --all --check
+      - run: cargo fmt --manifest-path methods/guest/Cargo.toml --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  # The `wardens` and `lockbox` guests, built for RISC Zero.
+  guest:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: program
+    env:
+      # risc0-build sets the guest's own flags.
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: ~/.risc0
+          key: rzup-rust-1.94.1-cargo-risczero-3.1.0
+      - run: |
+          test -x ~/.risc0/bin/rzup || curl -sSfL https://risczero.com/install | bash
+          echo "$HOME/.risc0/bin" >> "$GITHUB_PATH"
+      - run: |
+          rzup install rust 1.94.1
+          rzup install cargo-risczero 3.1.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: program
+      - run: cargo build --release -p wardens-methods --locked
