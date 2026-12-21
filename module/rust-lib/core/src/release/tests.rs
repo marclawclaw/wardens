@@ -17,7 +17,7 @@ use crate::program::{Capacity, EventType};
 use crate::testing::{self, account, share_key, signer, Chain, FINE, HOUR, LEAST, SEAT_BOND};
 use crate::transcript::{SignedDeal, Transcript};
 
-const ZXMR: Caller = Caller::Program([50; 32]);
+const REQUESTER: Caller = Caller::Program([50; 32]);
 const OTHER: Caller = Caller::Program([51; 32]);
 const ANYONE: Caller = Caller::Account([88; 32]);
 const PAYER: [u8; 32] = [77; 32];
@@ -76,18 +76,18 @@ impl World {
         let recipient = EncryptionSecret::random(&mut rng);
         let event = |action, raiser| EventType { action, raiser };
         let events = vec![
-            event(Action::Release, ZXMR),
-            event(Action::ReleaseToNamed, ZXMR),
-            event(Action::Derive, ZXMR),
-            event(Action::Retire, ZXMR),
-            event(Action::Release, ZXMR),
+            event(Action::Release, REQUESTER),
+            event(Action::ReleaseToNamed, REQUESTER),
+            event(Action::Derive, REQUESTER),
+            event(Action::Retire, REQUESTER),
+            event(Action::Release, REQUESTER),
             event(Action::Release, OTHER),
         ];
-        chain.write(&[0; 32], &Extension { requesters: vec![ZXMR], events });
+        chain.write(&[0; 32], &Extension { requesters: vec![REQUESTER], events });
         for (item, id) in secrets.iter().enumerate() {
             let key = transcript.keys[item];
             let secret = Secret {
-                requester: ZXMR,
+                requester: REQUESTER,
                 extension: [0; 32],
                 events: vec![RELEASE, TO_NAMED, DERIVE, RETIRE, BY_OTHER],
                 recipient: *recipient.public().as_bytes(),
@@ -210,10 +210,10 @@ fn only_the_program_that_the_policy_names_raises_its_events() {
     for caller in [OTHER, ANYONE, Caller::Account([50; 32]), signer(1)] {
         assert_eq!(world.raise(caller, 0, RELEASE, None), Err(Error::Forbidden));
     }
-    assert_eq!(world.raise(ZXMR, 0, BY_OTHER, None), Err(Error::Forbidden));
+    assert_eq!(world.raise(REQUESTER, 0, BY_OTHER, None), Err(Error::Forbidden));
     // The extension has this one, and the secret's policy does not. There is no seventh.
     for kind in [NOT_ALLOWED, 6, 255] {
-        assert_eq!(world.raise(ZXMR, 0, kind, None), Err(Error::Forbidden));
+        assert_eq!(world.raise(REQUESTER, 0, kind, None), Err(Error::Forbidden));
     }
     // A secret that is not there yet cannot be released.
     let (id, secret) = (world.secrets[1], world.secret(1));
@@ -221,11 +221,11 @@ fn only_the_program_that_the_policy_names_raises_its_events() {
         [State::Pending { since: 0, capacities: [0; 32] }, State::Assigned { cohort: 0, since: 0, run: Some(0) }]
     {
         world.chain.write(&id, &Secret { state, ..secret.clone() });
-        assert_eq!(world.raise(ZXMR, 1, RELEASE, None), Err(Error::WrongState));
+        assert_eq!(world.raise(REQUESTER, 1, RELEASE, None), Err(Error::WrongState));
     }
     world.chain.write(&id, &secret);
     assert_eq!(world.chain.read::<Head>(&()).events, 0);
-    assert_eq!(world.raise(ZXMR, 0, RELEASE, None), Ok(0));
+    assert_eq!(world.raise(REQUESTER, 0, RELEASE, None), Ok(0));
 }
 
 #[test]
@@ -233,8 +233,8 @@ fn an_event_fixes_the_recipient() {
     let mut world = World::new();
     // The policy's recipient cannot be changed, and one that the raiser names must be a key.
     let mine = point(5).eighth();
-    assert_eq!(world.raise(ZXMR, 0, RELEASE, Some(mine)), Err(Error::Invalid));
-    assert_eq!(world.raise(ZXMR, 0, TO_NAMED, None), Err(Error::Invalid));
+    assert_eq!(world.raise(REQUESTER, 0, RELEASE, Some(mine)), Err(Error::Invalid));
+    assert_eq!(world.raise(REQUESTER, 0, TO_NAMED, None), Err(Error::Invalid));
     let identity = {
         let mut bytes = [0; 32];
         bytes[0] = 1;
@@ -242,13 +242,13 @@ fn an_event_fixes_the_recipient() {
     };
     let no_point = (0..).map(|i| [i; 32]).find(|bytes| Point::from_eighth(*bytes).is_none()).unwrap();
     for bad in [no_point, identity] {
-        assert_eq!(world.raise(ZXMR, 0, TO_NAMED, Some(bad)), Err(Error::Invalid));
-        assert_eq!(world.raise(ZXMR, 0, DERIVE, Some(bad)), Err(Error::Invalid));
+        assert_eq!(world.raise(REQUESTER, 0, TO_NAMED, Some(bad)), Err(Error::Invalid));
+        assert_eq!(world.raise(REQUESTER, 0, DERIVE, Some(bad)), Err(Error::Invalid));
     }
-    assert_eq!(world.raise(ZXMR, 0, RETIRE, Some(mine)), Err(Error::Invalid));
-    let first = world.raise(ZXMR, 0, RELEASE, None).unwrap();
+    assert_eq!(world.raise(REQUESTER, 0, RETIRE, Some(mine)), Err(Error::Invalid));
+    let first = world.raise(REQUESTER, 0, RELEASE, None).unwrap();
     assert_eq!(world.event(first).point, *world.recipient.public().as_bytes());
-    let second = world.raise(ZXMR, 1, TO_NAMED, Some(mine)).unwrap();
+    let second = world.raise(REQUESTER, 1, TO_NAMED, Some(mine)).unwrap();
     assert_eq!(world.event(second).point, *point(5).as_bytes());
 
     // A share for one event is no good for another, even of the same seat.
@@ -260,7 +260,7 @@ fn an_event_fixes_the_recipient() {
 #[test]
 fn a_release_opens_to_the_secret() {
     let mut world = World::new();
-    let event = world.raise(ZXMR, 0, RELEASE, None).unwrap();
+    let event = world.raise(REQUESTER, 0, RELEASE, None).unwrap();
     assert_eq!(world.secret(0).last, Some(event));
     let part = world.part(event, 1);
     // Only for oneself, and once.
@@ -270,7 +270,7 @@ fn a_release_opens_to_the_secret() {
     assert_eq!(world.give(1, event, &part), Err(Error::Exists));
     // Nothing else happens to the secret now.
     for (kind, point) in [(RELEASE, None), (DERIVE, Some(point(5).eighth())), (RETIRE, None)] {
-        assert_eq!(world.raise(ZXMR, 0, kind, point), Err(Error::WrongState));
+        assert_eq!(world.raise(REQUESTER, 0, kind, point), Err(Error::WrongState));
     }
     world.chain.now += HOUR;
     world.give_all(event, &[4, 6]);
@@ -299,7 +299,7 @@ fn a_release_opens_to_the_secret() {
     // The other secret is still covered.
     assert_eq!((world.cohort().held, world.room()), (RESERVED, SEAT_BOND - RESERVED));
     assert_eq!(world.complete(event, &[1, 4, 6]), Err(Error::WrongState));
-    assert_eq!(world.raise(ZXMR, 0, RELEASE, None), Err(Error::WrongState));
+    assert_eq!(world.raise(REQUESTER, 0, RELEASE, None), Err(Error::WrongState));
     let late = world.part(event, 5);
     assert_eq!(world.give(5, event, &late), Err(Error::WrongState));
 }
@@ -307,7 +307,7 @@ fn a_release_opens_to_the_secret() {
 #[test]
 fn a_wrong_share_costs_its_warden_the_bond() {
     let mut world = World::new();
-    let event = world.raise(ZXMR, 0, RELEASE, None).unwrap();
+    let event = world.raise(REQUESTER, 0, RELEASE, None).unwrap();
     let (good, _) = world.part(event, 1);
     world.give(1, event, &(good, None)).unwrap();
     let wrong = world.give_wrong(event, 2);
@@ -344,7 +344,7 @@ fn a_wrong_share_costs_its_warden_the_bond() {
 #[test]
 fn a_complaint_about_a_right_share_comes_to_nothing() {
     let mut world = World::new();
-    let event = world.raise(ZXMR, 0, RELEASE, None).unwrap();
+    let event = world.raise(REQUESTER, 0, RELEASE, None).unwrap();
     world.give_all(event, &[1]);
     let Given::Share(given) = world.chain.read::<Gift>(&(event, 1)).given else { unreachable!() };
     // An opening of something else, which is a true one of that.
@@ -363,7 +363,7 @@ fn a_complaint_about_a_right_share_comes_to_nothing() {
 fn a_derived_value_leaves_the_secret_where_it_is() {
     let mut world = World::new();
     let h = point(5);
-    let events = [0, 1].map(|_| world.raise(ZXMR, 0, DERIVE, Some(h.eighth())).unwrap());
+    let events = [0, 1].map(|_| world.raise(REQUESTER, 0, DERIVE, Some(h.eighth())).unwrap());
     assert_eq!(world.event(events[1]).previous, Some(events[0]));
     assert_eq!(world.secret(0).last, Some(events[1]));
 
@@ -394,7 +394,7 @@ fn a_derived_value_leaves_the_secret_where_it_is() {
     assert_eq!(*interpolate_public(&world.publics[0], &[2, 3, 5]).unwrap().as_bytes(), world.transcript.keys[0]);
 
     // It is `s·H`: a release gives the same `s`.
-    let event = world.raise(ZXMR, 0, RELEASE, None).unwrap();
+    let event = world.raise(REQUESTER, 0, RELEASE, None).unwrap();
     world.give_all(event, &[1, 2, 3]);
     let given = [1, 2, 3].map(|seat| match world.chain.read::<Gift>(&(event, seat)).given {
         Given::Share(share) => share,
@@ -408,7 +408,7 @@ fn a_derived_value_leaves_the_secret_where_it_is() {
 #[test]
 fn a_retired_secret_is_given_up() {
     let mut world = World::new();
-    let event = world.raise(ZXMR, 1, RETIRE, None).unwrap();
+    let event = world.raise(REQUESTER, 1, RETIRE, None).unwrap();
     assert!(matches!(world.secret(1).state, State::Over { item: 1, .. }));
     assert_eq!((world.cohort().held, world.room()), (RESERVED, SEAT_BOND - RESERVED));
     assert_eq!(world.event(event).done, Some(vec![]));
@@ -418,13 +418,13 @@ fn a_retired_secret_is_given_up() {
     let release = Release::new(scope, world.secrets[1], &world.publics[1], recipient).unwrap();
     let given = release.contribute(&world.shares[0][1], &mut world.rng.clone()).unwrap();
     assert_eq!(world.give(1, event, &(Given::Share(given), None)), Err(Error::WrongState));
-    assert_eq!(world.raise(ZXMR, 1, RELEASE, None), Err(Error::WrongState));
+    assert_eq!(world.raise(REQUESTER, 1, RELEASE, None), Err(Error::WrongState));
 }
 
 #[test]
 fn wardens_that_miss_a_release_pay() {
     let mut world = World::new();
-    let event = world.raise(ZXMR, 0, RELEASE, None).unwrap();
+    let event = world.raise(REQUESTER, 0, RELEASE, None).unwrap();
     world.give_all(event, &[1, 3]);
     world.chain.now += TIME - 1;
     assert_eq!(world.miss(event, 2), Err(Error::WrongState), "it has its time");
@@ -448,7 +448,7 @@ fn wardens_that_miss_a_release_pay() {
 #[test]
 fn an_event_pays_the_wardens_that_serve_it() {
     let mut world = World::new();
-    let event = world.raise(ZXMR, 0, DERIVE, Some(point(5).eighth())).unwrap();
+    let event = world.raise(REQUESTER, 0, DERIVE, Some(point(5).eighth())).unwrap();
     assert_eq!(world.chain.paid, vec![Payment::In { from: PAYER, amount: FEES }]);
     for seat in [2, 3, 5, 6] {
         world.give_all(event, &[seat]);
@@ -456,7 +456,7 @@ fn an_event_pays_the_wardens_that_serve_it() {
     }
     world.complete(event, &[2, 3, 5]).unwrap();
     assert_eq!(world.chain.paid, vec![Payment::Out { to: PAYER, amount: 6 }], "two seats gave nothing");
-    world.raise(ZXMR, 0, RETIRE, None).unwrap();
+    world.raise(REQUESTER, 0, RETIRE, None).unwrap();
     assert!(world.chain.paid.is_empty(), "nobody has to do anything");
 }
 
@@ -465,7 +465,7 @@ fn many_events_do_not_make_wardens_late() {
     let mut world = World::new();
     let start = world.chain.now;
     for _ in 0..100 {
-        world.raise(ZXMR, 0, DERIVE, Some(point(5).eighth())).unwrap();
+        world.raise(REQUESTER, 0, DERIVE, Some(point(5).eighth())).unwrap();
     }
     assert_eq!(world.event(0).due, start + TIME);
     let last = start + HOUR + 100 * HOUR / 10;
@@ -478,14 +478,14 @@ fn many_events_do_not_make_wardens_late() {
     world.miss(99, 2).unwrap();
     // A cohort that has been through with everything has the time of one event again.
     world.chain.now += HOUR;
-    let event = world.raise(ZXMR, 1, DERIVE, Some(point(5).eighth())).unwrap();
+    let event = world.raise(REQUESTER, 1, DERIVE, Some(point(5).eighth())).unwrap();
     assert_eq!(world.event(event).due, world.chain.now + TIME);
 }
 
 #[test]
 fn a_complaint_gives_the_others_their_time_again() {
     let mut world = World::new();
-    let event = world.raise(ZXMR, 0, RELEASE, None).unwrap();
+    let event = world.raise(REQUESTER, 0, RELEASE, None).unwrap();
     world.give_all(event, &[1, 3]);
     let wrong = world.give_wrong(event, 2);
     world.chain.now += 2 * TIME;
@@ -510,7 +510,7 @@ fn a_wrong_share_costs_the_whole_bond_in_the_end() {
     }
     world.chain.write(&0, &Cohort { held: SEAT_BOND, ..world.cohort() });
     world.chain.write(&(), &Capacities(vec![Capacity { cohort: 0, free: 0 }]));
-    let event = world.raise(ZXMR, 0, RELEASE, None).unwrap();
+    let event = world.raise(REQUESTER, 0, RELEASE, None).unwrap();
     let wrong = world.give_wrong(event, 2);
     world.complain(event, &wrong).unwrap();
     assert_eq!(world.chain.paid, vec![Payment::Out { to: [88; 32], amount: half / 4 }]);
@@ -520,7 +520,7 @@ fn a_wrong_share_costs_the_whole_bond_in_the_end() {
     world.complete(event, &[1, 3, 4]).unwrap();
     assert_eq!(world.cohort().warden(2).unwrap().bond, half);
     let kept = world.chain.read::<Head>(&()).kept;
-    world.raise(ZXMR, 1, RETIRE, None).unwrap();
+    world.raise(REQUESTER, 1, RETIRE, None).unwrap();
     let cohort = world.cohort();
     assert_eq!((cohort.warden(2).unwrap().bond, cohort.warden(1).unwrap().bond), (0, SEAT_BOND));
     assert_eq!(world.chain.read::<Head>(&()).kept - kept, half);
@@ -529,11 +529,11 @@ fn a_wrong_share_costs_the_whole_bond_in_the_end() {
 #[test]
 fn nobody_owes_a_part_of_a_retired_secret() {
     let mut world = World::new();
-    let event = world.raise(ZXMR, 0, DERIVE, Some(point(5).eighth())).unwrap();
+    let event = world.raise(REQUESTER, 0, DERIVE, Some(point(5).eighth())).unwrap();
     world.give_all(event, &[1]);
     let late = world.part(event, 2);
     assert_eq!(world.complete(event, &[]), Err(Error::Invalid), "it has its time");
-    world.raise(ZXMR, 0, RETIRE, None).unwrap();
+    world.raise(REQUESTER, 0, RETIRE, None).unwrap();
     world.chain.now += 2 * TIME;
     assert_eq!(world.miss(event, 2), Err(Error::WrongState));
     assert_eq!(world.give(2, event, &late), Err(Error::WrongState));

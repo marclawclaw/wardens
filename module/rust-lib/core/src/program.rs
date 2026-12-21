@@ -113,7 +113,8 @@ pub struct Config {
     pub answer_time: u64,
     /// Who brings entropy for the beacon. A program, except on a devnet.
     pub beacon_source: Caller,
-    /// How far ahead of real time the source's timestamps can be, in milliseconds. Two hours for Monero's blocks.
+    /// How far ahead of real time the source's timestamps can be, in milliseconds: as far as the source's own clock may run
+    /// ahead.
     pub beacon_margin: u64,
     /// How long a bond stays after its warden asks for it back, in milliseconds. Longer than any draw that can count on it
     /// takes to be made.
