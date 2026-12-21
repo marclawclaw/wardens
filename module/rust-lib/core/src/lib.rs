@@ -12,6 +12,7 @@ pub mod cohort;
 pub mod draw;
 pub mod formation;
 mod hash;
+pub mod lifecycle;
 pub mod merkle;
 pub mod message;
 pub mod pool;

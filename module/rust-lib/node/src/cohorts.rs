@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rand_core::RngCore;
 use wardens_core::bond::Registration;
 use wardens_core::cohort::{Cohort, Phase, Standing};
-use wardens_core::formation::Ready;
+use wardens_core::formation::{Formation, Ready};
 use wardens_core::message::Instruction;
 use wardens_core::program::{Head, Secret, State};
 use wardens_core::summons::{inbox, question, Answer, Summons, SummonsId, MAX_ASKED};
@@ -15,7 +15,7 @@ use wardens_threshold::{possession, Seat, SecretId};
 use crate::ledger::Reader;
 use crate::release::Duty;
 use crate::run::{Batch, Fetch, Work};
-use crate::talk::{pack, tell, About, Talk};
+use crate::talk::{pack, tell, About, Said, Talk};
 use crate::{rank, Address, Chat, CohortStatus, Node, Result};
 use wardens_core::AccountId;
 
@@ -70,6 +70,12 @@ pub(crate) struct Membership {
     pub lost: BTreeSet<(Seat, u64)>,
     /// Events that are not over, by number.
     pub duties: BTreeMap<u64, Duty>,
+    /// The wardens of the other cohort of a move under way, from which deals come, or to which they go.
+    pub partners: Vec<Address>,
+    /// The heir's runs as last seen, and whether one was under way.
+    pub heir_runs: Option<(u64, u64, bool)>,
+    /// Since when the cohort has had no more need of a batch that this warden has shares of.
+    pub gone: BTreeMap<u64, u64>,
 }
 
 impl Membership {
@@ -95,6 +101,9 @@ impl Membership {
             fetches: BTreeMap::new(),
             lost: BTreeSet::new(),
             duties: BTreeMap::new(),
+            partners: Vec::new(),
+            heir_runs: None,
+            gone: BTreeMap::new(),
         }
     }
 
@@ -141,6 +150,12 @@ impl Membership {
                 return Some(talk);
             }
         }
+        // A dealer of the closed cohort whose secrets come to this one.
+        if let About::Run { said: Said::Deal(deal), .. } = &talk.about {
+            if let Some(work) = self.work.as_mut().filter(|_| self.partners.contains(from)) {
+                work.take_deal(&self.record, deal.clone());
+            }
+        }
         for seat in self.seats_of(from) {
             match talk.about.clone() {
                 About::Here => {}
@@ -159,6 +174,8 @@ impl Membership {
                         work.hear(&self.record, seat, said, now);
                     }
                 }
+                // The node takes these.
+                About::Ask { .. } | About::Row { .. } => {}
             }
         }
         None
@@ -168,7 +185,7 @@ impl Membership {
         self.chats.get(usize::from(seat) - 1).copied().flatten()
     }
 
-    pub fn status(&self, number: u64, secrets: &BTreeMap<u64, (SecretId, Secret)>) -> CohortStatus {
+    pub fn status(&self, number: u64, account: AccountId, secrets: &BTreeMap<u64, (SecretId, Secret)>) -> CohortStatus {
         let count =
             |f: fn(&State, u64) -> bool| secrets.values().filter(|(_, secret)| f(&secret.state, number)).count();
         CohortStatus {
@@ -181,6 +198,8 @@ impl Membership {
                 Phase::Void => "void",
             }
             .into(),
+            seated: self.record.warden(self.seat).is_ok_and(|warden| warden.account == account),
+            leaving: self.record.warden(self.seat).is_ok_and(|warden| warden.account == account && warden.leaving),
             group: self.group.clone(),
             in_group: self.in_group.len(),
             heard_in_group: self.present,
@@ -207,6 +226,24 @@ impl Node {
             }
             self.looked += 1;
         }
+        // A draw may give this warden the seat of another.
+        let filling = match reader.get::<Formation>(&())? {
+            Formation::Waiting { seat: Some((cohort, _)), .. } => Some(cohort),
+            _ => None,
+        };
+        self.lineage.watch.extend(filling);
+        for number in std::mem::take(&mut self.lineage.watch) {
+            if self.cohorts.contains_key(&number) {
+                continue;
+            }
+            let record: Cohort = reader.get(&number)?;
+            if let Some(position) = record.seats.iter().position(|warden| warden.account == self.account) {
+                self.note(now, format!("drawn for seat {} of cohort {number}", position + 1));
+                self.cohorts.insert(number, Membership::new(position as Seat + 1, record));
+            } else if filling == Some(number) {
+                self.lineage.watch.insert(number);
+            }
+        }
         let numbers: Vec<_> = self.cohorts.keys().copied().collect();
         for number in numbers {
             let record: Cohort = match reader.get(&number) {
@@ -218,15 +255,23 @@ impl Node {
                 }
             };
             let mut member = self.cohorts.remove(&number).expect("it is there");
+            // A seat with another warden has not been heard from.
+            for (seat, (before, after)) in (1..).zip(member.record.seats.iter().zip(&record.seats)) {
+                if before.account != after.account {
+                    member.heard.remove(&seat);
+                    member.voices.values_mut().for_each(|voices| {
+                        voices.remove(&seat);
+                    });
+                }
+            }
             member.record = record;
             if member.record.phase == Phase::Void {
                 continue;
             }
             let formed = matches!(member.record.phase, Phase::Open | Phase::Closed);
-            if formed && member.chats.is_empty() {
-                let ready = (1..=member.seats() as Seat).map(|seat| reader.find::<Ready>(&(number, seat)));
-                let found = ready.map(|ready| Ok(ready?.map(|ready| ready.chat))).collect::<Result<_>>();
-                match found {
+            if formed {
+                let record = member.record.clone();
+                match self.chats(reader, number, &record) {
                     Ok(chats) => member.chats = chats,
                     Err(error) => self.note(now, error),
                 }
@@ -264,10 +309,15 @@ impl Node {
         let seated = member.record.seat(&self.account).is_ok();
         let results = match member.record.phase {
             // Secrets may still depend on the shares of a warden that lost its seat.
-            _ if !seated => vec![self.release(reader, head, number, &mut member, now)],
+            _ if !seated => vec![
+                self.release(reader, head, number, &mut member, now),
+                self.take_bonds(reader, head, number, &member, now),
+                self.tidy_batches(reader, number, &mut member, now),
+            ],
             Phase::Gathering { since } => vec![self.say_ready(reader, head, number, member.seat, since, now)],
             Phase::Void => vec![],
             Phase::Open | Phase::Closed => vec![
+                self.say_here(reader, number, &member, now),
                 self.answer(reader, head, number, &mut member, now),
                 self.release(reader, head, number, &mut member, now),
                 self.keep_group(chat, head, number, &mut member, now),
@@ -275,6 +325,10 @@ impl Node {
                 self.recover(reader, chat, head, number, &mut member, now),
                 self.give_back(reader, chat, number, &mut member, now),
                 self.watch(reader, head, number, &mut member, now),
+                self.fill_seats(reader, head, number, &member, now),
+                self.hand_over(reader, chat, head, number, &mut member, now),
+                self.take_bonds(reader, head, number, &member, now),
+                self.tidy_batches(reader, number, &mut member, now),
             ],
         };
         self.cohorts.insert(number, member);
@@ -551,10 +605,13 @@ impl Node {
         if summons.over || now >= summons.since.saturating_add(head.config.answer_time) {
             return Ok(());
         }
+        let from = member.record.warden(member.seat).map_err(|error| format!("{error:?}"))?.from;
         let mut held = Vec::new();
         for secret in &summons.secrets {
             match reader.get::<Secret>(secret)?.state {
-                State::Active { cohort, run, item, .. } if cohort == number => held.push((*secret, run, item)),
+                State::Active { cohort, run, item, .. } if cohort == number && run >= from => {
+                    held.push((*secret, run, item))
+                }
                 _ => {}
             }
         }
@@ -609,7 +666,8 @@ impl Node {
                         member.heard.insert(seat, since);
                         continue;
                     }
-                    let secrets = self.some_secrets(number);
+                    let from = member.record.warden(seat).map_err(|error| format!("{error:?}"))?.from;
+                    let secrets = self.some_secrets(number, from);
                     self.act(reader.0, now, &what, Instruction::Summon { cohort: number, seat, secrets })?;
                 }
                 continue;
@@ -617,14 +675,16 @@ impl Node {
             for by in open {
                 let id = SummonsId { cohort: number, seat, by };
                 let summons: Summons = reader.get(&id)?;
+                let warden = member.record.warden(seat).map_err(|error| format!("{error:?}"))?.account;
+                // One for the warden that had the seat before ends at once.
+                let other = summons.warden != warden;
                 let what = format!("take seat {seat} of cohort {number} from a warden that does not answer");
                 if summons.over
-                    || now < summons.since.saturating_add(head.config.answer_time)
-                    || !self.my_turn(&what, index, count, self.timing.turn, now)
+                    || !other && now < summons.since.saturating_add(head.config.answer_time)
+                    || !other && !self.my_turn(&what, index, count, self.timing.turn, now)
                 {
                     continue;
                 }
-                let warden = member.record.warden(seat).map_err(|error| format!("{error:?}"))?.account;
                 let mut registration: Registration = reader.get(&warden)?;
                 registration.away = true;
                 let mut pool = self.pool(reader)?;
@@ -636,9 +696,11 @@ impl Node {
     }
 
     /// Secrets to ask a silent warden about: different ones each time.
-    fn some_secrets(&mut self, number: u64) -> Vec<SecretId> {
+    fn some_secrets(&mut self, number: u64, from: u64) -> Vec<SecretId> {
         let held = self.secrets.values();
-        let held = held.filter(|(_, secret)| matches!(secret.state, State::Active { cohort, .. } if cohort == number));
+        let held = held.filter(
+            |(_, secret)| matches!(secret.state, State::Active { cohort, run, .. } if cohort == number && run >= from),
+        );
         let mut held: Vec<_> = held.map(|(id, _)| *id).collect();
         let mut chosen = Vec::new();
         while !held.is_empty() && chosen.len() < MAX_ASKED {

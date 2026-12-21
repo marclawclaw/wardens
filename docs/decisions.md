@@ -449,6 +449,78 @@ old dossier and a warden's share key can still read that warden's share.
 Other Logos Core modules on the same machine can call `wardens_module`, as they can call `lez_core`, which holds the keys
 of the account.
 
+## Lifecycle
+
+### One reshare for repair, refresh, merge and handover
+
+A move is a run whose dealers are `t` seats of the cohort that holds the secrets, each dealing `λ_i·s_i` with `λ_i` for
+that set, checked against `λ_i·Y_i` from the run the secrets come from. Its receivers are the seats of the cohort that
+will hold them: the same cohort, for a repair (a new warden on a seat) or a refresh, or its heir, for a handover. The
+program checks a move as it checks a DKG, and one more challenge shows a dealer whose constant term is not what it held.
+One operation means one set of checks and one set of challenges. The set of dealers is named when the move starts, so
+`λ_i` is fixed; if one of them fails, the move fails and another starts with other dealers (see Known limits).
+
+### Dealers are the seats most likely to deal
+
+The warden that starts a move picks `t` seats whose current wardens had their shares at the run the secrets come from
+and are not excluded: first those that are still seated, then those it has heard from, then those that failed fewer
+moves, then by seat. A warden that has left a seat does not deal.
+
+### A seat is drawn again only when the pool has room
+
+The draw for a seat freezes the pool. If the pool has no warden that is not already in the cohort, nobody could finish it,
+so a node does not start one unless the latest pool has more wardens than the cohort has seats.
+
+### Share keys stay
+
+A warden keeps its share key for every cohort it is in. A move deals to the same keys, so a warden whose share key got
+out must leave, not rotate it. Rotating would need another proof per seat in each move.
+
+### Old shares can still cost the bond
+
+After a move the old shares open nothing with the new ones, but a share of a secret that is still active, from any run in
+its line, shows that a warden let one out. Anyone who shows it, with a proof of possession bound to their account, takes
+`leak_reward` percent of that warden's bond, and the rest stays with the program. A warden that left gets its bond back
+only once no batch from its time is left and `unbonding_time` has passed since it asked, so there is time to show one.
+
+### Rows are kept, batches are not
+
+A run's deals are one file, which is the largest thing a node keeps. Once a move has dealt its secrets anew, the file of
+the old run is deleted after `Timing.keep`. The public part of it, the transcript's rows, is kept on disk: a dossier needs
+the rows of every run the secrets went through. A warden that joined later asks the others for them, one run at a time,
+and checks them against the anchor on LEZ.
+
+### A dossier follows the secret's line
+
+A dossier holds the rows of each run from the DKG to the run that holds the secret now, at most `MAX_HOPS` (16). The audit
+checks each move against the run before it, as the program's challenges would. A secret that moved more often cannot be
+audited past that. The wardens drawn for seats later are checked from LEZ's records, not by redoing their draws.
+
+### Caps
+
+A cohort holds at most `MAX_BATCHES` (64) batches and fills its seats again at most `MAX_FORMER` (32) times; the last
+time closes it, and it hands its secrets over. A closed cohort finds at most `MAX_HEIRS` (16) heirs, one after another as each fails to take over, so
+that its record stays bounded. A node starts a repair when a seat has no
+shares or the cohort has half of `MAX_BATCHES`, so that one move merges the batches.
+
+### A move within a cohort needs a reason
+
+Any warden of a cohort can start a move within it, and the cohort starts nothing else until it is over. So LEZ takes one
+only of whole batches, and only if one of them is from before a seat was filled again, or if it merges two or more. A
+refresh for its own sake, with nobody new, is not done: every move leaves the cohort with fewer batches or fewer old
+ones, so a warden cannot keep it busy for ever.
+
+### One move of a cohort's secrets at a time
+
+A move to an heir makes the closed cohort busy until it is over, and a closed cohort that is busy, with a run of its own
+or a move, finds no heir. So a batch that was still being made when the cohort closed is in what the heir sets aside, and
+no two cohorts are dealt the same secrets.
+
+### An audit checks each heir's draw
+
+The audit checks the draw that gave a secret its first cohort, and for each handover the draw that found the heir, by the
+closed cohort's estate, the beacon value and the capacities that LEZ recorded for it.
+
 ## Known limits
 
 - **Summonses cost a warden a transaction each.** It can answer about one in a block. Whoever pays for more summonses than
@@ -475,5 +547,11 @@ of the account.
   is at `t + 1` and has one warden to spare. Not done: it departs from the design.
 - **`frost-core` leaves the parts of a split share in freed memory.** Its repair function returns them in a type that does
   not erase itself. The engine erases what it holds itself.
+- **Shares of a move that failed cannot be shown.** If a move fails after its dealers dealt, its receivers hold a full
+  sharing of secrets that are still active, but `leak` takes shares only of runs that are active. Keeping the anchors of
+  failed moves would close it.
+- **Between the draw for a seat and the repair, nobody answers for the old batches' parts.** The new warden has no
+  shares of them yet, and the one that left can give its part but loses nothing if it does not. The repair is the next
+  thing the cohort does.
 - **Secrecy is argued, not proven.** The tests check the structure the arguments rest on. One independent review, by
   another AI agent, is done and its findings are fixed; no person outside the project has reviewed the engine.

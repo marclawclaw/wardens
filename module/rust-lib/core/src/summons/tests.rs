@@ -7,6 +7,7 @@ use wardens_threshold::{dkg, KeyPackage, Params, Recipients, Round};
 
 use super::*;
 use crate::anchor;
+use crate::cohort::Batch;
 use crate::testing::{self, account, share_key, signer, Chain, FINE, HOUR, LEAST, SEAT_BOND};
 use crate::transcript::{SignedDeal, Transcript};
 
@@ -33,12 +34,12 @@ impl World {
         let secrets: Vec<_> = (0..SECRETS).map(|i| [i as u8 + 1; 32]).collect();
         let params = Params::new(6, 3).unwrap();
         let recipients = Recipients::new(params, (1..=6).map(|i| share_key(i).public()).collect()).unwrap();
-        let round = Round::new(anchor::scope(&chain.config(), cohort, 0), secrets.clone(), recipients).unwrap();
+        let round = Round::new(anchor::scope(&chain.config(), cohort, 0, None), secrets.clone(), recipients).unwrap();
         let deals: Vec<_> = params.seats().map(|seat| dkg::deal(&round, seat, rng).unwrap()).collect();
         let qualified = dkg::qualify(&round, &deals, &[]).unwrap();
         let publics = dkg::public_packages(&round, &qualified).unwrap();
         let shares = dkg::key_packages(&round, &qualified, &publics, 2, &share_key(2), rng).unwrap().unwrap();
-        let scope = anchor::scope(&chain.config(), cohort, 0);
+        let scope = anchor::scope(&chain.config(), cohort, 0, None);
         let sign = |deal: wardens_threshold::Deal| {
             let key = share_key(deal.dealer);
             SignedDeal::new(&scope, &secrets, deal, &key, rng).unwrap()
@@ -49,8 +50,12 @@ impl World {
             let key = transcript.keys[item];
             chain.write(id, &secret(State::Active { cohort, run: 0, item: item as u16, key }));
         }
+        let mut holder: Cohort = chain.read(&cohort);
+        holder.batches = vec![Batch { run: 0, secrets: SECRETS as u16, events: 0 }];
+        holder.held = SECRETS as u128;
+        chain.write(&cohort, &holder);
         let stage = Stage::Active { anchor: transcript.anchor() };
-        chain.write(&(cohort, 0), &Run { starter: 1, secrets: secrets.clone(), stage });
+        chain.write(&(cohort, 0), &Run { starter: 1, secrets: secrets.clone(), stage, source: None });
         Self { chain, transcript, secrets, shares }
     }
 
@@ -160,6 +165,9 @@ fn an_answer_shows_the_shares_asked_about() {
     let mut gone: Secret = world.chain.read(&world.secrets[0]);
     gone.state = State::Active { cohort: 9, run: 0, item: 0, key: [0; 32] };
     world.chain.write(&world.secrets[0], &gone);
+    let mut holder: Cohort = world.chain.read(&0);
+    (holder.batches[0].secrets, holder.held) = (SECRETS as u16 - 1, SECRETS as u128 - 1);
+    world.chain.write(&0, &holder);
     assert_eq!(world.answer(&other, Some(&world.prove(&other, &[0, 1]))), Err(Error::Invalid));
     world.answer(&other, Some(&world.prove(&other, &[1]))).unwrap();
 }
@@ -238,7 +246,7 @@ fn a_fine_leaves_a_waiting_draw_its_bond() {
     world.chain.now += 24 * HOUR;
     for (since, expected) in [(world.chain.now, Ok(())), (world.chain.now - 2 * HOUR, Err(Error::Frozen))] {
         let mut chain = world.chain.clone();
-        chain.write(&(), &Formation::Waiting { since, pool: root });
+        chain.write(&(), &Formation::Waiting { since, pool: root, seat: None });
         let (now, proof) = (chain.now, chain.proof(2));
         assert_eq!(chain.run(|store| lose_seat(store, now, &id, &proof)), expected);
         if expected.is_ok() {

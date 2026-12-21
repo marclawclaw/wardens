@@ -135,6 +135,10 @@ void WardensUiBackend::unbond(QString amount) {
     if (isContextReady()) modules().wardens_module.unbondAsyncResult(amount, started("unbond", {}));
 }
 
+void WardensUiBackend::leaveCohort(QString cohort) {
+    if (isContextReady()) modules().wardens_module.leave_cohortAsyncResult(cohort, started("leaveCohort", cohort));
+}
+
 void WardensUiBackend::collectBond() {
     if (isContextReady()) modules().wardens_module.collect_bondAsyncResult(started("collectBond", {}));
 }

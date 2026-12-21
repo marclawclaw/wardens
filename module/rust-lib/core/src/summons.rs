@@ -26,6 +26,8 @@ pub const MAX_ASKED: usize = 4;
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Summons {
     pub since: u64,
+    /// Whose seat it was. Whoever comes after does not have to answer.
+    pub warden: AccountId,
     pub secrets: Vec<SecretId>,
     pub over: bool,
 }
@@ -74,8 +76,8 @@ pub fn summon(
     let by = caller.account()?;
     let config = store.get::<Head>(&())?.config;
     let record: Cohort = store.get(&cohort)?;
-    let standing = record.warden(seat)?.standing;
-    if !matches!(record.phase, Phase::Open | Phase::Closed) || standing != Standing::Seated {
+    let warden = *record.warden(seat)?;
+    if !matches!(record.phase, Phase::Open | Phase::Closed) || warden.standing != Standing::Seated {
         return Err(Error::WrongState);
     }
     let repeated = secrets.iter().enumerate().any(|(i, secret)| secrets[..i].contains(secret));
@@ -83,7 +85,9 @@ pub fn summon(
         return Err(Error::Invalid);
     }
     for id in secrets {
-        if !matches!(store.get::<Secret>(id)?.state, State::Active { cohort: holder, .. } if holder == cohort) {
+        // One that came later has no shares of a batch before.
+        let held = |state| matches!(state, State::Active { cohort: holder, run, .. } if holder == cohort && run >= warden.from);
+        if !held(store.get::<Secret>(id)?.state) {
             return Err(Error::WrongState);
         }
     }
@@ -91,7 +95,7 @@ pub fn summon(
     if store.find::<Summons>(&id)?.is_some_and(|summons| !summons.over) {
         return Err(Error::Exists);
     }
-    store.put(&id, &Summons { since: now, secrets: secrets.to_vec(), over: false })?;
+    store.put(&id, &Summons { since: now, warden: warden.account, secrets: secrets.to_vec(), over: false })?;
     store.list(inbox(cohort, seat), by, true);
     store.pay(Payment::In { from: by, amount: config.summons_fee });
     Ok(())
@@ -118,7 +122,7 @@ pub fn answer(
         return Err(Error::Forbidden);
     }
     let mut summons: Summons = store.get(id)?;
-    if summons.over || now >= summons.since.saturating_add(config.answer_time) {
+    if summons.over || summons.warden != account || now >= summons.since.saturating_add(config.answer_time) {
         return Err(Error::WrongState);
     }
     // A secret may have left the cohort since the summons, and its shares with it.
@@ -158,15 +162,17 @@ pub fn answer(
 pub fn lose_seat(store: &mut Store, now: u64, id: &SummonsId, proof: &Proof) -> Result<(), Error> {
     let config = store.get::<Head>(&())?.config;
     let mut summons: Summons = store.get(id)?;
-    if summons.over || now < summons.since.saturating_add(config.answer_time) {
+    let warden = *store.get::<Cohort>(&id.cohort)?.warden(id.seat)?;
+    let its = warden.account == summons.warden;
+    if summons.over || its && now < summons.since.saturating_add(config.answer_time) {
         return Err(Error::WrongState);
     }
     summons.over = true;
     store.put(id, &summons)?;
     store.list(inbox(id.cohort, id.seat), id.by, false);
-    // Another summons, or a fault, may have come first. Then the fee goes back and that is all.
-    let seated = store.get::<Cohort>(&id.cohort)?.warden(id.seat)?.standing == Standing::Seated;
-    let reward = if seated { take_seat(store, now, id.cohort, id.seat, proof)? } else { 0 };
+    // Another summons, a fault, or another warden may have come first. Then the fee goes back and that is all.
+    let reward =
+        if its && warden.standing == Standing::Seated { take_seat(store, now, id.cohort, id.seat, proof)? } else { 0 };
     store.pay(Payment::Out { to: id.by, amount: config.summons_fee.saturating_add(reward) });
     Ok(())
 }

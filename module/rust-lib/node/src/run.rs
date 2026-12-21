@@ -11,9 +11,11 @@ use wardens_core::anchor::{self, Challenge, Proposal, Run, Stage, MAX_BATCH};
 use wardens_core::cohort::{Cohort, Phase, Standing};
 use wardens_core::message::Instruction;
 use wardens_core::program::{Config, Head, State};
-use wardens_core::transcript::{Anchor, Leaf, SignedDeal, Transcript};
+use wardens_core::transcript::{Anchor, Bytes32, Leaf, SignedDeal, Transcript};
+use wardens_threshold::reshare::Reshare;
 use wardens_threshold::{
-    dkg, Complaint, EncryptionSecret, KeyPackage, Point, PublicKeyPackage, Recipients, Round, Scope, Seat, SecretId,
+    dkg, Complaint, Deal, EncryptionSecret, KeyPackage, Point, PublicKeyPackage, Qualified, Recipients, Round, Scope,
+    Seat, SecretId,
 };
 
 use crate::cohorts::Membership;
@@ -55,12 +57,75 @@ impl Fetch {
 const MAX_OFFERS: usize = 4;
 const MAX_DEALS: usize = 4;
 
+/// What a run's deals are checked by: those of a DKG, or of a move, with the secrets' public data where they are.
+pub(crate) struct Making<'a> {
+    pub round: &'a Round,
+    /// For a move: by secret, its public data in the run it is from, and the seats that deal.
+    pub past: Option<(&'a [PublicKeyPackage], &'a [Seat])>,
+}
+
+impl Making<'_> {
+    fn reshare(&self) -> Result<Option<Reshare<'_>>> {
+        let Some((old, dealers)) = self.past else { return Ok(None) };
+        Reshare::new(self.round, old, dealers.to_vec()).map(Some).map_err(failed)
+    }
+
+    /// The deals that count so far. In a move, the run needs all of its dealers.
+    fn sound(&self, deals: &[Deal], complaints: &[Complaint]) -> Result<Qualified> {
+        match self.reshare()? {
+            Some(reshare) => Ok(reshare.sound(deals, complaints)),
+            None => dkg::qualify(self.round, deals, complaints).map_err(failed),
+        }
+    }
+
+    /// The deals that make the batch, or why they do not.
+    fn qualify(&self, deals: &[Deal], complaints: &[Complaint]) -> Result<Qualified> {
+        match self.reshare()? {
+            Some(reshare) => reshare.qualify(deals, complaints).map_err(failed),
+            None => dkg::qualify(self.round, deals, complaints).map_err(failed),
+        }
+    }
+
+    fn publics(&self, qualified: &Qualified) -> Result<Vec<PublicKeyPackage>> {
+        match self.reshare()? {
+            Some(reshare) => reshare.public_packages(qualified).map_err(failed),
+            None => dkg::public_packages(self.round, qualified).map_err(failed),
+        }
+    }
+
+    fn key_packages(
+        &self,
+        qualified: &Qualified,
+        publics: &[PublicKeyPackage],
+        seat: Seat,
+        key: &EncryptionSecret,
+        rng: &mut ChaCha20Rng,
+    ) -> Result<Result<Vec<KeyPackage>, Complaint>> {
+        match self.reshare()? {
+            Some(reshare) => reshare.key_packages(qualified, publics, seat, key, rng).map_err(failed),
+            None => dkg::key_packages(self.round, qualified, publics, seat, key, rng).map_err(failed),
+        }
+    }
+
+    /// `old` are the dealer's shares of the secrets that move, and nothing in a DKG.
+    fn deal(&self, seat: Seat, old: &[KeyPackage], rng: &mut ChaCha20Rng) -> Result<Deal> {
+        match self.reshare()? {
+            Some(reshare) => reshare.deal(old, rng).map_err(failed),
+            None => dkg::deal(self.round, seat, rng).map_err(failed),
+        }
+    }
+}
+
 /// A run under way.
 pub(crate) struct Work {
     pub run: u64,
-    record: Run,
+    pub record: Run,
     scope: Scope,
     round: Round,
+    /// By seat: the share keys of those who deal, and of those who receive.
+    keys: (Vec<Bytes32>, Vec<Bytes32>),
+    /// For a move: by secret, its public data where it is now, once this warden has the transcripts that show it.
+    pub past: Option<Vec<PublicKeyPackage>>,
     own: Option<DealId>,
     deals: BTreeMap<DealId, SignedDeal>,
     verdicts: BTreeSet<Seat>,
@@ -80,18 +145,34 @@ fn failed(error: impl std::fmt::Debug) -> String {
     format!("{error:?}")
 }
 
+/// `receivers` are the share keys of the seats that the run deals to.
 pub(crate) fn round(
     config: &Config,
     cohort: u64,
     run: u64,
-    record: &Cohort,
-    secrets: &[SecretId],
+    receivers: &[Bytes32],
+    record: &Run,
 ) -> Result<(Scope, Round)> {
-    let keys = record.seats.iter().map(|warden| Point::from_bytes(warden.share_key));
+    let keys = receivers.iter().map(|key| Point::from_bytes(*key));
     let keys = keys.collect::<Option<Vec<_>>>().ok_or("a share key is no point")?;
-    let scope = anchor::scope(config, cohort, run);
+    let scope = anchor::scope(config, cohort, run, record.source.as_ref());
     let recipients = Recipients::new(config.params, keys).map_err(failed)?;
-    Ok((scope, Round::new(scope, secrets.to_vec(), recipients).map_err(failed)?))
+    Ok((scope, Round::new(scope, record.secrets.clone(), recipients).map_err(failed)?))
+}
+
+/// What a run's deals are checked by. `past` is as in [`Work::past`], and must be there for a move.
+pub(crate) fn making<'a>(
+    round: &'a Round,
+    record: &'a Run,
+    past: Option<&'a [PublicKeyPackage]>,
+) -> Result<Making<'a>> {
+    let past = match &record.source {
+        Some(source) => {
+            Some((past.ok_or("the secrets' public data where they are is not known yet")?, &source.dealers[..]))
+        }
+        None => None,
+    };
+    Ok(Making { round, past })
 }
 
 enum Opened {
@@ -102,7 +183,7 @@ enum Opened {
 
 /// Checks that these deals, and all of them, make a batch, and opens `seat`'s shares.
 fn open(
-    round: &Round,
+    making: &Making,
     deals: &[SignedDeal],
     complaints: &[Complaint],
     seat: Seat,
@@ -110,17 +191,18 @@ fn open(
     rng: &mut ChaCha20Rng,
 ) -> Result<Opened> {
     let plain: Vec<_> = deals.iter().map(|signed| signed.deal.clone()).collect();
-    let qualified = dkg::qualify(round, &plain, complaints).map_err(failed)?;
+    let qualified = making.qualify(&plain, complaints)?;
     if qualified.dealers().len() != deals.len() {
         return Err(format!("deals that are at fault: {:?}", qualified.faults));
     }
-    let publics = dkg::public_packages(round, &qualified).map_err(failed)?;
-    let keys = match dkg::key_packages(round, &qualified, &publics, seat, key, rng).map_err(failed)? {
+    let publics = making.publics(&qualified)?;
+    let keys = match making.key_packages(&qualified, &publics, seat, key, rng)? {
         Ok(keys) => keys,
         Err(complaint) => return Ok(Opened::Wrong(complaint)),
     };
+    let round = making.round;
     let params = *round.recipients().params();
-    let transcript = Transcript::new(params, round.secrets().len(), &qualified, deals).ok_or("not a DKG's deals")?;
+    let transcript = Transcript::new(params, round.secrets().len(), &qualified, deals).ok_or("not the run's deals")?;
     Ok(Opened::Sound(Batch { transcript, keys, publics }))
 }
 
@@ -138,6 +220,18 @@ impl Work {
                 Stage::Failed { .. } => "failed",
             }
             .into(),
+        }
+    }
+
+    pub fn making(&self) -> Result<Making<'_>> {
+        making(&self.round, &self.record, self.past.as_deref())
+    }
+
+    /// The seats that are to deal.
+    pub fn dealers(&self, cohort: &Cohort) -> Vec<Seat> {
+        match &self.record.source {
+            Some(source) => source.dealers.clone(),
+            None => (1..).zip(&cohort.seats).filter(|(_, w)| w.standing == Standing::Seated).map(|(s, _)| s).collect(),
         }
     }
 
@@ -200,21 +294,18 @@ impl Work {
         }
     }
 
-    fn take_deal(&mut self, cohort: &Cohort, deal: SignedDeal) {
+    pub fn take_deal(&mut self, cohort: &Cohort, deal: SignedDeal) {
         let id = deal_id(&deal);
         self.wanted.remove(&id);
-        if self.deals.contains_key(&id) {
+        if self.deals.contains_key(&id) || !self.dealers(cohort).contains(&id.0) {
             return;
         }
-        let Ok(dealer) = cohort.warden(id.0) else { return };
-        let Some(key) = Point::from_bytes(dealer.share_key) else { return };
+        let key = usize::from(id.0).checked_sub(1).and_then(|position| self.keys.0.get(position));
+        let Some(key) = key.and_then(|key| Point::from_bytes(*key)) else { return };
         // A dealer makes one. A second shows that it plays tricks, and more are kept only if someone says that they count.
         let known = self.deals.keys().filter(|(known, _)| *known == id.0).count();
         let offered = self.offers.values().flatten().flatten().any(|offered| *offered == id);
-        if dealer.standing == Standing::Seated
-            && (known < 2 || offered && known < MAX_DEALS)
-            && deal.holds(&self.scope, &self.record.secrets, &key)
-        {
+        if (known < 2 || offered && known < MAX_DEALS) && deal.holds(&self.scope, &self.record.secrets, &key) {
             self.deals.insert(id, deal);
         }
     }
@@ -254,19 +345,38 @@ impl Node {
                 for digest in work.files.iter().filter(|digest| active != Some(**digest)) {
                     self.vault.remove(&batch_file(number, work.run, digest))?;
                 }
+                if let Some(source) = &work.record.source {
+                    match stage {
+                        // The secrets are somewhere else now.
+                        Stage::Active { .. } => self.changed.extend(work.record.secrets.iter().copied()),
+                        Stage::Failed { .. } => {
+                            self.count_failure(source, |seat| work.deals.keys().any(|(dealer, _)| *dealer == seat))
+                        }
+                        _ => {}
+                    }
+                }
             }
+            member.partners.clear();
             return Ok(());
         };
         let record: Run = reader.get(&(number, run))?;
+        let other = record.source.as_ref().map(|source| source.cohort).filter(|source| *source != number);
+        let other: Option<Cohort> = other.map(|source| reader.get(&source)).transpose()?;
+        if let (Some(source), Some(record)) = (&record.source, &other) {
+            member.partners = self.chats(reader, source.cohort, record)?.into_iter().flatten().collect();
+        }
         match &mut member.work {
             Some(work) if work.run == run => work.record = record,
             _ => {
-                let (scope, round) = round(&head.config, number, run, &member.record, &record.secrets)?;
+                let keys = anchor::share_keys(run, &member.record, other.as_ref()).map_err(failed)?;
+                let (scope, round) = round(&head.config, number, run, &keys.1, &record)?;
                 member.work = Some(Work {
                     run,
                     record,
                     scope,
                     round,
+                    keys,
+                    past: None,
                     own: None,
                     deals: BTreeMap::new(),
                     verdicts: BTreeSet::new(),
@@ -298,34 +408,61 @@ impl Node {
         let (Stage::Active { anchor } | Stage::Anchored { anchor, .. }) = &record.stage else {
             return Err(format!("run {run} made no secrets"));
         };
-        let batch = self.read_batch(&head.config, number, member, run, &record.secrets, anchor)?;
+        let batch = self.read_batch(reader, head, number, member, run, &record, anchor)?;
         member.batches.insert(run, batch.ok_or_else(|| format!("this warden has no shares of run {run}"))?);
         Ok(())
     }
 
-    fn read_batch(
+    /// The round of one of the cohort's runs, and the public data that a move's deals are checked by.
+    fn past_round(
         &mut self,
-        config: &Config,
+        reader: &Reader,
+        head: &Head,
         number: u64,
         member: &Membership,
         run: u64,
-        secrets: &[SecretId],
+        record: &Run,
+    ) -> Result<(Round, Option<Vec<PublicKeyPackage>>)> {
+        let receivers = anchor::share_keys(run, &member.record, None).map_err(failed)?.1;
+        let (_, round) = round(&head.config, number, run, &receivers, record)?;
+        let past = match &record.source {
+            Some(source) => {
+                let past = self.past(reader, head, source)?;
+                Some(past.ok_or_else(|| format!("waiting for the transcripts that run {run} moved secrets from"))?)
+            }
+            None => None,
+        };
+        Ok((round, past))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_batch(
+        &mut self,
+        reader: &Reader,
+        head: &Head,
+        number: u64,
+        member: &Membership,
+        run: u64,
+        record: &Run,
         anchor: &Anchor,
     ) -> Result<Option<Batch>> {
         let Some(file) = self.vault.load(&batch_file(number, run, &anchor::digest(anchor)))? else {
             return Ok(None);
         };
         let deals: Vec<SignedDeal> = borsh::from_slice(&file).map_err(failed)?;
-        let (_, round) = round(config, number, run, &member.record, secrets)?;
-        match open(&round, &deals, &[], member.seat, &self.key, &mut self.rng)? {
+        let (round, past) = self.past_round(reader, head, number, member, run, record)?;
+        let making = making(&round, record, past.as_deref())?;
+        match open(&making, &deals, &[], member.seat, &self.key, &mut self.rng)? {
             Opened::Sound(batch) if batch.transcript.anchor() == *anchor => Ok(Some(batch)),
             _ => Err(format!("the file of run {run} is not the anchored batch")),
         }
     }
 
     /// Deletes a batch's deals.
-    pub(crate) fn drop_batch(&self, cohort: u64, number: u64, run: &Run) -> Result<()> {
+    /// Deletes a batch's deals, and with them this warden's shares. Its rows stay, for audits.
+    pub(crate) fn drop_batch(&self, reader: &Reader, cohort: u64, number: u64, run: &Run) -> Result<()> {
         let (Stage::Active { anchor } | Stage::Anchored { anchor, .. }) = &run.stage else { return Ok(()) };
+        self.keep_rows(reader, cohort, number)?;
         self.vault.remove(&batch_file(cohort, number, &anchor::digest(anchor)))
     }
 
@@ -399,8 +536,12 @@ impl Node {
         member: &mut Membership,
         now: u64,
     ) -> Result<()> {
+        // A warden that came later has no shares of what was there before.
+        let from = member.record.warden(member.seat).map_err(failed)?.from;
         let runs = self.secrets.values().filter_map(|(_, secret)| match secret.state {
-            State::Active { cohort: own, run, .. } if own == cohort && !member.kept.contains(&run) => Some(run),
+            State::Active { cohort: own, run, .. } if own == cohort && run >= from && !member.kept.contains(&run) => {
+                Some(run)
+            }
             _ => None,
         });
         for run in runs.collect::<BTreeSet<_>>() {
@@ -409,8 +550,9 @@ impl Node {
             let digest = anchor::digest(anchor);
             if self.vault.load(&batch_file(cohort, run, &digest))?.is_none() {
                 let Some(deals) = self.fetch(chat, cohort, member, run, anchor, now)? else { continue };
-                let (_, round) = round(&head.config, cohort, run, &member.record, &record.secrets)?;
-                match open(&round, &deals, &[], member.seat, &self.key, &mut self.rng)? {
+                let (round, past) = self.past_round(reader, head, cohort, member, run, &record)?;
+                let making = making(&round, &record, past.as_deref())?;
+                match open(&making, &deals, &[], member.seat, &self.key, &mut self.rng)? {
                     Opened::Sound(batch) if batch.transcript.anchor() == *anchor => {
                         self.keep_batch(cohort, run, &digest, &deals)?;
                         self.note(now, format!("got the shares of run {run} of cohort {cohort}"));
@@ -438,12 +580,18 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         let Some(mut work) = member.work.take() else { return self.start(reader, head, number, member, now) };
+        if let (Some(source), None) = (&work.record.source, &work.past) {
+            match self.past(reader, head, source) {
+                Ok(past) => work.past = past,
+                Err(error) => self.note(now, format!("cohort {number}: {error}")),
+            }
+        }
         let result = match work.record.stage.clone() {
             Stage::Dealing { since } if now >= since.saturating_add(head.config.run_time) => {
                 let what = format!("give up on run {} of cohort {number}", work.run);
                 self.close_run(reader, number, member, &work, &what, now)
             }
-            Stage::Dealing { since } => self.deal(reader, chat, number, member, &mut work, since, now),
+            Stage::Dealing { since } => self.deal(reader, chat, head, number, member, &mut work, since, now),
             Stage::Anchored { since, anchor, .. } => {
                 let checked = self.contest(reader, chat, number, member, &mut work, &anchor, now);
                 if now >= since.saturating_add(head.config.challenge_time) {
@@ -463,6 +611,10 @@ impl Node {
         let stalled = member.record.warden(member.seat).map_err(failed)?.stalled;
         // Without a quorum to talk to, it would come to nothing.
         if member.record.phase != Phase::Open || stalled || member.present < head.config.quorum.into() {
+            return Ok(());
+        }
+        // First every seat has shares of what the cohort holds. New secrets wait.
+        if self.start_repair(reader, head, number, member, now)? {
             return Ok(());
         }
         let mut oldest = u64::MAX;
@@ -514,18 +666,28 @@ impl Node {
         &mut self,
         reader: &Reader,
         chat: &dyn Chat,
+        head: &Head,
         number: u64,
         member: &mut Membership,
         work: &mut Work,
         since: u64,
         now: u64,
     ) -> Result<()> {
-        if member.group.is_none() {
+        // A move's deals cannot be checked without the public data of the secrets that move.
+        if member.group.is_none() || work.making().is_err() {
             return Ok(());
         }
         let run = work.run;
-        if work.own.is_none() {
-            let deal = self.own_deal(number, member.seat, work)?;
+        let dealers = work.dealers(&member.record);
+        // A closed cohort's wardens deal to its heir from outside.
+        let deals = dealers.contains(&member.seat) && work.record.source.as_ref().is_none_or(|s| s.cohort == number);
+        if deals && work.own.is_none() {
+            let old = match &work.record.source {
+                Some(source) => self.old_keys(reader, head, number, member, source)?,
+                None => Vec::new(),
+            };
+            let deal =
+                self.own_deal(number, run, &work.making()?, &work.scope, &work.record.secrets, member.seat, &old)?;
             let id = deal_id(&deal);
             self.say(chat, number, member, About::Run { run, said: Said::Deal(deal.clone()) }, now)?;
             work.deals.insert(id, deal);
@@ -534,7 +696,7 @@ impl Node {
         self.give(chat, number, member, work, now)?;
 
         let seated: BTreeSet<_> = member.seated().collect();
-        let dealt = seated.iter().all(|seat| work.deals.keys().any(|(dealer, _)| dealer == seat));
+        let dealt = dealers.iter().all(|seat| work.deals.keys().any(|(dealer, _)| dealer == seat));
         let deadline = since.saturating_add(self.timing.deal);
         if !work.verdicts.contains(&member.seat) && (dealt || now >= deadline) {
             self.judge(chat, number, member, work, now)?;
@@ -555,13 +717,23 @@ impl Node {
 
     /// This warden's deal, made once. It is in a file before anyone sees it, since a dealer that makes two in a run is at
     /// fault.
-    fn own_deal(&mut self, cohort: u64, seat: Seat, work: &Work) -> Result<SignedDeal> {
-        let file = deal_file(cohort, work.run);
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn own_deal(
+        &mut self,
+        cohort: u64,
+        run: u64,
+        making: &Making,
+        scope: &Scope,
+        secrets: &[SecretId],
+        seat: Seat,
+        old: &[KeyPackage],
+    ) -> Result<SignedDeal> {
+        let file = deal_file(cohort, run);
         if let Some(saved) = self.vault.load(&file)? {
             return borsh::from_slice(&saved).map_err(failed);
         }
-        let deal = dkg::deal(&work.round, seat, &mut self.rng).map_err(failed)?;
-        let signed = SignedDeal::new(&work.scope, &work.record.secrets, deal, &self.key, &mut self.rng);
+        let deal = making.deal(seat, old, &mut self.rng)?;
+        let signed = SignedDeal::new(scope, secrets, deal, &self.key, &mut self.rng);
         let signed = signed.ok_or("this deal cannot be signed")?;
         self.vault.save(&file, &borsh::to_vec(&signed).map_err(failed)?)?;
         Ok(signed)
@@ -604,7 +776,7 @@ impl Node {
     ) -> Result<()> {
         let chosen = work.chosen();
         let plain: Vec<_> = chosen.iter().map(|signed| signed.deal.clone()).collect();
-        let qualified = dkg::qualify(&work.round, &plain, &work.complaints).map_err(failed)?;
+        let qualified = work.making()?.sound(&plain, &work.complaints)?;
         let found = work.round.complaints(&qualified, member.seat, &self.key, &mut self.rng).map_err(failed)?;
         for complaint in &found {
             self.note(now, format!("cohort {number}: seat {} dealt this warden a wrong share", complaint.accused));
@@ -627,7 +799,7 @@ impl Node {
     ) -> Result<()> {
         let chosen = work.chosen();
         let plain: Vec<_> = chosen.iter().map(|signed| signed.deal.clone()).collect();
-        let qualified = dkg::qualify(&work.round, &plain, &work.complaints).map_err(failed)?;
+        let qualified = work.making()?.sound(&plain, &work.complaints)?;
         let dealers: BTreeSet<_> = qualified.dealers().into_iter().collect();
         let offer: Vec<_> = chosen.iter().map(deal_id).filter(|(dealer, _)| dealers.contains(dealer)).collect();
         self.say(chat, number, member, About::Run { run: work.run, said: Said::Accept(offer.clone()) }, now)?;
@@ -658,7 +830,8 @@ impl Node {
                     continue;
                 }
             };
-            match open(&work.round, &deals, &work.complaints, member.seat, &self.key, &mut self.rng) {
+            let opened = open(&work.making()?, &deals, &work.complaints, member.seat, &self.key, &mut self.rng);
+            match opened {
                 Ok(Opened::Sound(batch)) => {
                     let anchor = batch.transcript.anchor();
                     let digest = anchor::digest(&anchor);
@@ -751,7 +924,8 @@ impl Node {
             found.extend(self.fetch(chat, cohort, member, run, anchor, now)?);
         }
         for deals in found {
-            match open(&work.round, &deals, &[], member.seat, &self.key, &mut self.rng)? {
+            let opened = open(&work.making()?, &deals, &[], member.seat, &self.key, &mut self.rng)?;
+            match opened {
                 Opened::Sound(batch) if batch.transcript.anchor() == *anchor => {
                     self.keep_batch(cohort, run, &digest, &deals)?;
                     work.files.insert(digest);
@@ -760,7 +934,8 @@ impl Node {
                 }
                 Opened::Sound(_) => {}
                 Opened::Wrong(complaint) => {
-                    let Some(challenge) = share_challenge(&work.round, &deals, anchor, &complaint)? else { continue };
+                    let challenge = share_challenge(&work.making()?, &deals, anchor, &complaint)?;
+                    let Some(challenge) = challenge else { continue };
                     let what = format!("challenge seat {}'s share in run {run} of cohort {cohort}", complaint.accused);
                     return self.act(reader.0, now, &what, Instruction::Challenge { cohort, run, challenge }).map(drop);
                 }
@@ -773,27 +948,31 @@ impl Node {
 /// A complaint as LEZ takes it, about a transcript that only its receiver knows to be wrong. `None` if the anchor is of
 /// other deals.
 fn share_challenge(
-    round: &Round,
+    making: &Making,
     deals: &[SignedDeal],
     anchor: &Anchor,
     complaint: &Complaint,
 ) -> Result<Option<Challenge>> {
     let plain: Vec<_> = deals.iter().map(|signed| signed.deal.clone()).collect();
-    let qualified = dkg::qualify(round, &plain, &[]).map_err(failed)?;
+    let qualified = making.sound(&plain, &[])?;
+    let round = making.round;
     let params = *round.recipients().params();
-    let transcript = Transcript::new(params, round.secrets().len(), &qualified, deals).ok_or("not a DKG's deals")?;
+    let transcript = Transcript::new(params, round.secrets().len(), &qualified, deals).ok_or("not the run's deals")?;
     if transcript.anchor() != *anchor {
         return Ok(None);
     }
     let dealer = anchor.dealers.iter().position(|dealer| *dealer == complaint.accused).ok_or("no such dealer")? as u16;
     let secret = complaint.item as u16;
     let piece = |leaf| transcript.piece(leaf).ok_or("the transcript has no such leaf");
+    let deal = deals.iter().find(|signed| signed.deal.dealer == complaint.accused).ok_or("no such deal")?;
+    let shares = deal.deal.secrets.get(complaint.item as usize).ok_or("no such secret")?.shares.clone();
     Ok(Some(Challenge::Share {
         secret,
         dealer,
         seat: complaint.seat,
         header: piece(Leaf::Header(dealer))?,
         dealt: piece(Leaf::Dealt(secret, dealer))?,
+        shares,
         opening: complaint.opening,
     }))
 }

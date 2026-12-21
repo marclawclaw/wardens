@@ -9,6 +9,7 @@ pub mod audit;
 mod cohorts;
 mod duties;
 pub mod ledger;
+mod moves;
 mod release;
 mod run;
 pub mod talk;
@@ -31,7 +32,7 @@ use wardens_threshold::{share_key, EncryptionSecret, SecretId};
 use cohorts::Membership;
 use ledger::{prepare, Ledger, Reader};
 use release::Sighting;
-use talk::{Assembly, Talk};
+use talk::{About, Assembly, Talk};
 
 /// An account's address in Logos Chat.
 pub type Address = [u8; 32];
@@ -165,6 +166,9 @@ pub struct Node {
     due: BTreeMap<String, u64>,
     tried: BTreeMap<String, u64>,
     events: VecDeque<Event>,
+    lineage: moves::Lineage,
+    /// Each secret's request number, for those that come to one of this warden's cohorts later.
+    numbers: BTreeMap<SecretId, u64>,
 }
 
 const KEY_FILE: &str = "share-key";
@@ -225,6 +229,8 @@ impl Node {
             due: BTreeMap::new(),
             tried: BTreeMap::new(),
             events: VecDeque::new(),
+            lineage: moves::Lineage::default(),
+            numbers: BTreeMap::new(),
         })
     }
 
@@ -233,10 +239,15 @@ impl Node {
     /// Anyone can write to this warden. Only who has a seat with it is listened to, and no seat can take up the room of
     /// another.
     pub fn hear(&mut self, from: Address, group: &str, text: &str, now: u64) {
-        if from == self.chat || !self.cohorts.values().any(|member| member.has_seat(&from)) {
+        if from == self.chat || !self.knows(&from) {
             return;
         }
         let Some(talk) = self.assembly.take(from, text) else { return };
+        match talk.about {
+            About::Ask { of, run } => return self.take_ask(from, of, run),
+            About::Row { of, run, row } => return self.take_row(of, run, row),
+            _ => {}
+        }
         let Some(member) = self.cohorts.get_mut(&talk.cohort) else { return };
         member.hear_in(&from, group, now);
         if let Some(talk) = member.hear(&from, talk, now) {
@@ -249,7 +260,9 @@ impl Node {
 
     /// Whose messages this node takes in.
     pub fn wardens(&self) -> BTreeSet<Address> {
-        self.cohorts.values().flat_map(Membership::addresses).filter(|address| *address != self.chat).collect()
+        let partners = self.cohorts.values().flat_map(|member| member.partners.iter().copied());
+        let addresses = self.cohorts.values().flat_map(Membership::addresses).chain(partners);
+        addresses.filter(|address| *address != self.chat).collect()
     }
 
     /// Looks at everything once, and does what is due.
@@ -278,6 +291,7 @@ impl Node {
         for number in numbers {
             failed.extend(self.serve(&reader, chat, &head, number, now));
         }
+        failed.extend(self.exchange_rows(&reader, &head, chat, now).err());
         failed.into_iter().for_each(|error| self.note(now, error));
         let day = 24 * 3_600_000;
         self.due.retain(|_, since| now.saturating_sub(*since) < day);
@@ -407,7 +421,7 @@ impl Node {
 
     /// Where this warden is in its work.
     pub fn status(&self) -> Status {
-        let cohorts = self.cohorts.iter().map(|(&number, member)| member.status(number, &self.secrets)).collect();
+        let cohorts = self.cohorts.iter().map(|(&number, member)| member.status(number, self.account, &self.secrets)).collect();
         Status {
             account: hex::encode(self.account),
             chat: hex::encode(self.chat),
@@ -441,6 +455,9 @@ pub struct CohortStatus {
     pub cohort: u64,
     pub seat: u16,
     pub phase: String,
+    /// Whether this warden still has the seat, and whether it asked for another to take it.
+    pub seated: bool,
+    pub leaving: bool,
     /// The chat this warden uses, if there is one.
     pub group: Option<String>,
     /// Seats in that group, this one included, and those of them that were heard there lately.

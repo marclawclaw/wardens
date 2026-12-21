@@ -53,6 +53,7 @@ async fn main() -> Result<()> {
         fee: 10_000,
         fine: 1_000,
         reward: 25,
+        leak_reward: 50,
         summons_fee: 100,
         answer_time: 5 * MINUTE,
         beacon_source: me,

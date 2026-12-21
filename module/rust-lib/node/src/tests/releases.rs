@@ -8,7 +8,7 @@ use wardens_threshold::{Seat, WireScalar};
 
 use super::audits::recipient;
 use super::*;
-use crate::audit::{audit, open_release, Dossier, Finding};
+use crate::audit::{audit, open_release, Dossier, Finding, MAX_HOPS};
 use crate::release::Duty;
 
 pub(super) const RELEASE: u8 = 0;
@@ -379,11 +379,12 @@ fn a_dossier_made_to_take_long_is_refused() {
     let most = Dossier::most(&world.get::<Head>(&()).config);
     assert!((borsh::to_vec(&good).unwrap().len() as u64) < most);
     // One with all the secrets that a run takes is larger in proportion.
-    let deals: u64 = good.deals.iter().map(|deal| borsh::to_vec(deal).unwrap().len() as u64).sum();
-    assert!(deals / secrets.len() as u64 * MAX_BATCH as u64 + borsh::to_vec(&good.draw).unwrap().len() as u64 <= most);
-    assert!(Dossier::most(&config(32, 22)) < 8 << 20);
+    let rows: u64 = good.runs.iter().flatten().map(|row| borsh::to_vec(row).unwrap().len() as u64).sum();
+    let hop = rows / secrets.len() as u64 * MAX_BATCH as u64 + borsh::to_vec(&good.draw).unwrap().len() as u64;
+    assert!(hop * MAX_HOPS as u64 <= most);
+    assert!(Dossier::most(&config(32, 22)) / (MAX_HOPS as u64) < 8 << 20);
     let mut repeated = good.clone();
-    repeated.deals.push(good.deals[0].clone());
+    repeated.runs[0].push(good.runs[0][0].clone());
     let audit = audit(&world.lez, &secrets[0], Some(&repeated), None).unwrap();
     assert_eq!(audit.finding, Finding::Unknown);
 }

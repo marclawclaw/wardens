@@ -76,10 +76,15 @@ impl<'a> Reshare<'a> {
         Some(Constants::Fixed(expected.collect::<Option<_>>()?))
     }
 
+    /// Those of the deals that are sound, whether or not they are all that it takes, for [`Round::complaints`].
+    pub fn sound(&self, deals: &[Deal], complaints: &[Complaint]) -> Qualified {
+        self.round.qualify(deals, complaints, |dealer| self.constants(dealer))
+    }
+
     /// All of `S`, or [`Error::Blamed`] with the seats to leave out of the next attempt. Call it once the round's
     /// deadline is past: a seat that has not dealt yet counts as missing.
     pub fn qualify(&self, deals: &[Deal], complaints: &[Complaint]) -> Result<Qualified, Error> {
-        let mut qualified = self.round.qualify(deals, complaints, |dealer| self.constants(dealer));
+        let mut qualified = self.sound(deals, complaints);
         let silent = self.dealers.iter().filter(|seat| !deals.iter().any(|deal| deal.dealer == **seat));
         qualified.faults.extend(silent.map(|&seat| (seat, Fault::Missing)));
         if !qualified.faults.is_empty() {

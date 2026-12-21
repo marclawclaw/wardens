@@ -118,7 +118,7 @@ fn drawn_wardens_form_a_cohort() {
         })
     );
     assert_eq!(chain.form(cohort), Err(Error::WrongState));
-    assert_eq!(chain.ready(cohort, 1), Err(Error::WrongState));
+    assert_eq!(chain.ready(cohort, 1), Err(Error::Exists));
     assert_eq!(chain.start(), Err(Error::WrongState), "there is room enough");
 }
 

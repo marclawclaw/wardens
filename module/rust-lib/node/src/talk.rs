@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use borsh::{BorshDeserialize, BorshSerialize};
-use wardens_core::transcript::SignedDeal;
+use wardens_core::transcript::{Row, SignedDeal};
 use wardens_threshold::{Complaint, Seat};
 
 use crate::{sha256, Address, Chat, Result};
@@ -34,6 +34,10 @@ pub enum About {
     Kept { run: u64, deal: SignedDeal },
     /// Something about a run.
     Run { run: u64, said: Said },
+    /// The sender wants the rows of a run of cohort `of`, to check a move of its secrets. Not sent to a group.
+    Ask { of: u64, run: u64 },
+    /// One of them. Not sent to a group either.
+    Row { of: u64, run: u64, row: Row },
 }
 
 #[allow(clippy::large_enum_variant)]

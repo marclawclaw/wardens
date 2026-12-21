@@ -98,6 +98,60 @@ pub fn verify(root: &Node, beacon: &[u8; 32], seats: usize, proofs: &[Proof]) ->
     Ok(drawn.iter().map(|interval| interval.warden).collect())
 }
 
+/// Draws until a warden comes up that is none of `others`. Returns it.
+fn walk_past(
+    root: &Node,
+    beacon: &[u8; 32],
+    others: &[AccountId],
+    mut next: impl FnMut(u128) -> Result<Interval, Error>,
+) -> Result<AccountId, Error> {
+    // The same walk, for as many seats as it takes: it stops at the first that is not one of them.
+    let mut found = None;
+    let walked = walk(root, beacon, others.len() + 1, |point| {
+        if found.is_some() {
+            return Err(Error::Unfilled);
+        }
+        let interval = next(point)?;
+        found = Some(interval.warden).filter(|warden| !others.contains(warden));
+        Ok(interval)
+    });
+    match found {
+        Some(warden) => Ok(warden),
+        None => Err(walked.err().unwrap_or(Error::Unfilled)),
+    }
+}
+
+/// Checks the draw of one warden more, for a cohort of `others`: a proof for each warden drawn, up to the first that is
+/// not one of them. Returns that one.
+pub fn verify_other(
+    root: &Node,
+    beacon: &[u8; 32],
+    others: &[AccountId],
+    proofs: &[Proof],
+) -> Result<AccountId, Error> {
+    let mut proofs = proofs.iter();
+    let found = walk_past(root, beacon, others, |point| {
+        let interval = proofs.next().ok_or(Error::WrongWarden)?.verify(root)?.ok_or(Error::WrongWarden)?;
+        if !interval.contains(point) {
+            return Err(Error::WrongWarden);
+        }
+        Ok(interval)
+    })?;
+    proofs.next().is_none().then_some(found).ok_or(Error::WrongWarden)
+}
+
+/// The proofs of such a draw.
+pub fn prove_other(pool: &Pool, beacon: &[u8; 32], others: &[AccountId]) -> Result<Vec<Proof>, Error> {
+    let (root, _) = pool.prove(&[])?;
+    let mut slots = Vec::new();
+    walk_past(&root, beacon, others, |point| {
+        let slot = pool.find(point).ok_or(Error::Unfilled)?;
+        slots.push(slot);
+        pool.prove(&[slot])?.1[0].verify(&root)?.ok_or(Error::WrongWarden)
+    })?;
+    Ok(pool.prove(&slots)?.1)
+}
+
 /// The proofs of a draw, for whoever posts it.
 pub fn prove(pool: &Pool, beacon: &[u8; 32], seats: usize) -> Result<Vec<Proof>, Error> {
     let (root, _) = pool.prove(&[])?;

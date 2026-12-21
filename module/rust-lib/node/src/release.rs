@@ -98,7 +98,7 @@ impl Node {
                 return Ok(());
             }
         }
-        self.drop_batch(cohort, event.run, &run)
+        self.drop_batch(reader, cohort, event.run, &run)
     }
 
     /// Does this warden's part for each event.
@@ -163,7 +163,9 @@ impl Node {
         if good.len() >= t {
             return self.complete(reader, head, member, number, &event, &good[..t], now);
         }
-        let standing = member.record.warden(member.seat).map_err(|error| format!("{error:?}"))?.standing;
+        // The seat's part is of whoever had it when the batch was made.
+        let holder = *member.record.holder(member.seat, event.run).map_err(|error| format!("{error:?}"))?;
+        let standing = if holder.account == self.account { holder.standing } else { Standing::Excluded };
         if !given.contains_key(&member.seat) && standing != Standing::Excluded {
             // `t` of them at once, and the others one by one while there are too few.
             let place = rank(&format!("give for event {number}"), usize::from(member.seat) - 1, member.seats());
@@ -174,10 +176,13 @@ impl Node {
                 return self.give_part(reader, head, cohort, member, number, &event, now);
             }
         }
-        if standing != Standing::Seated || now < deadline(&head.config, &event, given.values()) {
+        let seated = member.record.warden(member.seat).is_ok_and(|warden| warden.account == self.account);
+        if !seated || standing != Standing::Seated || now < deadline(&head.config, &event, given.values()) {
             return Ok(());
         }
-        let missing: Vec<_> = member.seated().filter(|seat| !given.contains_key(seat)).collect();
+        // A warden that came after the batch does not owe it.
+        let owes = |seat: &Seat| member.record.warden(*seat).is_ok_and(|warden| warden.from <= event.run);
+        let missing: Vec<_> = member.seated().filter(|seat| !given.contains_key(seat) && owes(seat)).collect();
         for seat in missing.into_iter().filter(|seat| *seat != member.seat) {
             let what = format!("take seat {seat} of cohort {cohort}, which gave nothing for event {number}");
             if !self.my_turn(&what, usize::from(member.seat) - 1, member.seats(), self.timing.turn, now) {

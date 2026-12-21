@@ -136,6 +136,10 @@ pub struct Config {
     /// What a warden earns for its part in an event. It should cover the transaction. Whoever raises an event pays it for
     /// every seat, and gets back what nobody earned.
     pub event_fee: u128,
+    /// What whoever shows that it has a warden's share gets of the warden's bond, in percent. The more it is, the less any
+    /// two wardens can trust each other to pool their shares. At 100, a warden can show its own from another account to get
+    /// its bond out before its time.
+    pub leak_reward: u8,
 }
 
 impl Config {
@@ -157,6 +161,7 @@ impl Config {
             && self.draw_time < self.unbonding_time
             && self.fee <= MILLION
             && self.reward <= 100
+            && self.leak_reward <= 100
     }
 }
 
@@ -273,7 +278,7 @@ impl Capacities {
     }
 
     /// Keeps these capacities for an assignment to go by, under their digest.
-    fn keep(&self, store: &mut Store, now: u64) -> Result<[u8; 32], Error> {
+    pub(crate) fn keep(&self, store: &mut Store, now: u64) -> Result<[u8; 32], Error> {
         let digest = self.digest();
         let known = store.find::<Snapshot>(&digest)?;
         // One that comes back after a while is new again.
@@ -541,19 +546,40 @@ pub fn order(id: &SecretId, beacon: &Beacon, capacities: Capacities) -> impl Ite
 /// fee for as much capacity, or loses enough seats to close the cohort. If no cohort has room, the secret waits as if
 /// requested now, and the result is `None`.
 pub fn assign(store: &mut Store, now: u64, id: &SecretId, beacon: u64) -> Result<Option<u64>, Error> {
-    let mut head: Head = store.get(&())?;
     let mut secret: Secret = store.get(id)?;
     let State::Pending { since, capacities } = secret.state else {
         return Err(Error::WrongState);
     };
-    let randomness = first_beacon_after(store, &head.config, beacon, since)?;
+    let drawn = Drawn { since, capacities, beacon };
+    let (cohort, current) = draw_cohort(store, now, id, &drawn, secret.reservation)?;
+    secret.state = match cohort {
+        Some(cohort) => {
+            secret.drawn = Some(drawn);
+            State::Assigned { cohort, since: now, run: None }
+        }
+        None => State::Pending { since: now, capacities: current.digest() },
+    };
+    store.put(id, &secret)?;
+    Ok(cohort)
+}
 
+/// Finds a cohort with room for `needed` of each seat's bond, and sets that aside. `id` is what the order goes by. Returns
+/// the capacities as they are after, and no cohort if none has room.
+pub(crate) fn draw_cohort(
+    store: &mut Store,
+    now: u64,
+    id: &[u8; 32],
+    drawn: &Drawn,
+    needed: u128,
+) -> Result<(Option<u64>, Capacities), Error> {
+    let mut head: Head = store.get(&())?;
+    let randomness = first_beacon_after(store, &head.config, drawn.beacon, drawn.since)?;
     let mut current: Capacities = store.get(&())?;
-    let snapshot = store.get::<Snapshot>(&capacities)?.capacities;
+    let snapshot = store.get::<Snapshot>(&drawn.capacities)?.capacities;
     for cohort in order(id, &randomness, snapshot) {
         let Some(position) = current.0.iter().position(|capacity| capacity.cohort == cohort) else { continue };
         // First what needs no other record: there can be many full cohorts.
-        if current.0[position].free < secret.reservation {
+        if current.0[position].free < needed {
             continue;
         }
         if store.get::<Cohort>(&cohort)?.phase != Phase::Open {
@@ -561,18 +587,14 @@ pub fn assign(store: &mut Store, now: u64, id: &SecretId, beacon: u64) -> Result
             current.0.remove(position);
             continue;
         }
-        current.0[position].free -= secret.reservation;
-        secret.state = State::Assigned { cohort, since: now, run: None };
-        secret.drawn = Some(Drawn { since, capacities, beacon });
+        current.0[position].free -= needed;
         current.save(store, now)?;
-        store.put(id, &secret)?;
-        return Ok(Some(cohort));
+        return Ok((Some(cohort), current));
     }
     head.short = true;
     store.put(&(), &head)?;
-    secret.state = State::Pending { since: now, capacities: current.save(store, now)? };
-    store.put(id, &secret)?;
-    Ok(None)
+    current.save(store, now)?;
+    Ok((None, current))
 }
 
 /// Anyone has a secret that its cohort did not make wait for another, as if requested now: if the cohort is closed, or if it
@@ -613,7 +635,7 @@ pub fn reassign(store: &mut Store, now: u64, id: &SecretId) -> Result<(), Error>
 }
 
 /// What room a closed cohort had left does not count any more.
-fn unlist(store: &mut Store, now: u64, cohort: u64) -> Result<[u8; 32], Error> {
+pub(crate) fn unlist(store: &mut Store, now: u64, cohort: u64) -> Result<[u8; 32], Error> {
     let mut capacities: Capacities = store.get(&())?;
     capacities.0.retain(|capacity| capacity.cohort != cohort);
     capacities.save(store, now)

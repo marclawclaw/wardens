@@ -6,7 +6,7 @@ use curve25519_dalek::edwards::EdwardsPoint;
 use rand_core::{CryptoRng, RngCore};
 
 use crate::channel::Channel;
-use crate::group::evaluate;
+use crate::group::{evaluate, lagrange};
 use crate::{EncryptionSecret, Ephemeral, Opening, Point, Round, Schnorr, Scope, Seat, SecretId, WireScalar};
 
 /// Whether the dealer proved that it made the key it encrypted with.
@@ -17,6 +17,13 @@ pub fn ephemeral_holds(scope: &Scope, dealer: Seat, ephemeral: &Ephemeral) -> bo
 /// Whether the dealer proved that it knows its constant term for `secret`.
 pub fn constant_holds(scope: &Scope, dealer: Seat, secret: &SecretId, constant: &Point, proof: &Schnorr) -> bool {
     !constant.is_identity() && proof.verify(&scope.context(dealer, secret), constant)
+}
+
+/// Whether a reshare's dealer used the constant term it must: `λ_i·Y_i`, for its public share `Y_i` of the secret and the
+/// seats that deal.
+pub fn moved_holds(dealers: &[Seat], dealer: Seat, share: &Point, constant: &Point) -> bool {
+    let Some(position) = dealers.iter().position(|seat| *seat == dealer) else { return false };
+    lagrange(dealers, None).is_ok_and(|all| Point::new(share.element() * all[position]) == *constant)
 }
 
 /// The point `f(seat)·G` of the polynomial with these commitments.

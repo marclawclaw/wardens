@@ -166,6 +166,8 @@ pub fn raise(
     } else {
         store.pay(Payment::In { from: payer, amount: fees(&head.config, 0)? });
         holder.due = holder.due.max(now).saturating_add(head.config.event_time);
+        let batch = holder.batch(run)?;
+        batch.events = batch.events.checked_add(1).ok_or(Error::TooMuch)?;
         holder.due.saturating_add(head.config.release_time)
     };
     let event = Event {
@@ -186,7 +188,7 @@ pub fn raise(
     secret.last = Some(number);
     if retires {
         secret.state = State::Over { cohort, run, item, key };
-        free(store, now, &mut head, &mut holder, cohort, &secret)?;
+        free(store, now, &mut head, &mut holder, cohort, run, &secret)?;
     }
     store.put(&cohort, &holder)?;
     store.put(id, &secret)?;
@@ -207,27 +209,25 @@ pub fn deadline<'a, G: 'a>(config: &Config, event: &Event, gifts: impl Iterator<
     event.due.max(again)
 }
 
-/// The secret needs no cover any more. The caller stores `head` and `holder`.
+/// `holder`, which is `cohort`, holds the secret no more. The caller stores `head` and `holder`.
 fn free(
     store: &mut Store,
     now: u64,
     head: &mut Head,
     holder: &mut Cohort,
     cohort: u64,
+    run: u64,
     secret: &Secret,
 ) -> Result<(), Error> {
-    holder.held = holder.held.checked_sub(secret.reservation).ok_or(Error::Corrupt)?;
-    // What was left to a seat at fault, because it covered this secret too.
-    for warden in holder.seats.iter_mut().filter(|warden| warden.standing == Standing::Excluded) {
-        let taken = warden.bond.saturating_sub(holder.held);
-        warden.bond -= taken;
-        head.keep(taken);
-    }
-    if holder.phase != Phase::Open {
-        return Ok(());
-    }
+    head.keep(holder.uncover(secret.reservation)?);
+    let batch = holder.batch(run)?;
+    batch.secrets = batch.secrets.checked_sub(1).ok_or(Error::Corrupt)?;
+    holder.tidy();
+    // Once the cohort is closed, it is its heir that has room set aside.
+    let room = if holder.phase == Phase::Open { Some(cohort) } else { holder.heirs.last().map(|heir| heir.cohort) };
+    let Some(room) = room else { return Ok(()) };
     let mut capacities: Capacities = store.get(&())?;
-    if let Some(own) = capacities.0.iter_mut().find(|capacity| capacity.cohort == cohort) {
+    if let Some(own) = capacities.0.iter_mut().find(|capacity| capacity.cohort == room) {
         own.free = own.free.checked_add(secret.reservation).ok_or(Error::Corrupt)?;
         capacities.save(store, now)?;
     }
@@ -252,7 +252,7 @@ fn is_over(store: &Store, event: &Event) -> Result<bool, Error> {
 
 /// A warden gives its part, and gets the fee for it. `share` is its `Y_i`, which a part of a derived value is checked against.
 ///
-/// A warden that lost its seat can still do so: the secret may depend on it. One that was at fault cannot.
+/// A warden that lost its seat, or has left it, can still do so: the secret may depend on it. One that was at fault cannot.
 pub fn give(
     store: &mut Store,
     caller: Caller,
@@ -268,7 +268,7 @@ pub fn give(
         return Err(Error::WrongState);
     }
     let seat = given.seat();
-    let warden = *store.get::<Cohort>(&record.cohort)?.warden(seat)?;
+    let warden = *store.get::<Cohort>(&record.cohort)?.holder(seat, record.run)?;
     if warden.account != account || warden.standing == Standing::Excluded {
         return Err(Error::Forbidden);
     }
@@ -323,8 +323,12 @@ pub fn complain(
     gift.bad = Some(now);
     store.put(&(event, seat), &gift)?;
     let mut holder: Cohort = store.get(&record.cohort)?;
-    let others = holder.held.checked_sub(store.get::<Secret>(&record.secret)?.reservation).ok_or(Error::Corrupt)?;
-    let taken = holder.exclude(seat, others)?;
+    let secret: Secret = store.get(&record.secret)?;
+    // It may have moved on since.
+    let here = matches!(secret.state, State::Active { cohort, .. } if cohort == record.cohort);
+    let own = if here { secret.reservation } else { 0 };
+    let others = holder.held.checked_sub(own).ok_or(Error::Corrupt)?;
+    let taken = holder.exclude(seat, record.run, others)?;
     store.put(&record.cohort, &holder)?;
     let reward = part(taken, head.config.reward);
     store.pay(Payment::Out { to, amount: reward });
@@ -353,18 +357,24 @@ pub fn complete(store: &mut Store, now: u64, event: u64, seats: &[Seat]) -> Resu
             return Err(Error::WrongState);
         }
     }
+    let kept = head.kept;
     if releases {
         let mut secret: Secret = store.get(&record.secret)?;
         let State::Active { cohort, run, item, key } = secret.state else { return Err(Error::Corrupt) };
         secret.state = State::Over { cohort, run, item, key };
-        let (mut holder, kept) = (store.get::<Cohort>(&cohort)?, head.kept);
-        free(store, now, &mut head, &mut holder, cohort, &secret)?;
+        let mut holder: Cohort = store.get(&cohort)?;
+        free(store, now, &mut head, &mut holder, cohort, run, &secret)?;
         store.put(&cohort, &holder)?;
         store.put(&record.secret, &secret)?;
-        // Only then, so as not to get in the way of everything else.
-        if head.kept != kept {
-            store.put(&(), &head)?;
-        }
+    }
+    let mut holder: Cohort = store.get(&record.cohort)?;
+    let batch = holder.batch(record.run)?;
+    batch.events = batch.events.checked_sub(1).ok_or(Error::Corrupt)?;
+    holder.tidy();
+    store.put(&record.cohort, &holder)?;
+    // Only then, so as not to get in the way of everything else.
+    if head.kept != kept {
+        store.put(&(), &head)?;
     }
     let gifts = gifts(store, &config, event)?.len();
     store.pay(Payment::Out { to: record.payer, amount: fees(&config, gifts)? });
@@ -391,7 +401,10 @@ pub fn miss(store: &mut Store, caller: Caller, now: u64, event: u64, seat: Seat,
     if gifts.contains_key(&seat) || now < deadline(&config, &record, gifts.values()) {
         return Err(Error::WrongState);
     }
-    if good >= config.params.t() || store.get::<Cohort>(&record.cohort)?.warden(seat)?.standing != Standing::Seated {
+    // Whoever has left the seat, or come after, owes nothing.
+    let holder: Cohort = store.get(&record.cohort)?;
+    let warden = holder.warden(seat)?;
+    if good >= config.params.t() || warden.standing != Standing::Seated || warden.from > record.run {
         return Err(Error::WrongState);
     }
     let reward = summons::take_seat(store, now, record.cohort, seat, proof)?;

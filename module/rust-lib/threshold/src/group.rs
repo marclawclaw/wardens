@@ -204,6 +204,14 @@ pub(crate) fn public_package(
     Ok(PublicKeyPackage::new(shares, VerifyingKey::new(key), Some(params.t)))
 }
 
+/// A secret's public data, from its key `P` and each seat's public share, in seat order.
+pub fn publics(key: &Point, shares: &[Point], params: &Params) -> Result<PublicKeyPackage, Error> {
+    if shares.len() != params.n() {
+        return Err(Error::InvalidBatch);
+    }
+    public_package(*key.element(), shares.iter().map(|share| *share.element()), params)
+}
+
 /// A seat's share with its public data, once it is the share behind `Y_i`.
 pub(crate) fn key_package(package: &PublicKeyPackage, seat: Seat, share: &Scalar) -> Result<KeyPackage, Error> {
     let expected = public_share(package, seat)?;

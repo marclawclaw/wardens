@@ -13,7 +13,7 @@ use crate::cohort::{Cohort, Phase, Standing, Warden};
 use crate::formation::Formation;
 use crate::message::run_list;
 use crate::pool::{Node, Pool, Proof};
-use crate::program::{initialize, Caller, Capacities, Capacity, Config, Error, Head};
+use crate::program::{initialize, Caller, Capacities, Capacity, Config, Error, Head, Secret, State};
 use crate::release::{Event, Gift};
 use crate::store::{dry_run, key, Key, List, Payment, Record, Store};
 use crate::summons::{inbox, Summons, SummonsId};
@@ -52,6 +52,7 @@ pub fn config(n: u16, t: u16) -> Config {
         release_time: HOUR,
         event_time: HOUR / 10,
         event_fee: 3,
+        leak_reward: 100,
     }
 }
 
@@ -142,7 +143,7 @@ impl Chain {
         let config = self.config();
         let bonds: u128 = self.all::<Registration>().iter().map(|(_, registration)| registration.bond).sum();
         let cohorts = self.all::<Cohort>();
-        let seats: u128 = cohorts.iter().flat_map(|(_, cohort)| &cohort.seats).map(|warden| warden.bond).sum();
+        let seats: u128 = cohorts.iter().flat_map(|(_, cohort)| cohort.everyone()).map(|warden| warden.bond).sum();
         let open = self.all::<Summons>().iter().filter(|(_, summons)| !summons.over).count();
         for (id, summons) in self.all::<Summons>() {
             let SummonsId { cohort, seat, by } = borsh::from_slice(&id).unwrap();
@@ -170,8 +171,10 @@ impl Chain {
                 assert_eq!(registration.place.map_or(0, |place| place.stake), registration.stake(&config));
             }
         }
-        for (_, cohort) in cohorts {
-            for warden in cohort.seats.iter().filter(|_| !matches!(cohort.phase, Phase::Void)) {
+        for (id, cohort) in cohorts {
+            self.check_batches(u64::from_le_bytes(id[..].try_into().unwrap()), &cohort);
+            let needed = |warden: &&Warden| warden.free.is_none() && cohort.phase != Phase::Void;
+            for warden in cohort.everyone().filter(needed) {
                 if warden.standing == Standing::Excluded {
                     assert!(warden.bond <= cohort.held, "a seat at fault keeps only what covers active secrets");
                     continue;
@@ -179,6 +182,28 @@ impl Chain {
                 assert!(warden.bond >= cohort.held, "the active secrets are covered by every seat");
             }
         }
+    }
+
+    /// The cohort's record of what it holds is what its secrets and their events say.
+    fn check_batches(&self, number: u64, cohort: &Cohort) {
+        let mut batches: BTreeMap<u64, (u16, u32)> = BTreeMap::new();
+        let mut held = 0;
+        for (_, secret) in self.all::<Secret>() {
+            if let State::Active { cohort, run, .. } = secret.state {
+                if cohort == number {
+                    batches.entry(run).or_default().0 += 1;
+                    held += secret.reservation;
+                }
+            }
+        }
+        for (_, event) in self.all::<Event>() {
+            if event.cohort == number && event.done.is_none() {
+                batches.entry(event.run).or_default().1 += 1;
+            }
+        }
+        let recorded = cohort.batches.iter().map(|batch| (batch.run, (batch.secrets, batch.events)));
+        assert_eq!(recorded.collect::<BTreeMap<_, _>>(), batches);
+        assert_eq!(cohort.held, held);
     }
 
     /// The pool, as a client has it.
@@ -221,8 +246,7 @@ impl Chain {
                 self.run(|store| bond::unbond(store, caller, 0, all, &proof)).unwrap();
             }
             let share_key = *share_key(i).public().as_bytes();
-            let bond = self.config().seat_bond;
-            seats.push(Warden { account: account(i), share_key, bond, standing: Standing::Seated, stalled: false });
+            seats.push(Warden::new(account(i), share_key, self.config().seat_bond, 0));
         }
         let made = self.now;
         self.run(|store| {
@@ -234,18 +258,7 @@ impl Chain {
                 store.pay(Payment::In { from: warden.account, amount: warden.bond });
             }
             let (seats, pool) = (seats.clone(), Node::empty());
-            let record = Cohort {
-                seats,
-                pool,
-                started: 0,
-                beacon: 0,
-                phase: Phase::Open,
-                held: 0,
-                runs: 0,
-                busy: false,
-                made,
-                due: 0,
-            };
+            let record = Cohort { phase: Phase::Open, ..Cohort::new(seats, pool, 0, 0, made) };
             store.create(&cohort, &record)?;
             let mut capacities: Capacities = store.get(&())?;
             capacities.0.push(Capacity { cohort, free: head.config.seat_bond });

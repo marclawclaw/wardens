@@ -64,6 +64,31 @@ costs some 65,000 to 90,000 cycles more.
 | Answer it | 2,773,235 | 2,830,360 | 11,259 |
 | Take the seat of one that did not answer | 346,863 | 420,444 | 4,853 |
 
+### Lifecycle
+
+The same run then hands a closed cohort's 63 remaining secrets over to an heir, first in a move whose dealers do not deal
+their shares, which closes the heir that accepted it, then to the next heir. A share of the old batch gets out, a warden
+leaves the heir, another is drawn for its seat, and the cohort deals the 63 secrets anew.
+
+| Transaction | 11 of 16 | 22 of 32 | Bytes, 22 of 32 |
+| --- | ---: | ---: | ---: |
+| Leave a cohort | 142,439 | 226,243 | 3,937 |
+| Start the draw for a seat | 170,038 | 230,844 | 3,925 |
+| Post the draw for a seat | 476,119 | 645,842 | 6,885 |
+| Say READY for a seat | 149,017 | 207,536 | 4,228 |
+| Start a move of 63 secrets | 2,896,027 | 3,059,195 | 33,058 |
+| Accept a move's anchor | 644,146 | 720,545 | 13,311 |
+| Activate a move of 63 secrets | 3,633,618 | 3,822,394 | 37,701 |
+| Challenge a dealer that did not deal its share | 3,317,620 | 5,354,602 | 19,972 |
+| Have a closed cohort wait for an heir | 286,690 | 431,623 | 7,176 |
+| Find the heir | 392,468 | 538,526 | 7,573 |
+| Take a closed cohort off the list | 166,235 | 224,654 | 3,932 |
+| Show a share that got out | 1,945,791 | 2,027,379 | 9,366 |
+| Ask for a seat's bond back | 158,466 | 238,498 | 4,864 |
+| Take it back | 363,188 | 415,898 | 5,247 |
+
+The largest is the challenge, for the same reason as the wrong encrypted share: it decodes and checks points.
+
 A wrong sum was not sent to a sequencer. Its check is the largest above, 5.8M cycles, and the records around it cost some
 0.4M to 0.7M more, as for the other challenges.
 

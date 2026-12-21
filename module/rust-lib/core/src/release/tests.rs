@@ -12,6 +12,7 @@ use wardens_threshold::{
 use super::*;
 use crate::anchor;
 use crate::bond::Registration;
+use crate::cohort::Batch;
 use crate::program::{Capacity, EventType};
 use crate::testing::{self, account, share_key, signer, Chain, FINE, HOUR, LEAST, SEAT_BOND};
 use crate::transcript::{SignedDeal, Transcript};
@@ -55,7 +56,7 @@ impl World {
         let secrets = vec![[1; 32], [2; 32]];
         let params = Params::new(6, 3).unwrap();
         let recipients = Recipients::new(params, (1..=6).map(|i| share_key(i).public()).collect()).unwrap();
-        let scope = anchor::scope(&chain.config(), cohort, 0);
+        let scope = anchor::scope(&chain.config(), cohort, 0, None);
         let round = Round::new(scope, secrets.clone(), recipients).unwrap();
         let deals: Vec<_> = params.seats().map(|seat| dkg::deal(&round, seat, &mut rng).unwrap()).collect();
         let qualified = dkg::qualify(&round, &deals, &[]).unwrap();
@@ -100,9 +101,10 @@ impl World {
             chain.write(id, &secret);
         }
         let stage = Stage::Active { anchor: transcript.anchor() };
-        chain.write(&(cohort, 0), &Run { starter: 1, secrets: secrets.clone(), stage });
+        chain.write(&(cohort, 0), &Run { starter: 1, secrets: secrets.clone(), stage, source: None });
         let mut holder: Cohort = chain.read(&cohort);
         holder.held = 2 * RESERVED;
+        holder.batches = vec![Batch { run: 0, secrets: secrets.len() as u16, events: 0 }];
         chain.write(&cohort, &holder);
         chain.write(&(), &Capacities(vec![Capacity { cohort, free: SEAT_BOND - 2 * RESERVED }]));
         Self { chain, transcript, secrets, publics, shares, recipient, rng }
@@ -221,6 +223,7 @@ fn only_the_program_that_the_policy_names_raises_its_events() {
         world.chain.write(&id, &Secret { state, ..secret.clone() });
         assert_eq!(world.raise(ZXMR, 1, RELEASE, None), Err(Error::WrongState));
     }
+    world.chain.write(&id, &secret);
     assert_eq!(world.chain.read::<Head>(&()).events, 0);
     assert_eq!(world.raise(ZXMR, 0, RELEASE, None), Ok(0));
 }
