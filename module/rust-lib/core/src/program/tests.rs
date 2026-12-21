@@ -15,13 +15,11 @@ const RAISER: Caller = Caller::Program([3; 32]);
 const PAYER: AccountId = [4; 32];
 
 fn chain_with(seat_bond: u128) -> Chain {
-    let mut chain = Chain::new(Config { seat_bond, ..testing::config(16, 11) });
-    chain.run(|store| register_extension(store, &extension())).unwrap();
-    chain
+    Chain::new(Config { seat_bond, ..testing::config(16, 11) })
 }
 
-fn extension_id() -> [u8; 32] {
-    hash("extension", &[&borsh::to_vec(&extension()).unwrap()])
+fn policy() -> Actions {
+    Actions::of(&[Action::Release, Action::Retire])
 }
 
 impl Chain {
@@ -42,8 +40,8 @@ impl Chain {
 
     fn sound(&self, value: u128) -> Request {
         let recipient = EncryptionSecret::from_bytes([5; 32]).unwrap().public().eighth();
-        let (extension, capacities) = (extension_id(), self.snapshot());
-        Request { extension, events: vec![0, 2], recipient, value, context: [0; 32], payer: PAYER, capacities }
+        let (actions, raiser, capacities) = (policy(), Some(RAISER), self.snapshot());
+        Request { actions, raiser, recipient, value, context: [0; 32], payer: PAYER, capacities }
     }
 
     fn beacon(&mut self, entropy: u8, made_at: u64) -> Result<u64, Error> {
@@ -65,28 +63,14 @@ impl Chain {
     }
 }
 
-fn extension() -> Extension {
-    let event = |action| EventType { action, raiser: RAISER };
-    Extension {
-        requesters: vec![REQUESTER],
-        events: [Action::Release, Action::Derive, Action::Retire].map(event).to_vec(),
-    }
-}
-
 #[test]
-fn an_extension_is_registered_once_and_never_changes() {
-    let mut chain = chain_with(1000);
-    assert_eq!(chain.run(|store| register_extension(store, &extension())), Err(Error::Exists));
-    let mut other = extension();
-    other.events[0].raiser = Caller::Account([3; 32]);
-    let id = chain.run(|store| register_extension(store, &other)).unwrap();
-    assert_ne!(id, extension_id());
-    assert_eq!(chain.read::<Extension>(&extension_id()), extension());
-    for (requesters, events) in [(0, 1), (1, 0), (17, 1), (1, 17)] {
-        let event = extension().events[0];
-        let extension = Extension { requesters: vec![REQUESTER; requesters], events: vec![event; events] };
-        assert_eq!(chain.run(|store| register_extension(store, &extension)), Err(Error::Invalid));
-    }
+fn a_policy_is_a_set_of_actions() {
+    assert!(!Actions(0).valid());
+    assert!(!Actions(1 << 4).valid());
+    assert!(Actions::of(&Action::ALL).valid());
+    let policy = policy();
+    assert_eq!(policy.list().collect::<Vec<_>>(), [Action::Release, Action::Retire]);
+    assert!(!policy.allows(Action::Derive) && !policy.allows(Action::ReleaseToNamed));
 }
 
 #[test]
@@ -96,19 +80,18 @@ fn a_request_fixes_its_policy() {
     let sound = chain.sound(100);
     let id = chain.request(100).unwrap();
     let secret: Secret = chain.read(&id);
-    assert_eq!((secret.requester, &secret.events, secret.value), (REQUESTER, &vec![0, 2], 100));
+    assert_eq!((secret.requester, secret.raiser, secret.actions), (REQUESTER, RAISER, policy()));
+    assert_eq!((secret.value, secret.payer), (100, PAYER));
     assert_eq!(secret.recipient, *EncryptionSecret::from_bytes([5; 32]).unwrap().public().as_bytes());
     assert_ne!(chain.request(100).unwrap(), id);
 
-    assert_eq!(chain.run(|store| request_secret(store, RAISER, now, &sound)), Err(Error::Forbidden));
-    // Signed by the program's account, which is not the program.
-    let signed = Caller::Account([2; 32]);
-    assert_eq!(chain.run(|store| request_secret(store, signed, now, &sound)), Err(Error::Forbidden));
+    // Whoever requests, and raises events if it names nobody else.
+    let own = Request { raiser: None, ..sound.clone() };
+    let own = chain.run(|store| request_secret(store, RAISER, now, &own)).unwrap();
+    assert_eq!(chain.read::<Secret>(&own).raiser, RAISER);
     let wrong = [
-        Request { events: vec![], ..sound.clone() },
-        Request { events: vec![3], ..sound.clone() },
-        Request { events: vec![2, 0], ..sound.clone() },
-        Request { events: vec![0, 0], ..sound.clone() },
+        Request { actions: Actions(0), ..sound.clone() },
+        Request { actions: Actions(0b1_0001), ..sound.clone() },
         Request { value: 0, ..sound.clone() },
         // y = 2 is on no point; y = 0 is on one of order 4, whose eighth-fold is the identity.
         Request { recipient: core::array::from_fn(|i| if i == 0 { 2 } else { 0 }), ..sound.clone() },
@@ -117,8 +100,6 @@ fn a_request_fixes_its_policy() {
     for request in wrong {
         assert_eq!(chain.run(|store| request_secret(store, REQUESTER, now, &request)), Err(Error::Invalid));
     }
-    let unknown = Request { extension: [8; 32], ..sound };
-    assert_eq!(chain.run(|store| request_secret(store, REQUESTER, now, &unknown)), Err(Error::NotFound));
 }
 
 /// Any `t` colluders lose at least `m` times the value.
@@ -299,7 +280,6 @@ fn a_run_reads_what_it_wrote() {
 #[test]
 fn a_request_pays_by_its_value() {
     let mut chain = Chain::new(Config { fee: 2_500, ..testing::config(16, 11) });
-    chain.run(|store| register_extension(store, &extension())).unwrap();
     for (value, fee) in [(1, 1), (400, 1), (401, 2), (7_333, 19)] {
         chain.request(value).unwrap();
         assert_eq!(chain.paid, vec![Payment::In { from: PAYER, amount: fee }]);

@@ -11,9 +11,9 @@ use super::*;
 use crate::audit::{audit, open_release, Dossier, Finding, MAX_HOPS};
 use crate::release::Duty;
 
-pub(super) const RELEASE: u8 = 0;
-pub(super) const DERIVE: u8 = 1;
-pub(super) const RETIRE: u8 = 2;
+pub(super) const RELEASE: Action = Action::Release;
+pub(super) const DERIVE: Action = Action::Derive;
+pub(super) const RETIRE: Action = Action::Retire;
 
 impl World {
     /// A cohort of 6 that holds two secrets, any 3 of whose shares open one.
@@ -25,8 +25,8 @@ impl World {
         (world, secrets)
     }
 
-    pub(super) fn raise(&self, secret: SecretId, kind: u8, point: Option<[u8; 32]>) -> u64 {
-        let Outcome::Number(number) = self.user(Instruction::RaiseEvent { secret, kind, point, payer: USER }) else {
+    pub(super) fn raise(&self, secret: SecretId, action: Action, point: Option<[u8; 32]>) -> u64 {
+        let Outcome::Number(number) = self.user(Instruction::RaiseEvent { secret, action, point, payer: USER }) else {
             unreachable!()
         };
         number

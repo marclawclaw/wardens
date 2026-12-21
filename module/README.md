@@ -25,11 +25,11 @@ is a job, and `job` says how it went. [`rust-lib/src/glue.rs`](rust-lib/src/glue
 ### Releases
 
 ```sh
-logosctl call wardens_module raise_event 'str:{"secret": "<hex>", "event": 0}'
+logosctl call wardens_module raise_event 'str:{"secret": "<hex>", "action": "release"}'
 logosctl call wardens_module open_release str:<secret> str: str:/path/to/new/file
 ```
 
-`event` is the event's position in the secret's extension. The program accepts it only from whom the extension names. The
+`action` is one that the secret's policy allows. The program accepts it only from the secret's raiser. The
 wardens give their shares once the event is final, by default ten minutes later. This account pays them `event_fee` each.
 
 `open_release` is for the recipient: a secret can be opened here if it was requested for the `recipient_key` in `status`.

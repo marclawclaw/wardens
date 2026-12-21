@@ -8,6 +8,7 @@ use wardens_threshold::{dkg, KeyPackage, Params, Recipients, Round};
 use super::*;
 use crate::anchor;
 use crate::cohort::Batch;
+use crate::program::{Action, Actions};
 use crate::testing::{self, account, share_key, signer, Chain, FINE, HOUR, LEAST, SEAT_BOND};
 use crate::transcript::{SignedDeal, Transcript};
 
@@ -94,8 +95,9 @@ impl World {
 fn secret(state: State) -> Secret {
     Secret {
         requester: Caller::Program([0; 32]),
-        extension: [0; 32],
-        events: vec![0],
+        raiser: Caller::Program([0; 32]),
+        actions: Actions::of(&[Action::Release]),
+        payer: [0; 32],
         recipient: [0; 32],
         value: 1,
         context: [0; 32],

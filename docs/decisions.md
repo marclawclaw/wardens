@@ -168,7 +168,7 @@ signed.**
 ### A program's signature is not a call from it
 
 A program's id on LEZ is an account, and whoever deployed the program may hold that account's key. If the program took
-an id alone as the caller, the deployer of an extension's program could sign requests and events in its name. So every
+an id alone as the caller, the deployer of an application's program could sign requests and events in its name. So every
 caller is marked as an account that signed or a program that sent the message, and one never stands for the other.
 
 ### A bond leaves slowly
@@ -276,9 +276,31 @@ node starts from the counts in the program's root and needs no indexer, nor a hi
 The summonses of a seat are a list that several transactions may add to in one block. Instructions do not read it, so it
 does not have to be claimed, and one summons does not get in the way of another.
 
-### An extension's id is its hash
+### A secret's policy comes with its request
 
-Nobody can change an extension that secrets depend on, or register another's id first.
+There is no registry of applications. Whoever requests a secret, usually an application's program, gives its policy: the
+actions that may be taken with it (release to the recipient named in the request, release to a key named later, a
+derived value `s·H`, deletion), and the one raiser whose events count. Without a raiser, the requester is the raiser.
+The policy is a byte and an optional caller, fixed in the secret's record. An application with rules of its own, or
+several parties, puts them in its program, which raises the events; Wardens never judge why. A registry of policies
+gave no more: its id was a hash, but the program that raises events can be upgraded whatever the registry says, so an
+auditor has to judge that program anyway. Derivations must be allowed per secret, since each one gives `s·H` for a point
+of the raiser's choice.
+
+### Other programs read Wardens' records
+
+Every record answers LEZ's `ReadState` with a `StateReply` that holds it, as Borsh writes it, as LEZ's native token does.
+So an application's program can read a secret's key and state, and the events and parts of its derivations, in a
+transaction. Wardens do not call applications back: a program that wants to know asks.
+
+### A secret that got out costs its cohort
+
+Whoever shows a secret that was never released, with a proof of possession under `P` that names them, takes it from the
+cohort that holds it: every seat that had its shares pays what the secret reserves of its bond. `leak_reward` percent
+goes to whoever shows it, so that one of those who put the secret together has reason to give the others away, and the
+rest to whoever paid for the secret. The cohort closes, and the secret is over. An application's word is not enough: any
+program could then take the wardens' bonds. Turning what an application sees on its side into such a proof is its own
+business.
 
 ### Reviewed before the milestone closed
 
@@ -553,5 +575,7 @@ closed cohort's estate, the beacon value and the capacities that LEZ recorded fo
 - **Between the draw for a seat and the repair, nobody answers for the old batches' parts.** The new warden has no
   shares of them yet, and the one that left can give its part but loses nothing if it does not. The repair is the next
   thing the cohort does.
+- **A secret that got out is charged to the cohort that holds it.** `t` wardens of a cohort that held it before a move
+  could have put it together as well: their old shares still add up to it.
 - **Secrecy is argued, not proven.** The tests check the structure the arguments rest on. One independent review, by
   another AI agent, is done and its findings are fixed; no person outside the project has reviewed the engine.

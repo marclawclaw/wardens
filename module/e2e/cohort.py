@@ -316,17 +316,13 @@ def run(args, processes, daemons):
     log("all wardens are registered")
 
     first = wardens[0]
-    caller = {"account": first.account}
-    events = [{"action": action, "raiser": caller} for action in ["release", "derive"]]
-    extension = {"requesters": [caller], "events": events}
-    extension = first.finish(first.wardens("register_extension", "str:" + json.dumps(extension))["job"])["id"]
     recipient = first.wardens("status")["node"]["recipient_key"]
     until("the cohort has formed", 1800, lambda: any(
         (warden.cohort() or {}).get("phase") == "open" for warden in wardens[:3]), 5)
     log("the cohort has formed")
 
     jobs = [first.wardens("request_secret", "str:" + json.dumps(
-        {"extension": extension, "events": [0, 1], "recipient": recipient, "value": "1000",
+        {"actions": ["release", "derive"], "recipient": recipient, "value": "1000",
          "context": number.to_bytes(32, "big").hex()}))["job"] for number in range(args.secrets)]
     requested = [first.finish(job, 1800)["id"] for job in jobs]
     asked = time.monotonic()
@@ -385,8 +381,8 @@ def release(args, recipient, other, secret):
         assert found["finding"] == expected and left == unknown, json.dumps(found, indent=1)
         log(f"{warden.name} audits it: {found['finding']}, and cannot tell {left}")
 
-    def raise_event(event, done, **more):
-        sent = {"secret": secret, "event": event, **more}
+    def raise_event(action, done, **more):
+        sent = {"secret": secret, "action": action, **more}
         number = recipient.finish(recipient.wardens("raise_event", "str:" + json.dumps(sent))["job"])["number"]
         return until(f"event {number} is {'over' if done else 'served'}", 1800, lambda: (
             lambda found: (found["done"] or not done and len(found["parts"]) >= args.threshold) and found)(
@@ -394,9 +390,9 @@ def release(args, recipient, other, secret):
 
     audit(other, dossier, "passed", ["opened"])
     # Any point will do.
-    derived = raise_event(1, True, point=recipient.wardens("status")["node"]["share_key"])
+    derived = raise_event("derive", True, point=recipient.wardens("status")["node"]["share_key"])
     log(f"a derived value has its {len(derived['parts'])} parts")
-    served = raise_event(0, False)
+    served = raise_event("release", False)
     log(f"{len(served['parts'])} wardens gave their shares, {time.monotonic() - asked:.0f} s after the audit")
     out = args.dir / "released-secret"
     opened = recipient.finish(recipient.wardens("open_release", f"str:{secret}", "str:", f"str:{out}")["job"])

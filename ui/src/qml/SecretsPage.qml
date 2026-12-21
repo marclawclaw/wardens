@@ -134,9 +134,21 @@ Page {
             Layout.fillWidth: true
             visible: !!page.secret
             label: qsTr("Policy")
-            help: qsTr("Events of the extension that may be raised for it, by position.")
+            help: qsTr("What its raiser may have the wardens do with it.")
             LogosText {
-                text: page.secret ? page.secret.events.join(", ") : ""
+                objectName: "policy"
+                text: page.secret ? page.secret.actions.map(Format.action).join(", ") : ""
+            }
+        }
+        LogosFormField {
+            Layout.fillWidth: true
+            visible: !!page.secret
+            label: qsTr("Raiser")
+            help: qsTr("The only one whose events count for it: usually the program that asked for it.")
+            LogosCopyableText {
+                readonly property var raiser: page.secret ? page.secret.raiser : null
+                text: Format.short_(copyText)
+                copyText: !raiser ? "" : raiser.program || raiser.account || ""
             }
         }
 

@@ -12,8 +12,8 @@ use crate::anchor::{accept, activate, challenge, expire, find_fault, scope, shar
 use crate::anchor::{Challenge, Stage};
 use crate::draw;
 use crate::formation::{self, seat_seed, Formation};
-use crate::program::{assign, post_beacon, register_extension, request_secret, Beacon, Capacities};
-use crate::program::{Action, EventType, Extension, Request};
+use crate::program::{assign, post_beacon, request_secret, Beacon, Capacities};
+use crate::program::{Action, Actions, Request};
 use crate::release;
 use crate::summons::{answer, summon, SummonsId};
 use crate::testing::{self, account, share_key, signer, Chain, HOUR, LEAST, SEAT_BOND, SOURCE};
@@ -23,8 +23,8 @@ const USER: AccountId = [99; 32];
 const ANYONE: Caller = Caller::Account([88; 32]);
 const T: usize = 3;
 const N: u16 = 6;
-const RELEASE: u8 = 0;
-const DERIVE: u8 = 1;
+const RELEASE: Action = Action::Release;
+const DERIVE: Action = Action::Derive;
 
 /// What a run made, as its wardens have it.
 #[derive(Clone)]
@@ -49,10 +49,6 @@ impl World {
         let mut chain = Chain::new(testing::config(N, T as u16));
         (11..=18).for_each(|i| chain.register(i, 2 * LEAST).unwrap());
         chain.cohort(1..=N);
-        let user = Caller::Account(USER);
-        let events = [Action::Release, Action::Derive].map(|action| EventType { action, raiser: user }).to_vec();
-        let extension = Extension { requesters: vec![user], events };
-        chain.run(|store| register_extension(store, &extension)).unwrap();
         let mut world = Self { chain, secrets: vec![], held: BTreeMap::new(), rng: ChaCha20Rng::seed_from_u64(1) };
         let new = world.request(count);
         let run = world.start(1, &new).unwrap();
@@ -63,13 +59,12 @@ impl World {
     }
 
     fn request(&mut self, count: u8) -> Vec<SecretId> {
-        let extension = self.chain.all::<Extension>()[0].1.id();
         let first = self.secrets.len() as u8;
         let recipient = share_key(500).public().eighth();
         let capacities = self.chain.read::<Capacities>(&()).digest();
         let ask = |number| Request {
-            extension,
-            events: vec![RELEASE, DERIVE],
+            actions: Actions::of(&[RELEASE, DERIVE]),
+            raiser: None,
             recipient,
             value: 200,
             context: [number; 32],
@@ -301,10 +296,10 @@ impl World {
         self.chain.run(|store| find_heir(store, now, cohort, beacon)).unwrap()
     }
 
-    fn raise(&mut self, item: usize, kind: u8) -> u64 {
+    fn raise(&mut self, item: usize, action: Action) -> u64 {
         let (now, id) = (self.chain.now, self.secrets[item]);
-        let point = (kind == DERIVE).then(|| share_key(600).public().eighth());
-        self.chain.run(|store| release::raise(store, Caller::Account(USER), now, &id, kind, point, USER)).unwrap()
+        let point = (action == DERIVE).then(|| share_key(600).public().eighth());
+        self.chain.run(|store| release::raise(store, Caller::Account(USER), now, &id, action, point, USER)).unwrap()
     }
 
     /// These seats of whoever had them at the event's run give their shares.
@@ -893,4 +888,68 @@ fn one_move_of_a_closed_cohorts_secrets_at_a_time() {
     world.chain.run(|store| expire(store, now, first, run)).unwrap();
     assert!(!world.cohort(0).busy);
     world.succeed(0).unwrap();
+}
+
+impl World {
+    /// Secret `item` of `run`, put together from the shares of seats 1 to `t`.
+    fn whole(&self, run: u64, item: usize) -> curve25519_dalek::Scalar {
+        use curve25519_dalek::Scalar;
+        let seats: Vec<Scalar> = (1..=T as u64).map(Scalar::from).collect();
+        let shares = &self.held[&(0, run)].shares;
+        seats.iter().enumerate().fold(Scalar::ZERO, |sum, (i, x)| {
+            let others = seats.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, y)| y);
+            let lambda = others.fold(Scalar::ONE, |product, y| product * y * (y - x).invert());
+            sum + lambda * shares[i][item].signing_share().to_scalar()
+        })
+    }
+
+    fn report(
+        &mut self,
+        by: Caller,
+        proven_by: AccountId,
+        item: usize,
+        s: &curve25519_dalek::Scalar,
+    ) -> Result<(), Error> {
+        let (now, id) = (self.chain.now, self.secrets[item]);
+        let question = misuse_question(&self.chain.config(), &id, &proven_by);
+        let proof = possession::prove_whole(&question, &id, s, &mut self.rng);
+        self.chain.run(|store| report_misuse(store, by, now, &id, &proof))
+    }
+}
+
+/// Whoever has a secret that was never released shows that it got out: every seat that had its shares pays what the
+/// secret reserves, mostly to whoever paid for it. Nobody can use another's proof, or show a released secret.
+#[test]
+fn a_secret_that_got_out_costs_its_cohort() {
+    let mut world = World::new(2);
+    let mut head: Head = world.chain.read(&());
+    head.config.leak_reward = 25;
+    world.chain.write(&(), &head);
+    let s = world.whole(0, 0);
+    let State::Active { key, .. } = world.secret(0).state else { std::panic!("not active") };
+    let base = curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
+    assert_eq!((s * base).compress().to_bytes(), key, "the secret, put together");
+    let finder = [42; 32];
+    let finder_caller = Caller::Account(finder);
+    assert_eq!(world.report(ANYONE, finder, 0, &s), Err(Error::Invalid), "a proof seen elsewhere");
+    assert_eq!(world.report(finder_caller, finder, 0, &world.whole(0, 1)), Err(Error::Invalid), "another secret");
+    let mut released = world.clone();
+    released.raise(0, RELEASE);
+    assert_eq!(released.report(finder_caller, finder, 0, &s), Err(Error::WrongState), "its recipient has it");
+
+    let before = world.cohort(0);
+    let reserved = world.secret(0).reservation;
+    world.report(finder_caller, finder, 0, &s).unwrap();
+    let taken = reserved * u128::from(N);
+    let reward = taken / 4;
+    let paid = vec![Payment::Out { to: finder, amount: reward }, Payment::Out { to: USER, amount: taken - reward }];
+    assert_eq!(world.chain.paid, paid);
+    let after = world.cohort(0);
+    assert_eq!(after.phase, Phase::Closed);
+    for (old, new) in before.seats.iter().zip(&after.seats) {
+        assert_eq!((new.bond, new.standing), (old.bond - reserved, old.standing));
+    }
+    assert_eq!(after.held, before.held - reserved);
+    assert!(matches!(world.secret(0).state, State::Over { .. }));
+    assert_eq!(world.report(finder_caller, finder, 0, &s), Err(Error::WrongState), "once");
 }

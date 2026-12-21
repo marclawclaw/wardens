@@ -21,7 +21,7 @@ class WardensUi
     SLOT(void collectBond())
     SLOT(void leaveCohort(QString cohort))
     SLOT(void openSecret(QString id))
-    SLOT(void raiseEvent(QString secret, int event, QString point))
+    SLOT(void raiseEvent(QString secret, QString action, QString point))
     SLOT(void openRelease(QString secret, QString dossierPath, QString outPath))
     SLOT(void disputeRelease(QString secret, QString dossierPath))
     SLOT(void audit(QString secret, QString dossierPath))

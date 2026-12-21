@@ -61,8 +61,8 @@ fn an_honest_secret_passes_from_request_to_release() {
     assert_eq!(names(&held, Finding::Unknown), ["opened"]);
 
     let point = EncryptionSecret::random(&mut ChaCha20Rng::seed_from_u64(8)).public();
-    for (kind, point) in [(DERIVE, Some(point.eighth())), (RELEASE, None)] {
-        let event = world.raise(id, kind, point);
+    for (action, point) in [(DERIVE, Some(point.eighth())), (RELEASE, None)] {
+        let event = world.raise(id, action, point);
         assert_eq!(world.audit(&id, &dossier).finding, Finding::Passed, "while the parts come in");
         world.until("the event is over", 60, |world| world.done(event));
     }
@@ -127,7 +127,7 @@ fn an_audit_finds_what_is_wrong() {
     assert_eq!(failed, ["shares"]);
 
     // Events that the policy does not allow, or that someone else's key was slipped into.
-    assert_eq!(raised(&|event| event.kind = 9), ["events"]);
+    assert_eq!(raised(&|event| event.action = Action::ReleaseToNamed), ["events"]);
     assert_eq!(raised(&|event| event.action = Action::Derive), ["events"]);
     let mine = *point.as_bytes();
     assert!(raised(&|event| event.point = mine).contains(&"events"));

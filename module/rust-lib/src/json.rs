@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use wardens_core::bond::Registration;
 use wardens_core::cohort::{Cohort, Phase, Standing};
 use wardens_core::message::{Instruction, Outcome};
-use wardens_core::program::{Action, Caller, EventType, Extension, Head, Request, Secret, State};
+use wardens_core::program::{Action, Actions, Caller, Head, Request, Secret, State};
 use wardens_core::release::{Event, Gift};
 use wardens_core::tokens::Asset;
 use wardens_core::AccountId;
@@ -32,8 +32,9 @@ pub fn secret(secret: &Secret) -> Value {
     };
     json!({
         "requester": caller(&secret.requester),
-        "extension": hex::encode(secret.extension),
-        "events": secret.events,
+        "raiser": caller(&secret.raiser),
+        "actions": secret.actions.list().map(action).collect::<Vec<_>>(),
+        "payer": hex::encode(secret.payer),
         "recipient": shown(&secret.recipient),
         "value": secret.value.to_string(),
         "context": hex::encode(secret.context),
@@ -126,56 +127,30 @@ impl CallerJson {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ExtensionJson {
-    requesters: Vec<CallerJson>,
-    events: Vec<EventJson>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct EventJson {
-    action: String,
-    raiser: CallerJson,
-}
-
-/// `{ "requesters": [caller], "events": [{ "action": "release" | "releaseToNamed" | "derive" | "retire", "raiser": caller }] }`,
-/// where a caller is `{ "account": hex }` or `{ "program": hex }`.
-pub fn extension(text: &str) -> Result<Extension, String> {
-    let read: ExtensionJson = serde_json::from_str(text).map_err(|error| format!("not an extension: {error}"))?;
-    let event = |event: EventJson| {
-        let action = match event.action.as_str() {
-            "release" => Action::Release,
-            "releaseToNamed" => Action::ReleaseToNamed,
-            "derive" => Action::Derive,
-            "retire" => Action::Retire,
-            other => return Err(format!("there is no action {other:?}")),
-        };
-        Ok(EventType { action, raiser: event.raiser.read()? })
-    };
-    Ok(Extension {
-        requesters: read.requesters.into_iter().map(CallerJson::read).collect::<Result<_, _>>()?,
-        events: read.events.into_iter().map(event).collect::<Result<_, _>>()?,
-    })
+fn read_action(name: &str) -> Result<Action, String> {
+    Action::ALL.into_iter().find(|known| action(*known) == name).ok_or_else(|| format!("there is no action {name:?}"))
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RequestJson {
-    extension: String,
-    events: Vec<u8>,
+    actions: Vec<String>,
+    #[serde(default)]
+    raiser: Option<CallerJson>,
     recipient: String,
     value: String,
     context: String,
 }
 
-/// `{ "extension": hex, "events": [position], "recipient": hex, "value": decimal, "context": hex }`.
+/// `{ "actions": ["release" | "releaseToNamed" | "derive" | "retire"], "raiser"?: caller, "recipient": hex,
+/// "value": decimal, "context": hex }`, where a caller is `{ "account": hex }` or `{ "program": hex }`. Without a raiser,
+/// whoever requests raises the secret's events.
 pub fn request(text: &str, payer: AccountId) -> Result<Request, String> {
     let read: RequestJson = serde_json::from_str(text).map_err(|error| format!("not a request: {error}"))?;
+    let actions: Vec<Action> = read.actions.iter().map(|name| read_action(name)).collect::<Result<_, _>>()?;
     Ok(Request {
-        extension: bytes32(&read.extension)?,
-        events: read.events,
+        actions: Actions::of(&actions),
+        raiser: read.raiser.map(CallerJson::read).transpose()?,
         recipient: bytes32(&read.recipient)?,
         value: amount(&read.value)?,
         context: bytes32(&read.context)?,
@@ -189,16 +164,17 @@ pub fn request(text: &str, payer: AccountId) -> Result<Request, String> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RaiseJson {
     secret: String,
-    event: u8,
+    action: String,
     #[serde(default)]
     point: Option<String>,
 }
 
-/// `{ "secret": hex, "event": position, "point"?: hex }`.
+/// `{ "secret": hex, "action": "release" | "releaseToNamed" | "derive" | "retire", "point"?: hex }`.
 pub fn raise(text: &str, payer: AccountId) -> Result<Instruction, String> {
     let read: RaiseJson = serde_json::from_str(text).map_err(|error| format!("not an event: {error}"))?;
     let point = read.point.as_deref().map(bytes32).transpose()?;
-    Ok(Instruction::RaiseEvent { secret: bytes32(&read.secret)?, kind: read.event, point, payer })
+    let action = read_action(&read.action)?;
+    Ok(Instruction::RaiseEvent { secret: bytes32(&read.secret)?, action, point, payer })
 }
 
 /// An event and the parts given for it.
@@ -207,7 +183,6 @@ pub fn event(event: &Event, gifts: &[Gift]) -> Value {
         gifts.iter().map(|gift| json!({ "seat": gift.given.seat(), "at": gift.at, "wrong": gift.bad.is_some() }));
     json!({
         "secret": hex::encode(event.secret),
-        "event": event.kind,
         "action": action(event.action),
         "point": shown(&event.point),
         "since": event.since,
@@ -227,30 +202,22 @@ mod tests {
     fn what_callers_send_is_read() {
         let (one, two) = ("01".repeat(32), "02".repeat(32));
         let text = format!(
-            r#"{{ "requesters": [{{ "account": "{one}" }}], "events": [{{ "action": "release", "raiser": {{ "program": "{two}" }} }}] }}"#
-        );
-        let expected = Extension {
-            requesters: vec![Caller::Account([1; 32])],
-            events: vec![EventType { action: Action::Release, raiser: Caller::Program([2; 32]) }],
-        };
-        assert_eq!(extension(&text), Ok(expected));
-        assert!(extension(&text.replace("release", "burn")).is_err());
-        let text = format!(
-            r#"{{ "extension": "{one}", "events": [0], "recipient": "{two}", "value": "340282366920938463463374607431768211455", "context": "{one}" }}"#
+            r#"{{ "actions": ["release", "retire"], "recipient": "{two}", "value": "340282366920938463463374607431768211455", "context": "{one}" }}"#
         );
         let read = request(&text, [3; 32]).unwrap();
         assert_eq!((read.value, read.payer, read.recipient), (u128::MAX, [3; 32], [2; 32]));
+        assert_eq!((read.actions, read.raiser), (Actions::of(&[Action::Release, Action::Retire]), None));
+        assert!(request(&text.replace("retire", "burn"), [3; 32]).is_err());
+        let named = text.replace(r#""recipient""#, &format!(r#""raiser": {{ "program": "{two}" }}, "recipient""#));
+        assert_eq!(request(&named, [3; 32]).unwrap().raiser, Some(Caller::Program([2; 32])));
         assert!(request(&text.replace("3402", "-402"), [3; 32]).is_err());
-        let text = format!(r#"{{ "secret": "{one}", "event": 2 }}"#);
-        assert_eq!(
-            raise(&text, [3; 32]),
-            Ok(Instruction::RaiseEvent { secret: [1; 32], kind: 2, point: None, payer: [3; 32] })
-        );
-        let text = format!(r#"{{ "secret": "{one}", "event": 2, "point": "{two}" }}"#);
-        assert_eq!(
-            raise(&text, [3; 32]),
-            Ok(Instruction::RaiseEvent { secret: [1; 32], kind: 2, point: Some([2; 32]), payer: [3; 32] })
-        );
+        let text = format!(r#"{{ "secret": "{one}", "action": "retire" }}"#);
+        let retire = Instruction::RaiseEvent { secret: [1; 32], action: Action::Retire, point: None, payer: [3; 32] };
+        assert_eq!(raise(&text, [3; 32]), Ok(retire));
+        let text = format!(r#"{{ "secret": "{one}", "action": "derive", "point": "{two}" }}"#);
+        let derive =
+            Instruction::RaiseEvent { secret: [1; 32], action: Action::Derive, point: Some([2; 32]), payer: [3; 32] };
+        assert_eq!(raise(&text, [3; 32]), Ok(derive));
         assert!(raise(&text.replace("point", "key"), [3; 32]).is_err());
     }
 }
