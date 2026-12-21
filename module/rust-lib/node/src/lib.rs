@@ -421,7 +421,8 @@ impl Node {
 
     /// Where this warden is in its work.
     pub fn status(&self) -> Status {
-        let cohorts = self.cohorts.iter().map(|(&number, member)| member.status(number, self.account, &self.secrets)).collect();
+        let cohorts =
+            self.cohorts.iter().map(|(&number, member)| member.status(number, self.account, &self.secrets)).collect();
         Status {
             account: hex::encode(self.account),
             chat: hex::encode(self.chat),

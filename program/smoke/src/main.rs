@@ -34,6 +34,7 @@ use rand::rngs::OsRng;
 use wardens_core::anchor::{self, Challenge, Past, Run, Source, Stage};
 use wardens_core::bond::Registration;
 use wardens_core::cohort::{Cohort, Phase, Standing};
+use wardens_core::lifecycle::{leak_question, Leaked};
 use wardens_core::message::{Instruction, Message, Outcome};
 use wardens_core::pool::{self, Pool, Proof};
 use wardens_core::program::{
@@ -44,7 +45,6 @@ use wardens_core::release::{self, Event, Gift, Given};
 use wardens_core::store;
 use wardens_core::summons::{self, Answer, Summons, SummonsId, MAX_ASKED};
 use wardens_core::tokens::Asset;
-use wardens_core::lifecycle::{leak_question, Leaked};
 use wardens_core::transcript::{Dealt, Header, Leaf, Piece, SignedDeal, Transcript};
 use wardens_core::{draw, formation};
 use wardens_threshold::derive::{Derivation, Part};
@@ -776,7 +776,13 @@ impl Smoke {
     }
 
     /// What anyone finds wrong with a move's transcript. `before` is that of the run the secrets come from.
-    async fn move_fault(&self, run: u64, source: &Source, transcript: &Transcript, before: &Transcript) -> Result<Option<Challenge>> {
+    async fn move_fault(
+        &self,
+        run: u64,
+        source: &Source,
+        transcript: &Transcript,
+        before: &Transcript,
+    ) -> Result<Option<Challenge>> {
         let holder: Cohort = self.client.read(&self.cohort).await?;
         let other: Option<Cohort> = match source.cohort == self.cohort {
             true => None,
@@ -787,7 +793,8 @@ impl Smoke {
         let scope = anchor::scope(&self.config, self.cohort, run, Some(source));
         let transcripts = std::collections::BTreeMap::from([(source.places[0].0, before)]);
         let past = Past { source, transcripts: &transcripts };
-        let found = anchor::find_fault(&scope, &record.secrets, &keys, &transcript.anchor(), transcript, Some(&past), None);
+        let found =
+            anchor::find_fault(&scope, &record.secrets, &keys, &transcript.anchor(), transcript, Some(&past), None);
         found.map_err(|e| anyhow!("{e:?}"))
     }
 
@@ -809,7 +816,11 @@ impl Smoke {
     /// Seats of a cohort that still have their wardens.
     async fn seated(&self, cohort: u64) -> Result<Vec<Seat>> {
         let record: Cohort = self.client.read(&cohort).await?;
-        Ok((1..).zip(&record.seats).filter(|(_, warden)| warden.standing == Standing::Seated).map(|(seat, _)| seat).collect())
+        Ok((1..)
+            .zip(&record.seats)
+            .filter(|(_, warden)| warden.standing == Standing::Seated)
+            .map(|(seat, _)| seat)
+            .collect())
     }
 
     /// The closed cohort waits for an heir, which is the cohort at work, and the secret that it still holds goes there:
@@ -821,7 +832,9 @@ impl Smoke {
         held: &Held,
     ) -> Result<Held> {
         let (payer, t) = (self.payer, self.config.params.t());
-        self.client.send("have a closed cohort wait for an heir", payer, Instruction::Succeed { cohort: source }).await?;
+        self.client
+            .send("have a closed cohort wait for an heir", payer, Instruction::Succeed { cohort: source })
+            .await?;
         let beacon = self.beacon().await?;
         let found = self.client.send("find an heir", payer, Instruction::FindHeir { cohort: source, beacon }).await?;
         ensure!(found == Outcome::Assigned(Some(self.cohort)), "{found:?}");
@@ -834,7 +847,8 @@ impl Smoke {
         }
         ensure!(items.first() == Some(&0), "secret 0 is not there to move");
         let secrets: Vec<_> = items.iter().map(|&item| self.secrets[item]).collect();
-        let shares = held.shares.iter().map(|shares| items.iter().map(|&item| shares[item].clone()).collect()).collect();
+        let shares =
+            held.shares.iter().map(|shares| items.iter().map(|&item| shares[item].clone()).collect()).collect();
         let moving = Held { shares, publics: items.iter().map(|&item| held.publics[item].clone()).collect() };
 
         // They swap their first commitments, and sign that: the key is the same, and neither dealt its share.
@@ -870,7 +884,9 @@ impl Smoke {
         // Three cohorts have most of the pool's bonds, and the heir's lost theirs.
         self.register(self.config.params.n() as u16).await?;
         self.form(false).await?;
-        self.client.send("have a closed cohort wait for an heir", payer, Instruction::Succeed { cohort: source }).await?;
+        self.client
+            .send("have a closed cohort wait for an heir", payer, Instruction::Succeed { cohort: source })
+            .await?;
         let beacon = self.beacon().await?;
         let found = self.client.send("find an heir", payer, Instruction::FindHeir { cohort: source, beacon }).await?;
         ensure!(found == Outcome::Assigned(Some(self.cohort)), "{found:?}");
@@ -890,7 +906,8 @@ impl Smoke {
         let leaked = Leaked { cohort: source, run: from.places[0].0, item: from.places[0].1, seat };
         let share = before.piece(Leaf::Share(leaked.item, seat)).ok_or(anyhow!("no such share"))?;
         let question = leak_question(&self.config, &leaked, payer.value());
-        let proof = possession::prove(&question, &[(self.secrets[0], &moving.shares[usize::from(seat) - 1][0])], &mut OsRng);
+        let proof =
+            possession::prove(&question, &[(self.secrets[0], &moving.shares[usize::from(seat) - 1][0])], &mut OsRng);
         self.client.send("show a share that got out", payer, Instruction::Leak { leaked, share, proof }).await?;
         let warden = self.client.read::<Cohort>(&source).await?.seats[usize::from(seat) - 1];
         ensure!(warden.standing == Standing::Excluded && warden.bond == 0, "{warden:?}");
@@ -918,7 +935,8 @@ impl Smoke {
         let registration: Registration = self.client.read(&drawn).await?;
         let after = Registration { bond: registration.bond - SEAT_BOND, ..registration };
         let place = after.proof(&self.config, &drawn, &mut self.pool().await?).map_err(|e| anyhow!("{e:?}"))?;
-        let outcome = self.client.send("post the draw for a seat", payer, Instruction::Replace { beacon, proofs, place }).await?;
+        let outcome =
+            self.client.send("post the draw for a seat", payer, Instruction::Replace { beacon, proofs, place }).await?;
         ensure!(outcome == Outcome::Id(drawn), "{outcome:?}");
         self.client.send("say ready for a seat", newcomer.0, Instruction::Ready { cohort, chat: [7; 32] }).await?;
         let before = self.seats[usize::from(seat) - 1].clone();
@@ -929,7 +947,8 @@ impl Smoke {
             State::Active { run, .. } => run,
             state => bail!("{state:?}"),
         };
-        let able = (1..).zip(&record.seats).filter(|(_, warden)| warden.standing == Standing::Seated && warden.from <= first);
+        let able =
+            (1..).zip(&record.seats).filter(|(_, warden)| warden.standing == Standing::Seated && warden.from <= first);
         let dealers: Vec<Seat> = able.map(|(seat, _)| seat).take(self.config.params.t()).collect();
         let starter = self.seats[usize::from(dealers[0]) - 1].0;
         let secrets = self.secrets.clone();
@@ -945,7 +964,9 @@ impl Smoke {
         println!("a warden leaves, another is drawn for its seat, and the cohort deals its secrets anew");
 
         let proof = self.proof(&leaving).await?;
-        self.client.send("take a bond back (from when)", leaving, Instruction::TakeBond { cohort, seat, proof }).await?;
+        self.client
+            .send("take a bond back (from when)", leaving, Instruction::TakeBond { cohort, seat, proof })
+            .await?;
         Ok((leaving, now_ms()?))
     }
 
@@ -957,10 +978,14 @@ impl Smoke {
         let (seat, bond) = former.map(|former| (former.seat, former.warden.bond)).ok_or(anyhow!("it never left"))?;
         let registration: Registration = self.client.read(account.value()).await?;
         let after = Registration { bond: registration.bond + bond, ..registration };
-        let proof = after.proof(&self.config, account.value(), &mut self.pool().await?).map_err(|e| anyhow!("{e:?}"))?;
+        let proof =
+            after.proof(&self.config, account.value(), &mut self.pool().await?).map_err(|e| anyhow!("{e:?}"))?;
         let take = Instruction::TakeBond { cohort: self.cohort, seat, proof };
         self.client.send("take a bond back", account, take).await?;
-        ensure!(self.client.read::<Registration>(account.value()).await?.bond == after.bond, "the bond did not come back");
+        ensure!(
+            self.client.read::<Registration>(account.value()).await?.bond == after.bond,
+            "the bond did not come back"
+        );
         println!("a warden that left takes its bond back");
         Ok(())
     }
