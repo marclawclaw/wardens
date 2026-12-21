@@ -143,9 +143,9 @@ void WardensUiBackend::collectBond() {
     if (isContextReady()) modules().wardens_module.collect_bondAsyncResult(started("collectBond", {}));
 }
 
-void WardensUiBackend::raiseEvent(QString secret, int event, QString point) {
+void WardensUiBackend::raiseEvent(QString secret, QString action, QString point) {
     if (!isContextReady()) return;
-    QJsonObject sent{{"secret", secret}, {"event", event}};
+    QJsonObject sent{{"secret", secret}, {"action", action}};
     if (!point.isEmpty()) sent.insert("point", point);
     modules().wardens_module.raise_eventAsyncResult(text(sent), started("raiseEvent", secret));
 }

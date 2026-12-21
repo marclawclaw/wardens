@@ -12,7 +12,7 @@ use wardens_threshold::{dkg, EncryptionSecret, Qualified, Recipients, Round};
 use super::*;
 use crate::cohort::Standing;
 use crate::merkle;
-use crate::program::Config;
+use crate::program::{Action, Actions, Config};
 use crate::testing::{self, account, share_key, signer, Chain, SEAT_BOND};
 use crate::transcript::SignedDeal;
 use crate::AccountId;
@@ -133,8 +133,9 @@ impl World {
 fn secret(state: State) -> Secret {
     Secret {
         requester: Caller::Program([0; 32]),
-        extension: [0; 32],
-        events: vec![0],
+        raiser: Caller::Program([0; 32]),
+        actions: Actions::of(&[Action::Release]),
+        payer: [0; 32],
         recipient: [0; 32],
         value: 1,
         context: [0; 32],

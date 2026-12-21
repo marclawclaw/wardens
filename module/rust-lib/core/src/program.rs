@@ -1,4 +1,4 @@
-//! The `wardens` program's instructions: extensions, the beacon, secret requests and their assignment to cohorts.
+//! The `wardens` program's instructions: the beacon, secret requests and their assignment to cohorts.
 //!
 //! Each takes the store, the LEZ account or program that calls, where that matters, and `now` in milliseconds, which
 //! the program holds to its block's time. An instruction that fails leaves a store to throw away.
@@ -23,8 +23,6 @@ pub const MAX_COHORTS: usize = 256;
 /// How far a block's time may be past a message's `now`, in milliseconds. A program cannot read the time, so it makes the
 /// transaction valid only for blocks in `now..now + MAX_CLOCK_SKEW`.
 pub const MAX_CLOCK_SKEW: u64 = 120_000;
-/// Callers an extension lets request secrets, and event types it declares.
-pub const MAX_DECLARED: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -202,26 +200,6 @@ impl Record for Head {
     type Id = ();
 }
 
-/// What an application adds to Wardens. Its id is its hash, so it never changes and nobody can take another's.
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct Extension {
-    /// Who may request secrets under it.
-    pub requesters: Vec<Caller>,
-    pub events: Vec<EventType>,
-}
-
-impl Record for Extension {
-    const TAG: u8 = 1;
-    type Id = [u8; 32];
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct EventType {
-    pub action: Action,
-    /// The only one that may raise it.
-    pub raiser: Caller,
-}
-
 /// What an event makes a cohort do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum Action {
@@ -236,9 +214,38 @@ pub enum Action {
 }
 
 impl Action {
+    pub const ALL: [Self; 4] = [Self::Release, Self::ReleaseToNamed, Self::Derive, Self::Retire];
+
     /// Whether the secret goes to someone.
     pub fn releases(self) -> bool {
         matches!(self, Self::Release | Self::ReleaseToNamed)
+    }
+
+    fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
+
+/// The actions that a secret's raiser may take, as bits: its release policy. Wardens do nothing else with it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Actions(pub u8);
+
+impl Actions {
+    pub fn of(actions: &[Action]) -> Self {
+        Self(actions.iter().fold(0, |bits, action| bits | action.bit()))
+    }
+
+    pub fn allows(self, action: Action) -> bool {
+        self.0 & action.bit() != 0
+    }
+
+    /// At least one action, and none that does not exist.
+    pub fn valid(self) -> bool {
+        self.0 != 0 && self.0 & !Self::of(&Action::ALL).0 == 0
+    }
+
+    pub fn list(self) -> impl Iterator<Item = Action> {
+        Action::ALL.into_iter().filter(move |action| self.allows(*action))
     }
 }
 
@@ -323,12 +330,14 @@ impl Record for Requested {
     type Id = u64;
 }
 
-/// What a requester asks for.
+/// What a requester asks for. The requester is whoever calls: usually an application's program, whose own rules decide
+/// when it raises events.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Request {
-    pub extension: [u8; 32],
-    /// The release policy: which of the extension's event types apply, by position, in order.
-    pub events: Vec<u8>,
+    /// What may be done with the secret.
+    pub actions: Actions,
+    /// The only one that may raise events for it. The requester, if `None`.
+    pub raiser: Option<Caller>,
     /// The recipient's key, as [`Point::eighth`] gives it.
     pub recipient: [u8; 32],
     /// Value at risk, in the bond's asset.
@@ -344,8 +353,10 @@ pub struct Request {
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Secret {
     pub requester: Caller,
-    pub extension: [u8; 32],
-    pub events: Vec<u8>,
+    pub raiser: Caller,
+    pub actions: Actions,
+    /// Who paid for it, and is paid if it is shown to have been used without a release.
+    pub payer: AccountId,
     /// The recipient's key, a point of the prime-order subgroup.
     pub recipient: [u8; 32],
     pub value: u128,
@@ -399,24 +410,6 @@ pub fn initialize(store: &mut Store, now: u64, config: Config) -> Result<(), Err
     store.create(&(), &Formation::None)
 }
 
-/// Anyone may register an extension: it gains power only over the secrets requested under it.
-pub fn register_extension(store: &mut Store, extension: &Extension) -> Result<[u8; 32], Error> {
-    let declared = 1..=MAX_DECLARED;
-    if !declared.contains(&extension.requesters.len()) || !declared.contains(&extension.events.len()) {
-        return Err(Error::Invalid);
-    }
-    let id = extension.id();
-    store.create(&id, extension)?;
-    Ok(id)
-}
-
-impl Extension {
-    /// What secrets name it by.
-    pub fn id(&self) -> [u8; 32] {
-        hash("extension", &[&borsh::to_vec(self).expect("writing to memory")])
-    }
-}
-
 /// Adds a beacon value. `made_at` is when the entropy came into being by the source's clock, such as a block's
 /// timestamp. The source passes on every piece of entropy once, in order: one that could skip some would choose.
 pub fn post_beacon(
@@ -468,13 +461,7 @@ pub fn reservation(config: &Config, value: u128) -> Result<u128, Error> {
 /// A requester asks for a secret. It waits for [`assign`].
 pub fn request_secret(store: &mut Store, caller: Caller, now: u64, request: &Request) -> Result<SecretId, Error> {
     let mut head: Head = store.get(&())?;
-    let extension: Extension = store.get(&request.extension)?;
-    if !extension.requesters.contains(&caller) {
-        return Err(Error::Forbidden);
-    }
-    let ordered = request.events.windows(2).all(|pair| pair[0] < pair[1]);
-    let declared = request.events.iter().all(|&event| usize::from(event) < extension.events.len());
-    if request.events.is_empty() || !ordered || !declared || request.value == 0 {
+    if !request.actions.valid() || request.value == 0 {
         return Err(Error::Invalid);
     }
     let recipient = Point::from_eighth(request.recipient).filter(|key| !key.is_identity()).ok_or(Error::Invalid)?;
@@ -501,8 +488,9 @@ pub fn request_secret(store: &mut Store, caller: Caller, now: u64, request: &Req
     let capacities = request.capacities;
     let secret = Secret {
         requester: caller,
-        extension: request.extension,
-        events: request.events.clone(),
+        raiser: request.raiser.unwrap_or(caller),
+        actions: request.actions,
+        payer: request.payer,
         recipient: *recipient.as_bytes(),
         value: request.value,
         context: request.context,

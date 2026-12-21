@@ -4,7 +4,7 @@
 //! A message that is refused panics: the transaction fails and changes nothing.
 use lee_core::{
     account::{AccountId, Actor},
-    program::{PdaSeed, ReceiveInput, Response, SyncMessage},
+    program::{PdaSeed, ReceiveInput, Response, StateReply, SyncMessage},
 };
 use wardens_core::message::{root_key, run_list, run_record, run_root, seed, Effects, Instruction, Message};
 use wardens_core::program::{Caller, MAX_CLOCK_SKEW};
@@ -60,6 +60,11 @@ fn handle_message(input: &ReceiveInput, message: Message) -> Response {
             let write = run_record(&input.pre_state, expect, write);
             let write = write.unwrap_or_else(|| panic!("wardens: record {key:02x?} does not hold what was claimed"));
             write.map_or_else(Response::keep_state, Response::set_state)
+        }
+        Message::Read => {
+            let reader = input.from.expect("wardens: a read is sent by a program, to answer");
+            // As LEZ's native token does: the reply gives back the grant that the reader lent.
+            Response::keep_state().send(SyncMessage::new(reader, &StateReply::from(input)).with_lent_grant(input))
         }
         Message::List(change) => {
             check_root(input, &change.key);

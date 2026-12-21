@@ -45,12 +45,13 @@ Page {
         }
         LogosFormField {
             Layout.fillWidth: true
-            label: qsTr("Event")
-            help: qsTr("By its position in the extension.")
+            label: qsTr("Action")
+            help: qsTr("One that the secret's policy allows.")
             LogosComboBox {
                 id: kind
                 objectName: "kind"
-                model: page.secret ? page.secret.events : []
+                readonly property var actions: page.secret ? page.secret.actions : []
+                model: actions.map(Format.action)
             }
         }
         LogosFormField {
@@ -154,8 +155,8 @@ Page {
         id: confirm
         objectName: "confirm"
         title: qsTr("Raise this event?")
-        message: qsTr("Event %1 of secret %2. It cannot be taken back, and you pay the wardens for it. After a release the secret is its recipient's.")
-                     .arg(page.secret ? page.secret.events[kind.currentIndex] : "").arg(page.secretId)
+        message: qsTr("A %1 of secret %2. It cannot be taken back, and you pay the wardens for it. After a release the secret is its recipient's.")
+                     .arg(Format.action(kind.actions[kind.currentIndex])).arg(page.secretId)
         leftActions: [
             LogosButton {
                 text: qsTr("Cancel")
@@ -169,7 +170,7 @@ Page {
                 variant: LogosButton.Variant.Primary
                 onClicked: {
                     confirm.close()
-                    page.app.backend.raiseEvent(page.secretId, page.secret.events[kind.currentIndex], point.text.trim())
+                    page.app.backend.raiseEvent(page.secretId, kind.actions[kind.currentIndex], point.text.trim())
                 }
             }
         ]

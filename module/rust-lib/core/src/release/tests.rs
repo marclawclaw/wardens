@@ -13,7 +13,7 @@ use super::*;
 use crate::anchor;
 use crate::bond::Registration;
 use crate::cohort::Batch;
-use crate::program::{Capacity, EventType};
+use crate::program::{Actions, Capacity};
 use crate::testing::{self, account, share_key, signer, Chain, FINE, HOUR, LEAST, SEAT_BOND};
 use crate::transcript::{SignedDeal, Transcript};
 
@@ -26,13 +26,10 @@ const RESERVED: u128 = 150;
 const TIME: u64 = HOUR + HOUR / 10;
 const FEES: u128 = 6 * 3;
 
-// The extension's event types.
-const RELEASE: u8 = 0;
-const TO_NAMED: u8 = 1;
-const DERIVE: u8 = 2;
-const RETIRE: u8 = 3;
-const NOT_ALLOWED: u8 = 4;
-const BY_OTHER: u8 = 5;
+const RELEASE: Action = Action::Release;
+const TO_NAMED: Action = Action::ReleaseToNamed;
+const DERIVE: Action = Action::Derive;
+const RETIRE: Action = Action::Retire;
 
 /// A cohort of 6 that holds two secrets, any 3 of whose shares open one.
 struct World {
@@ -74,22 +71,13 @@ impl World {
         let transcript = Transcript::new(params, secrets.len(), &qualified, &signed).unwrap();
 
         let recipient = EncryptionSecret::random(&mut rng);
-        let event = |action, raiser| EventType { action, raiser };
-        let events = vec![
-            event(Action::Release, REQUESTER),
-            event(Action::ReleaseToNamed, REQUESTER),
-            event(Action::Derive, REQUESTER),
-            event(Action::Retire, REQUESTER),
-            event(Action::Release, REQUESTER),
-            event(Action::Release, OTHER),
-        ];
-        chain.write(&[0; 32], &Extension { requesters: vec![REQUESTER], events });
         for (item, id) in secrets.iter().enumerate() {
             let key = transcript.keys[item];
             let secret = Secret {
                 requester: REQUESTER,
-                extension: [0; 32],
-                events: vec![RELEASE, TO_NAMED, DERIVE, RETIRE, BY_OTHER],
+                raiser: REQUESTER,
+                actions: Actions::of(&Action::ALL),
+                payer: PAYER,
                 recipient: *recipient.public().as_bytes(),
                 value: 100,
                 context: [0; 32],
@@ -110,9 +98,9 @@ impl World {
         Self { chain, transcript, secrets, publics, shares, recipient, rng }
     }
 
-    fn raise(&mut self, caller: Caller, item: usize, kind: u8, point: Option<Bytes32>) -> Result<u64, Error> {
+    fn raise(&mut self, caller: Caller, item: usize, action: Action, point: Option<Bytes32>) -> Result<u64, Error> {
         let (now, id) = (self.chain.now, self.secrets[item]);
-        self.chain.run(|store| raise(store, caller, now, &id, kind, point, PAYER))
+        self.chain.run(|store| raise(store, caller, now, &id, action, point, PAYER))
     }
 
     fn event(&self, number: u64) -> Event {
@@ -204,19 +192,21 @@ fn point(i: u64) -> Point {
 }
 
 #[test]
-fn only_the_program_that_the_policy_names_raises_its_events() {
+fn only_the_raiser_that_the_secret_names_raises_its_events() {
     let mut world = World::new();
     // Not another program, nor an account, whatever its id.
     for caller in [OTHER, ANYONE, Caller::Account([50; 32]), signer(1)] {
         assert_eq!(world.raise(caller, 0, RELEASE, None), Err(Error::Forbidden));
     }
-    assert_eq!(world.raise(REQUESTER, 0, BY_OTHER, None), Err(Error::Forbidden));
-    // The extension has this one, and the secret's policy does not. There is no seventh.
-    for kind in [NOT_ALLOWED, 6, 255] {
-        assert_eq!(world.raise(REQUESTER, 0, kind, None), Err(Error::Forbidden));
-    }
-    // A secret that is not there yet cannot be released.
+    // Only what its policy allows, and only by the raiser that it names.
     let (id, secret) = (world.secrets[1], world.secret(1));
+    let narrow = Secret { actions: Actions::of(&[RELEASE, RETIRE]), raiser: OTHER, ..secret.clone() };
+    world.chain.write(&id, &narrow);
+    assert_eq!(world.raise(OTHER, 1, DERIVE, Some(point(5).eighth())), Err(Error::Forbidden));
+    assert_eq!(world.raise(OTHER, 1, TO_NAMED, Some(point(5).eighth())), Err(Error::Forbidden));
+    assert_eq!(world.raise(REQUESTER, 1, RELEASE, None), Err(Error::Forbidden));
+    world.chain.write(&id, &secret);
+    // A secret that is not there yet cannot be released.
     for state in
         [State::Pending { since: 0, capacities: [0; 32] }, State::Assigned { cohort: 0, since: 0, run: Some(0) }]
     {
@@ -226,6 +216,8 @@ fn only_the_program_that_the_policy_names_raises_its_events() {
     world.chain.write(&id, &secret);
     assert_eq!(world.chain.read::<Head>(&()).events, 0);
     assert_eq!(world.raise(REQUESTER, 0, RELEASE, None), Ok(0));
+    world.chain.write(&id, &narrow);
+    assert_eq!(world.raise(OTHER, 1, RELEASE, None), Ok(1));
 }
 
 #[test]
@@ -269,8 +261,8 @@ fn a_release_opens_to_the_secret() {
     world.give(1, event, &part).unwrap();
     assert_eq!(world.give(1, event, &part), Err(Error::Exists));
     // Nothing else happens to the secret now.
-    for (kind, point) in [(RELEASE, None), (DERIVE, Some(point(5).eighth())), (RETIRE, None)] {
-        assert_eq!(world.raise(REQUESTER, 0, kind, point), Err(Error::WrongState));
+    for (action, point) in [(RELEASE, None), (DERIVE, Some(point(5).eighth())), (RETIRE, None)] {
+        assert_eq!(world.raise(REQUESTER, 0, action, point), Err(Error::WrongState));
     }
     world.chain.now += HOUR;
     world.give_all(event, &[4, 6]);

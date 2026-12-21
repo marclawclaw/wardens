@@ -12,7 +12,8 @@
 //!    they had, which anyone can show: the heir closes, and the next heir takes the secret;
 //! 9. in the heir, a warden leaves, another is drawn for its seat, and the cohort deals the secret anew; a share of the old
 //!    batch gets out, and costs the bond of the one that had it, and another warden takes back the bond of a seat it left;
-//! 10. a cohort claims a wrong key, which anyone can show.
+//! 10. a cohort claims a wrong key, which anyone can show;
+//! 11. someone puts a secret of the heir together, and shows it: its cohort pays.
 //!
 //! Along the way it sends messages the program must refuse. It prints what each transaction costs.
 //!
@@ -34,12 +35,11 @@ use rand::rngs::OsRng;
 use wardens_core::anchor::{self, Challenge, Past, Run, Source, Stage};
 use wardens_core::bond::Registration;
 use wardens_core::cohort::{Cohort, Phase, Standing};
-use wardens_core::lifecycle::{leak_question, Leaked};
+use wardens_core::lifecycle::{leak_question, misuse_question, Leaked};
 use wardens_core::message::{Instruction, Message, Outcome};
 use wardens_core::pool::{self, Pool, Proof};
 use wardens_core::program::{
-    Action, Beacon, Caller, Capacities, Config, Error, EventType, Extension, Head, Request, Secret, State,
-    MAX_CLOCK_SKEW,
+    Action, Actions, Beacon, Caller, Capacities, Config, Error, Head, Request, Secret, State, MAX_CLOCK_SKEW,
 };
 use wardens_core::release::{self, Event, Gift, Given};
 use wardens_core::store;
@@ -67,10 +67,9 @@ const ANSWER_TIME: u64 = 15_000;
 const SEAT_BOND: u128 = 1_000_000;
 const FINE: u128 = 1_000;
 const SUMMONS_FEE: u128 = 100;
-// The extension's event types, by position.
-const RELEASE: u8 = 0;
-const DERIVE: u8 = 1;
-const RETIRE: u8 = 2;
+const RELEASE: Action = Action::Release;
+const DERIVE: Action = Action::Derive;
+const RETIRE: Action = Action::Retire;
 /// Wardens in the pool beyond a cohort's seats.
 const SPARE: u16 = 3;
 
@@ -78,7 +77,6 @@ struct Smoke {
     client: Client,
     config: Config,
     payer: AccountId,
-    extension: [u8; 32],
     wardens: Vec<(AccountId, EncryptionSecret)>,
     /// The cohort at work, and its wardens in seat order.
     cohort: u64,
@@ -150,14 +148,6 @@ async fn main() -> Result<()> {
     ensure!(matches!(again, Err(Error::Exists)), "started twice");
 
     ensure!(batch >= 2, "it takes two secrets");
-    let actions = [Action::Release, Action::Derive, Action::Retire];
-    let events = actions.map(|action| EventType { action, raiser: me }).to_vec();
-    let extension = Extension { requesters: vec![me], events };
-    let Outcome::Id(extension) =
-        client.send("register extension", payer, Instruction::RegisterExtension(extension)).await?
-    else {
-        bail!("no extension id")
-    };
 
     let (wardens, seats, secrets) = (vec![], vec![], vec![]);
     let (cohort, beacons, transcript, recipient) = (0, 0, None, EncryptionSecret::random(&mut OsRng));
@@ -166,7 +156,6 @@ async fn main() -> Result<()> {
         client,
         config,
         payer,
-        extension,
         wardens,
         cohort,
         seats,
@@ -191,11 +180,13 @@ async fn main() -> Result<()> {
     let closed = (smoke.cohort, smoke.seats.clone(), smoke.transcript.clone().ok_or(anyhow!("no transcript"))?);
     smoke.form(false).await?;
     let held = smoke.hand_over(closed, &held).await?;
-    let left = smoke.repair(&held).await?;
+    let (left, held) = smoke.repair(&held).await?;
+    let repaired = smoke.secrets.clone();
     smoke.request(batch).await?;
     smoke.wrong_key().await?;
     smoke.collect(unbonded).await?;
     smoke.take_bond(left).await?;
+    smoke.misuse(&repaired, &held).await?;
     smoke.check_escrow().await?;
     smoke.client.report();
     Ok(())
@@ -371,10 +362,11 @@ impl Smoke {
             let mut context = [0; 32];
             context[..2].copy_from_slice(&i.to_le_bytes());
             context[2..10].copy_from_slice(&self.cohort.to_le_bytes());
-            let (extension, payer) = (self.extension, *self.payer.value());
+            let payer = *self.payer.value();
             let capacities = self.client.read::<Capacities>(&()).await?.digest();
-            let events = vec![RELEASE, DERIVE, RETIRE];
-            let request = Request { extension, events, recipient, value: 1_000, context, payer, capacities };
+            // Whoever asks raises the events.
+            let (actions, raiser) = (Actions::of(&[RELEASE, DERIVE, RETIRE]), None);
+            let request = Request { actions, raiser, recipient, value: 1_000, context, payer, capacities };
             let outcome = self.client.send("request a secret", self.payer, Instruction::RequestSecret(request)).await?;
             let Outcome::Id(id) = outcome else { bail!("{outcome:?}") };
             self.secrets.push(id);
@@ -532,10 +524,14 @@ impl Smoke {
     }
 
     /// Raises an event of secret `item`. Returns its number, its record, and what its messages are bound to.
-    async fn raise(&mut self, item: usize, kind: u8, point: Option<Point>) -> Result<(u64, Event, Scope)> {
+    async fn raise(&mut self, item: usize, action: Action, point: Option<Point>) -> Result<(u64, Event, Scope)> {
         let (secret, payer) = (self.secrets[item], *self.payer.value());
-        let raise = Instruction::RaiseEvent { secret, kind, point: point.map(|point| point.eighth()), payer };
-        let what = ["raise a release", "raise a derivation", "retire a secret"][usize::from(kind)];
+        let raise = Instruction::RaiseEvent { secret, action, point: point.map(|point| point.eighth()), payer };
+        let what = match action {
+            RELEASE => "raise a release",
+            DERIVE => "raise a derivation",
+            _ => "retire a secret",
+        };
         let outcome = self.client.send(what, self.payer, raise).await?;
         let Outcome::Number(number) = outcome else { bail!("{outcome:?}") };
         let event: Event = self.client.read(&number).await?;
@@ -630,8 +626,12 @@ impl Smoke {
         self.wait_for_complaints(event, &seats).await?;
         self.complete(event, seats).await?;
         ensure!(self.is_over(0).await?, "a released secret is not over");
-        let retire =
-            Instruction::RaiseEvent { secret: self.secrets[0], kind: RETIRE, point: None, payer: *self.payer.value() };
+        let retire = Instruction::RaiseEvent {
+            secret: self.secrets[0],
+            action: RETIRE,
+            point: None,
+            payer: *self.payer.value(),
+        };
         let late = self.client.dry_run(me, &retire).await;
         ensure!(matches!(late, Err(Error::WrongState)), "an event of a secret that is over: {late:?}");
 
@@ -917,7 +917,7 @@ impl Smoke {
 
     /// A warden of the cohort at work leaves, and another is drawn for its seat. The cohort deals its secrets anew, and the
     /// one that left asks for its bond back. Returns it, with the time it asked.
-    async fn repair(&mut self, held: &Held) -> Result<(AccountId, u64)> {
+    async fn repair(&mut self, held: &Held) -> Result<((AccountId, u64), Held)> {
         let (payer, cohort, seat) = (self.payer, self.cohort, 2);
         let leaving = self.seats[usize::from(seat) - 1].0;
         self.client.send("leave a cohort", leaving, Instruction::Leave { cohort }).await?;
@@ -955,7 +955,7 @@ impl Smoke {
         let (run, from) = self.start_move(cohort, starter, &secrets, &dealers).await?;
         let mut dealt_by = self.seats.clone();
         dealt_by[usize::from(seat) - 1] = before;
-        let Moved { transcript, .. } = self.deal_move(run, &from, &secrets, &dealt_by, held).await?;
+        let Moved { transcript, held: now, .. } = self.deal_move(run, &from, &secrets, &dealt_by, held).await?;
         let old = self.transcript.clone().ok_or(anyhow!("no transcript"))?;
         ensure!(self.move_fault(run, &from, &transcript, &old).await?.is_none(), "a sound move has a fault");
         self.finish_move(run, &transcript).await?;
@@ -967,7 +967,7 @@ impl Smoke {
         self.client
             .send("take a bond back (from when)", leaving, Instruction::TakeBond { cohort, seat, proof })
             .await?;
-        Ok((leaving, now_ms()?))
+        Ok(((leaving, now_ms()?), now))
     }
 
     /// The one that left a seat takes its bond back.
@@ -987,6 +987,28 @@ impl Smoke {
             "the bond did not come back"
         );
         println!("a warden that left takes its bond back");
+        Ok(())
+    }
+
+    /// Someone has put one of `secrets` together from the shares of `t` seats, and shows it. `held` is what the seats hold.
+    async fn misuse(&mut self, secrets: &[SecretId], held: &Held) -> Result<()> {
+        let (payer, t) = (self.payer, self.config.params.t());
+        let seats: Vec<Scalar> = (1..=t as u64).map(Scalar::from).collect();
+        let whole = seats.iter().enumerate().fold(Scalar::ZERO, |sum, (i, x)| {
+            let others = seats.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, y)| y);
+            let lambda = others.fold(Scalar::ONE, |product, y| product * y * (y - x).invert());
+            sum + lambda * held.shares[i][0].signing_share().to_scalar()
+        });
+        let id = secrets[0];
+        let question = misuse_question(&self.config, &id, payer.value());
+        let proof = possession::prove_whole(&question, &id, &whole, &mut OsRng);
+        let other = Instruction::ReportMisuse { secret: secrets[1], proof };
+        let wrong = self.client.dry_run(Caller::Account(*payer.value()), &other).await;
+        ensure!(matches!(wrong, Err(Error::Invalid)), "another secret's proof: {wrong:?}");
+        self.client.send("show a secret that got out", payer, Instruction::ReportMisuse { secret: id, proof }).await?;
+        let state = self.client.read::<Secret>(&id).await?.state;
+        ensure!(matches!(state, State::Over { .. }), "{state:?}");
+        println!("a secret that got out without a release costs its cohort");
         Ok(())
     }
 

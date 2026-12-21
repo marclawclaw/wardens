@@ -247,6 +247,18 @@ impl Cohort {
         Ok(taken)
     }
 
+    /// Every seat that had the shares of `run` pays `amount` of its bond, or what it has. Returns how much in all.
+    pub(crate) fn charge(&mut self, run: u64, amount: u128) -> Result<u128, Error> {
+        let mut all = 0u128;
+        for seat in 1..=self.seats.len() as Seat {
+            let warden = self.holder_mut(seat, run)?;
+            let charged = warden.bond.min(amount);
+            warden.bond -= charged;
+            all = all.checked_add(charged).ok_or(Error::Corrupt)?;
+        }
+        Ok(all)
+    }
+
     /// Active secrets worth `amount` of each seat's bond need it no more. Returns what is taken of it: what was left to
     /// those at fault, because it covered these too.
     pub(crate) fn uncover(&mut self, amount: u128) -> Result<u128, Error> {

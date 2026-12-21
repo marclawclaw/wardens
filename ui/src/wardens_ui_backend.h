@@ -20,7 +20,7 @@ public:
     void leaveCohort(QString cohort) override;
     void collectBond() override;
     void openSecret(QString id) override;
-    void raiseEvent(QString secret, int event, QString point) override;
+    void raiseEvent(QString secret, QString action, QString point) override;
     void openRelease(QString secret, QString dossierPath, QString outPath) override;
     void disputeRelease(QString secret, QString dossierPath) override;
     void audit(QString secret, QString dossierPath) override;

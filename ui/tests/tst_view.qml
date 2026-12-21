@@ -34,7 +34,7 @@ Item {
         function collectBond() { say("collectBond") }
         function leaveCohort(cohort) { say("leaveCohort", cohort) }
         function openSecret(id) { say("openSecret", id); secretId = id }
-        function raiseEvent(secret, event, point) { say("raiseEvent", secret, event, point) }
+        function raiseEvent(secret, action, point) { say("raiseEvent", secret, action, point) }
         function openRelease(secret, dossier, out) { say("openRelease", secret, dossier, out) }
         function disputeRelease(secret, dossier) { say("disputeRelease", secret, dossier) }
         function audit(secret, dossier) { say("audit", secret, dossier) }
@@ -52,7 +52,7 @@ Item {
         name: "View"
         when: windowShown
 
-        readonly property var secret: ({ events: [0, 2], recipient: "cd".repeat(32), value: "1234567", lastEvent: null,
+        readonly property var secret: ({ actions: ["release", "retire"], raiser: { program: "ef".repeat(32) }, recipient: "cd".repeat(32), value: "1234567", lastEvent: null,
                                          state: { state: "active", cohort: 4, run: 0, item: 1, key: "ef".repeat(32) } })
 
         function init() {
@@ -165,6 +165,7 @@ Item {
             backend.secretJson = JSON.stringify(secret)
             compare(item("state").text, "Held")
             compare(item("cohort").value, "4")
+            compare(item("policy").text, "release, retirement")
             type("dossier", " /tmp/dossier ")
             item("audit").clicked()
             compare(last(), ["audit", root.id, "/tmp/dossier"])
@@ -235,7 +236,7 @@ Item {
             const dialog = item("confirm")
             tryCompare(dialog, "opened", true)
             findChild(dialog.footer, "confirmRaise").clicked()
-            compare(last(), ["raiseEvent", root.id, 2, ""])
+            compare(last(), ["raiseEvent", root.id, "retire", ""])
             backend.secretJson = JSON.stringify(Object.assign({}, secret, { state: Object.assign({}, secret.state, { state: "over" }) }))
             verify(!item("raise").enabled)
         }

@@ -15,7 +15,7 @@ use wardens_core::cohort::{Cohort, Standing};
 use wardens_core::lifecycle::estate;
 use wardens_core::message::Instruction;
 use wardens_core::pool::Proof;
-use wardens_core::program::{order, Action, Beacon, Caller, Config, Drawn, Extension, Head, Secret, Snapshot, State};
+use wardens_core::program::{order, Action, Beacon, Caller, Config, Drawn, Head, Secret, Snapshot, State};
 use wardens_core::release::{scope, Event, Gift, Given};
 use wardens_core::transcript::{Anchor, Leaf, Row, Transcript};
 use wardens_core::{draw, formation};
@@ -440,10 +440,6 @@ impl Auditor<'_> {
     }
 
     fn used(&self, origin: &Checked<Origin>) -> Checked {
-        let extension: Extension = self.reader.get(&self.secret.extension)?;
-        if extension.id() != self.secret.extension {
-            return wrong("the extension is not the one that the policy names");
-        }
         let events = self.events()?;
         let places: Vec<Place> = match place(&self.secret) {
             Some(_) => self.chain()?.into_iter().map(|(place, ..)| place).collect(),
@@ -453,11 +449,9 @@ impl Auditor<'_> {
         let mut told = Vec::new();
         let mut ended = false;
         for (number, event) in &events {
-            let declared = extension.events.get(usize::from(event.kind));
-            let allowed = declared.filter(|_| self.secret.events.contains(&event.kind));
-            let Some(allowed) = allowed.filter(|allowed| allowed.action == event.action) else {
+            if !self.secret.actions.allows(event.action) {
                 return wrong(format!("the policy does not allow event {number}"));
-            };
+            }
             let named = |place: &Place| (place.cohort, place.run, place.item) == (event.cohort, event.run, event.item);
             if !places.iter().any(named) {
                 return wrong(format!("event {number} names shares that are not the secret's"));
@@ -485,9 +479,8 @@ impl Auditor<'_> {
             }
             told.push(json!({
                 "event": number,
-                "kind": event.kind,
                 "action": action(event.action),
-                "raisedBy": match allowed.raiser {
+                "raisedBy": match self.secret.raiser {
                     Caller::Account(account) => json!({ "account": hex::encode(account) }),
                     Caller::Program(program) => json!({ "program": hex::encode(program) }),
                 },

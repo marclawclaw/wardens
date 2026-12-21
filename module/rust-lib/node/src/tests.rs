@@ -7,7 +7,7 @@ use curve25519_dalek::Scalar;
 use wardens_core::anchor::{Run, Stage};
 use wardens_core::cohort::{Cohort, Standing};
 use wardens_core::message::{root_key, run_list, run_record, run_root, seed, Message};
-use wardens_core::program::{Action, Beacon, Capacities, Config, EventType, Extension, Request, State};
+use wardens_core::program::{Action, Actions, Beacon, Capacities, Config, Request, State};
 use wardens_core::store::Key;
 use wardens_core::summons::{inbox, Summons, SummonsId};
 use wardens_core::tokens::Asset;
@@ -91,7 +91,7 @@ impl Ledger for Lez {
                     (key, write.expect("the claims are right"))
                 }
                 Message::List(change) => (change.key.clone(), run_list(&held(&change.key), &change).expect("room")),
-                Message::Execute { .. } => unreachable!(),
+                Message::Execute { .. } | Message::Read => unreachable!(),
             };
             writes.extend(write.map(|write| (key, write)));
         }
@@ -367,20 +367,11 @@ impl World {
     }
 
     fn request_from(&self, first: usize, count: usize) -> Vec<SecretId> {
-        let event = |action| EventType { action, raiser: Caller::Account(USER) };
-        let events = [Action::Release, Action::Derive, Action::Retire].map(event).to_vec();
-        let extension = Extension { requesters: vec![Caller::Account(USER)], events };
-        let known = prepare(&self.lez, Caller::Account(USER), 0, Instruction::RegisterExtension(extension.clone()));
-        if let Ok((_, message)) = known {
-            self.lez.submit(&USER, &message).unwrap();
-        }
-        let id = wardens_core::store::key::<Extension>(&[0; 32]);
-        let extension = self.lez.0.borrow().keys().find(|key| key[0] == id[0]).unwrap()[1..].try_into().unwrap();
         let recipient = EncryptionSecret::random(&mut ChaCha20Rng::seed_from_u64(7)).public().eighth();
         let request = |i| {
             let request = Request {
-                extension,
-                events: vec![0, 1, 2],
+                actions: Actions::of(&[Action::Release, Action::Derive, Action::Retire]),
+                raiser: None,
                 recipient,
                 value: 1000,
                 context: [i as u8; 32],
@@ -689,17 +680,17 @@ impl Ledger for Busy<'_> {
 #[test]
 fn a_request_that_others_overtake_is_made_again() {
     let world = World::new(config(4, 2), 4);
-    let requesters = vec![Caller::Account(USER), Caller::Account(account(0))];
-    let event = EventType { action: Action::Retire, raiser: Caller::Account(USER) };
-    let Outcome::Id(extension) =
-        world.user(Instruction::RegisterExtension(Extension { requesters, events: vec![event] }))
-    else {
-        unreachable!()
-    };
     let recipient = EncryptionSecret::random(&mut ChaCha20Rng::seed_from_u64(7)).public().eighth();
     let capacities = world.get::<Capacities>(&()).digest();
-    let request =
-        Request { extension, events: vec![0], recipient, value: 1000, context: [1; 32], payer: account(0), capacities };
+    let request = Request {
+        actions: Actions::of(&[Action::Retire]),
+        raiser: None,
+        recipient,
+        value: 1000,
+        context: [1; 32],
+        payer: account(0),
+        capacities,
+    };
     let node = world.wardens[0].node.as_ref().unwrap();
     let ask = |left| {
         let lez = Busy { world: &world, request: Request { payer: USER, ..request.clone() }, left: Cell::new(left) };

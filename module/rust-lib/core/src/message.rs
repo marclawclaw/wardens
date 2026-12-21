@@ -8,7 +8,7 @@ use crate::anchor::{self, Challenge};
 use crate::hash::hash;
 use crate::lifecycle::{self, Leaked};
 use crate::pool::Proof;
-use crate::program::{self, Caller, Config, Error, Extension, Head, Request};
+use crate::program::{self, Action, Caller, Config, Error, Head, Request};
 use crate::release::{self, Given};
 use crate::store::{self, Change, Key, List, Payment, Store, MAX_LISTED};
 use crate::summons::{self, Answer, SummonsId};
@@ -28,13 +28,16 @@ pub enum Message {
     Apply { key: Key, expect: Option<Vec<u8>>, write: Option<Vec<u8>> },
     /// From the root to the account of a list.
     List(Change),
+    /// From any program to the account of a record, which answers with LEZ's `StateReply`: the record, as Borsh writes
+    /// it, or nothing if there is none. So other programs can read what Wardens keep, such as a secret's key and state.
+    Read,
 }
 
 impl Message {
     /// The record a message from the root is for.
     pub fn record(&self) -> Option<&Key> {
         match self {
-            Self::Execute { .. } => None,
+            Self::Execute { .. } | Self::Read => None,
             Self::Apply { key, .. } | Self::List(Change { key, .. }) => Some(key),
         }
     }
@@ -45,7 +48,6 @@ impl Message {
 pub enum Instruction {
     /// Anyone may start a program that has not started. Check the configuration before using it.
     Initialize(Config),
-    RegisterExtension(Extension),
     PostBeacon {
         entropy: [u8; 32],
         made_at: u64,
@@ -129,12 +131,16 @@ pub enum Instruction {
     },
     RaiseEvent {
         secret: SecretId,
-        /// The event type, by its position in the extension.
-        kind: u8,
-        /// The point that the event type leaves to whoever raises it, as `Point::eighth` gives it.
+        action: Action,
+        /// The recipient that a release to a named key names, or the point of a derivation, as `Point::eighth` gives it.
         point: Option<[u8; 32]>,
         /// The account that pays the wardens. It signs the payment, whoever raises the event.
         payer: AccountId,
+    },
+    /// Whoever has a secret that was never released shows it.
+    ReportMisuse {
+        secret: SecretId,
+        proof: Schnorr,
     },
     Give {
         event: u64,
@@ -210,7 +216,6 @@ pub fn execute(store: &mut Store, caller: Caller, now: u64, instruction: &Instru
     let done = |()| Outcome::Done;
     match instruction {
         Instruction::Initialize(config) => program::initialize(store, now, config.clone()).map(done),
-        Instruction::RegisterExtension(extension) => program::register_extension(store, extension).map(Outcome::Id),
         Instruction::PostBeacon { entropy, made_at } => {
             program::post_beacon(store, caller, now, entropy, *made_at).map(Outcome::Number)
         }
@@ -249,8 +254,11 @@ pub fn execute(store: &mut Store, caller: Caller, now: u64, instruction: &Instru
             summons::answer(store, caller, now, summons, answer.as_ref()).map(done)
         }
         Instruction::LoseSeat { summons, proof } => summons::lose_seat(store, now, summons, proof).map(done),
-        Instruction::RaiseEvent { secret, kind, point, payer } => {
-            release::raise(store, caller, now, secret, *kind, *point, *payer).map(Outcome::Number)
+        Instruction::RaiseEvent { secret, action, point, payer } => {
+            release::raise(store, caller, now, secret, *action, *point, *payer).map(Outcome::Number)
+        }
+        Instruction::ReportMisuse { secret, proof } => {
+            lifecycle::report_misuse(store, caller, now, secret, proof).map(done)
         }
         Instruction::Give { event, given, share } => {
             release::give(store, caller, now, *event, given, share.as_ref()).map(done)

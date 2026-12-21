@@ -49,17 +49,14 @@ pub trait WardensModule: Send + Sync + 'static {
     /// there comes back once the cohort holds nothing from its time. A job.
     fn leave_cohort(&self, cohort: String) -> String;
 
-    /// Registers an extension, which says who may request secrets and what releases them: `{ "requesters": [caller],
-    /// "events": [{ "action": "release" | "releaseToNamed" | "derive" | "retire", "raiser": caller }] }`, with a caller
-    /// `{ "account": hex }` or `{ "program": hex }`. A job, whose result has the extension's `id`.
-    fn register_extension(&self, extension_json: String) -> String;
-    /// Requests a secret as the configured account, which pays the fee: `{ "extension": hex, "events": [position],
-    /// "recipient": hex, "value": decimal, "context": hex }`. A job, whose result has the secret's `id`.
+    /// Requests a secret as the configured account, which pays the fee: `{ "actions": ["release" | "releaseToNamed" |
+    /// "derive" | "retire"], "raiser"?: caller, "recipient": hex, "value": decimal, "context": hex }`, with a caller
+    /// `{ "account": hex }` or `{ "program": hex }`. The actions are the secret's release policy, and the raiser the only
+    /// one that may raise its events: this account, if there is none. A job, whose result has the secret's `id`.
     ///
     /// The `recipient_key` that `status` gives is one whose releases this module can open.
     fn request_secret(&self, request_json: String) -> String;
-    /// Raises an event of a secret's policy as the configured account: `{ "secret": hex, "event": position, "point"?: hex
-    /// }`. `point` is the recipient's key for `releaseToNamed`, and the point to multiply for `derive`. A job, whose
+    /// Raises an event of a secret's policy as the configured account: `{ "secret": hex, "action": name, "point"?: hex }`. `point` is the recipient's key for `releaseToNamed`, and the point to multiply for `derive`. A job, whose
     /// result has the event's `number`.
     fn raise_event(&self, event_json: String) -> String;
     /// Opens the release of a secret to this module's key, and writes the secret to a new file, as the 32 bytes of a
@@ -748,11 +745,6 @@ impl WardensModule for Wardens {
     fn leave_cohort(&self, cohort: String) -> String {
         let cohort = cohort.trim().parse().map_err(|_| format!("not a cohort's number: {cohort}"));
         self.0.start_job("leave a cohort", cohort.map(Task::Leave))
-    }
-
-    fn register_extension(&self, extension_json: String) -> String {
-        let extension = json::extension(&extension_json).map(Instruction::RegisterExtension);
-        self.0.start_job("register an extension", extension.map(|instruction| Task::Create(instruction.into())))
     }
 
     fn request_secret(&self, request_json: String) -> String {

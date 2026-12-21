@@ -20,7 +20,7 @@ use crate::formation::check_unfrozen;
 use crate::hash::hash;
 use crate::pool::Proof;
 use crate::program::{draw_cohort, part, unlist, Caller, Config, Drawn, Error, Head, Secret, State};
-use crate::release::Event;
+use crate::release::{free, Event};
 use crate::store::{Payment, Store};
 use crate::transcript::{Bytes32, Layout, Leaf, Piece};
 use crate::AccountId;
@@ -128,6 +128,46 @@ pub fn take_bond(
         }
     }
     store.put(&cohort, &record)
+}
+
+/// What whoever has a secret proves possession under, to show that it got out. It names who proves it, so that nobody
+/// else can use it.
+pub fn misuse_question(config: &Config, id: &SecretId, by: &AccountId) -> [u8; 32] {
+    hash("misuse", &[&config.program, id, by])
+}
+
+/// Anyone who has a secret that was never released shows it, with a proof from [`possession::prove`] for
+/// [`misuse_question`]: at least `t` wardens of its cohort put it together, or let it out. Which ones nobody can tell, so
+/// every seat that had its shares pays what the secret reserves of its bond. [`Config::leak_reward`] percent of that
+/// goes to the caller, so that a warden has reason to give away those it put the secret together with, and the rest to
+/// whoever paid for the secret. The cohort closes, and the secret is over.
+///
+/// The cohort that holds the secret pays, though `t` wardens of one that held it before could have put it together too.
+pub fn report_misuse(store: &mut Store, caller: Caller, now: u64, id: &SecretId, proof: &Schnorr) -> Result<(), Error> {
+    let by = caller.account()?;
+    let mut head: Head = store.get(&())?;
+    let mut secret: Secret = store.get(id)?;
+    let State::Active { cohort, run, item, key } = secret.state else { return Err(Error::WrongState) };
+    if let Some(last) = secret.last {
+        if store.get::<Event>(&last)?.action.releases() {
+            return Err(Error::WrongState);
+        }
+    }
+    let public = Point::from_vetted(key).ok_or(Error::Corrupt)?;
+    if !possession::verify(&misuse_question(&head.config, id, &by), &[(*id, public)], proof) {
+        return Err(Error::Invalid);
+    }
+    let mut record: Cohort = store.get(&cohort)?;
+    let taken = record.charge(run, secret.reservation)?;
+    record.close();
+    secret.state = State::Over { cohort, run, item, key };
+    free(store, now, &mut head, &mut record, cohort, run, &secret)?;
+    store.put(&cohort, &record)?;
+    store.put(id, &secret)?;
+    let reward = part(taken, head.config.leak_reward);
+    store.pay(Payment::Out { to: by, amount: reward });
+    store.pay(Payment::Out { to: secret.payer, amount: taken - reward });
+    store.put(&(), &head)
 }
 
 /// A share that got out: whose it was.

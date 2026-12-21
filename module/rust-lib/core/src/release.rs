@@ -16,7 +16,7 @@ use crate::anchor::{Run, Stage};
 use crate::cohort::{Cohort, Phase, Standing};
 use crate::hash::hash;
 use crate::pool::Proof;
-use crate::program::{part, Action, Caller, Capacities, Config, Error, Extension, Head, Secret, State};
+use crate::program::{part, Action, Caller, Capacities, Config, Error, Head, Secret, State};
 use crate::store::{Payment, Record, Store};
 use crate::summons;
 use crate::transcript::{Bytes32, Layout, Leaf, Piece};
@@ -26,8 +26,6 @@ use crate::AccountId;
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Event {
     pub secret: SecretId,
-    /// Which of the extension's event types, by position.
-    pub kind: u8,
     pub action: Action,
     /// The recipient of a release, or the point `H` of a derivation. A point of the prime-order subgroup, or zeros if the
     /// secret is only to be deleted.
@@ -116,8 +114,8 @@ pub fn scope(config: &Config, event: u64, record: &Event) -> Scope {
     Scope { operation, cohort, run: event }
 }
 
-/// The program that the secret's policy names raises an event. `point` is a point that the event type leaves to it, as
-/// [`Point::eighth`] gives it.
+/// The secret's raiser raises an event, for an action that the secret's policy allows. `point` is the recipient that a
+/// [`Action::ReleaseToNamed`] names, or the point of a [`Action::Derive`], as [`Point::eighth`] gives it.
 ///
 /// `payer` pays [`Config::event_fee`] for every seat, which goes to the wardens that give their parts. Each event also
 /// gives the cohort [`Config::event_time`] more for those after it. So nobody can raise so many that honest wardens are
@@ -128,16 +126,13 @@ pub fn raise(
     caller: Caller,
     now: u64,
     id: &SecretId,
-    kind: u8,
+    action: Action,
     point: Option<Bytes32>,
     payer: AccountId,
 ) -> Result<u64, Error> {
     let mut head: Head = store.get(&())?;
     let mut secret: Secret = store.get(id)?;
-    let extension: Extension = store.get(&secret.extension)?;
-    let declared = extension.events.get(usize::from(kind)).filter(|_| secret.events.contains(&kind));
-    let declared = *declared.ok_or(Error::Forbidden)?;
-    if declared.raiser != caller {
+    if secret.raiser != caller || !secret.actions.allows(action) {
         return Err(Error::Forbidden);
     }
     let State::Active { cohort, run, item, key } = secret.state else { return Err(Error::WrongState) };
@@ -148,7 +143,7 @@ pub fn raise(
             return Err(Error::WrongState);
         }
     }
-    let point = match (declared.action, point) {
+    let point = match (action, point) {
         (Action::Release, None) => secret.recipient,
         (Action::ReleaseToNamed | Action::Derive, Some(point)) => {
             let point = Point::from_eighth(point).filter(|point| !point.is_identity()).ok_or(Error::Invalid)?;
@@ -159,7 +154,7 @@ pub fn raise(
     };
     let number = head.events;
     head.events += 1;
-    let retires = declared.action == Action::Retire;
+    let retires = action == Action::Retire;
     let mut holder: Cohort = store.get(&cohort)?;
     let due = if retires {
         now
@@ -172,8 +167,7 @@ pub fn raise(
     };
     let event = Event {
         secret: *id,
-        kind,
-        action: declared.action,
+        action,
         point,
         since: now,
         previous: secret.last,
@@ -210,7 +204,7 @@ pub fn deadline<'a, G: 'a>(config: &Config, event: &Event, gifts: impl Iterator<
 }
 
 /// `holder`, which is `cohort`, holds the secret no more. The caller stores `head` and `holder`.
-fn free(
+pub(crate) fn free(
     store: &mut Store,
     now: u64,
     head: &mut Head,
