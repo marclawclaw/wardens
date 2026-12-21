@@ -4,16 +4,21 @@
 //! The anchor is taken on trust and checked only if someone complains. [`Challenge`] lists what can be wrong. Every
 //! check a warden makes in a DKG has a challenge, so a warden that checks the transcript before it accepts, as it must,
 //! is never at fault. [`find_fault`] makes those checks and writes the challenge.
+//!
+//! A run either generates secrets, or moves active ones: their cohort, or at least `t` of it, deals them to the cohort that
+//! starts the run, which may be itself. Each dealer deals its own share, times a factor that depends on who deals. So
+//! the secrets stay the same, all shares are new, and old ones are of no use with them.
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use borsh::{BorshDeserialize, BorshSerialize};
-use wardens_threshold::{evidence, share_key, Ephemeral, Opening, Operation, Params, Point, Scope, Seat, SecretId};
+use wardens_threshold::{evidence, share_key, Ephemeral, Opening, Operation, Point, Scope, Seat, SecretId, WireScalar};
 
-use crate::cohort::{Cohort, Phase};
+use crate::cohort::{Batch, Cohort, Phase, Standing, MAX_BATCHES};
 use crate::hash::hash;
 use crate::program::{part, Caller, Config, Error, Head, Secret, State};
 use crate::store::{Payment, Record, Store};
-use crate::transcript::{signed, Anchor, Bytes32, Dealt, Header, Layout, Leaf, Piece, Transcript};
+use crate::transcript::{sealed, signed, Anchor, Bytes32, Dealt, Header, Layout, Leaf, Piece, Transcript};
 
 /// Secrets per run.
 pub const MAX_BATCH: usize = 64;
@@ -21,9 +26,22 @@ pub const MAX_BATCH: usize = 64;
 /// A cohort's run over a batch of secrets.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Run {
+    /// In the cohort that deals.
     pub starter: Seat,
     pub secrets: Vec<SecretId>,
     pub stage: Stage,
+    /// Where the secrets were before. `None` if the run generates them.
+    pub source: Option<Source>,
+}
+
+/// Where a run has its secrets from.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Source {
+    pub cohort: u64,
+    /// The seats that deal, all of them, in order.
+    pub dealers: Vec<Seat>,
+    /// For each secret, the run that it is from, its position there, and its public key.
+    pub places: Vec<(u64, u16, Bytes32)>,
 }
 
 impl Record for Run {
@@ -71,9 +89,30 @@ pub fn digest(anchor: &Anchor) -> Bytes32 {
 }
 
 /// What a run's messages are bound to.
-pub fn scope(config: &Config, cohort: u64, run: u64) -> Scope {
+pub fn scope(config: &Config, cohort: u64, run: u64, source: Option<&Source>) -> Scope {
+    let operation = if source.is_some() { Operation::Reshare } else { Operation::Dkg };
     let cohort = hash("cohort", &[&config.program, &cohort.to_le_bytes()]);
-    Scope { operation: Operation::Dkg, cohort, run }
+    Scope { operation, cohort, run }
+}
+
+/// Whose keys a run's messages go by, by seat: those of the dealers, and those of the receivers. `source` is the dealers'
+/// cohort, if that is another.
+pub fn share_keys(run: u64, holder: &Cohort, source: Option<&Cohort>) -> Result<(Vec<Bytes32>, Vec<Bytes32>), Error> {
+    let receivers = holder.share_keys(run)?;
+    let dealers = match source {
+        // It is closed, so its seats stay as they are.
+        Some(source) => source.seats.iter().map(|warden| warden.share_key).collect(),
+        None => receivers.clone(),
+    };
+    Ok((dealers, receivers))
+}
+
+fn check_batch(secrets: &[SecretId]) -> Result<(), Error> {
+    let repeated = secrets.iter().enumerate().any(|(i, secret)| secrets[..i].contains(secret));
+    if !(1..=MAX_BATCH).contains(&secrets.len()) || repeated {
+        return Err(Error::Invalid);
+    }
+    Ok(())
 }
 
 /// A warden starts a run over secrets assigned to its cohort, in time to make them. One run at a time.
@@ -81,13 +120,11 @@ pub fn start_run(store: &mut Store, caller: Caller, now: u64, cohort: u64, secre
     let mut record: Cohort = store.get(&cohort)?;
     let config = store.get::<Head>(&())?.config;
     let starter = record.seat(&caller.account()?)?;
-    if record.phase != Phase::Open || record.busy || record.warden(starter)?.stalled {
+    let full = record.batches.len() + 1 >= MAX_BATCHES;
+    if record.phase != Phase::Open || record.busy || full || record.warden(starter)?.stalled {
         return Err(Error::WrongState);
     }
-    let repeated = secrets.iter().enumerate().any(|(i, secret)| secrets[..i].contains(secret));
-    if !(1..=MAX_BATCH).contains(&secrets.len()) || repeated {
-        return Err(Error::Invalid);
-    }
+    check_batch(secrets)?;
     let run = record.runs;
     for id in secrets {
         let mut secret: Secret = store.get(id)?;
@@ -104,7 +141,70 @@ pub fn start_run(store: &mut Store, caller: Caller, now: u64, cohort: u64, secre
     record.runs += 1;
     record.busy = true;
     store.put(&cohort, &record)?;
-    store.create(&(cohort, run), &Run { starter, secrets: secrets.to_vec(), stage: Stage::Dealing { since: now } })?;
+    let stage = Stage::Dealing { since: now };
+    store.create(&(cohort, run), &Run { starter, secrets: secrets.to_vec(), stage, source: None })?;
+    Ok(run)
+}
+
+/// A warden of cohort `source` starts a run that moves active secrets from it to `cohort`: to itself, so that all its
+/// wardens have shares and what old ones there are is worth nothing, or to its heir. `dealers` are the seats that will
+/// deal. The run comes to nothing if one does not, so whoever starts it names those that it hears.
+pub fn start_move(
+    store: &mut Store,
+    caller: Caller,
+    now: u64,
+    cohort: u64,
+    source: u64,
+    secrets: &[SecretId],
+    dealers: &[Seat],
+) -> Result<u64, Error> {
+    let mut record: Cohort = store.get(&cohort)?;
+    let config = store.get::<Head>(&())?.config;
+    let mut other = (source != cohort).then(|| store.get::<Cohort>(&source)).transpose()?;
+    let from = other.as_ref().unwrap_or(&record);
+    let starter = from.seat(&caller.account()?)?;
+    let heir = other.is_none() || from.heirs.last().is_some_and(|heir| heir.cohort == cohort);
+    let warden = from.warden(starter)?;
+    let stalled = warden.stalled || warden.standing != Standing::Seated;
+    // A move within the cohort is also how it gets to fewer batches.
+    let full = other.is_some() && record.batches.len() >= MAX_BATCHES;
+    // One move of a cohort's secrets at a time, and none while a run of its own could still add some.
+    let lent = other.as_ref().is_some_and(|other| other.busy);
+    if record.phase != Phase::Open || record.busy || lent || full || !heir || stalled {
+        return Err(Error::WrongState);
+    }
+    check_batch(secrets)?;
+    let mut places = Vec::with_capacity(secrets.len());
+    for id in secrets {
+        match store.get::<Secret>(id)?.state {
+            State::Active { cohort, run, item, key } if cohort == source => places.push((run, item, key)),
+            _ => return Err(Error::WrongState),
+        }
+    }
+    if other.is_none() && !needed(&record, &places) {
+        return Err(Error::Invalid);
+    }
+    let first = places.iter().map(|(run, ..)| *run).min().unwrap_or(0);
+    if dealers.len() < config.params.t() || !dealers.windows(2).all(|pair| pair[0] < pair[1]) {
+        return Err(Error::Invalid);
+    }
+    for &dealer in dealers {
+        // Whatever has become of its seat: what it deals is checked against its public share.
+        if from.warden(dealer)?.from > first {
+            return Err(Error::WrongState);
+        }
+    }
+    let run = record.runs;
+    record.runs += 1;
+    record.busy = true;
+    store.put(&cohort, &record)?;
+    if let Some(other) = &mut other {
+        other.busy = true;
+        store.put(&source, other)?;
+    }
+    let source = Some(Source { cohort: source, dealers: dealers.to_vec(), places });
+    let stage = Stage::Dealing { since: now };
+    store.create(&(cohort, run), &Run { starter, secrets: secrets.to_vec(), stage, source })?;
     Ok(run)
 }
 
@@ -127,6 +227,12 @@ pub fn accept(
     let ordered = anchor.dealers.windows(2).all(|pair| pair[0] < pair[1]);
     let seated = anchor.dealers.iter().all(|dealer| config.params.seats().contains(dealer));
     let shaped = anchor.keys.len() == record.secrets.len() && anchor.dealers.len() >= config.params.t();
+    let same = record.source.as_ref().is_none_or(|source| {
+        anchor.dealers == source.dealers && anchor.keys.iter().eq(source.places.iter().map(|(.., key)| key))
+    });
+    if !same {
+        return Err(Error::Invalid);
+    }
     if !ordered || !seated || !shaped {
         return Err(Error::Invalid);
     }
@@ -156,7 +262,14 @@ fn finish(
     record.stage = stage;
     store.put(&(cohort, run), &record)?;
     holder.busy = false;
-    store.put(&cohort, &holder)
+    store.put(&cohort, &holder)?;
+    // A cohort that hands over is busy with the move too.
+    if let Some(source) = record.source.as_ref().filter(|source| source.cohort != cohort) {
+        let mut other: Cohort = store.get(&source.cohort)?;
+        other.busy = false;
+        store.put(&source.cohort, &other)?;
+    }
+    Ok(())
 }
 
 /// Gives up on a run that has no anchor in time. Its secrets stay with the cohort, for another run.
@@ -166,14 +279,47 @@ pub fn expire(store: &mut Store, now: u64, cohort: u64, run: u64) -> Result<(), 
     match record.stage {
         Stage::Dealing { since } if now >= since.saturating_add(config.run_time) => {
             let mut holder: Cohort = store.get(&cohort)?;
-            holder.warden_mut(record.starter)?.stalled = true;
+            match &record.source {
+                Some(source) if source.cohort != cohort => {
+                    let mut other: Cohort = store.get(&source.cohort)?;
+                    stall(&mut other, record.starter, true)?;
+                    store.put(&source.cohort, &other)?;
+                }
+                source => stall(&mut holder, record.starter, source.is_some())?,
+            }
             finish(store, cohort, run, holder, record, Stage::Failed { guilty: Vec::new() })
         }
         _ => Err(Error::WrongState),
     }
 }
 
-/// Makes the secrets active once the time to challenge has passed.
+/// Whether a move within a cohort does what such a move is for: it takes whole batches, and either one of them is from
+/// before a seat was filled again, or there are at least two, which it merges. Any warden can start one, and the cohort
+/// does nothing else meanwhile, so it must leave the cohort with fewer batches or fewer old ones.
+fn needed(cohort: &Cohort, places: &[(u64, u16, Bytes32)]) -> bool {
+    let last = cohort.seats.iter().map(|warden| warden.from).max().unwrap_or(0);
+    let mut runs: Vec<u64> = places.iter().map(|(run, ..)| *run).collect();
+    runs.sort_unstable();
+    runs.dedup();
+    let whole = runs.iter().all(|&run| {
+        let taken = places.iter().filter(|(from, ..)| *from == run).count();
+        cohort.batches.iter().any(|batch| batch.run == run && usize::from(batch.secrets) == taken)
+    });
+    whole && (runs.first().is_some_and(|&run| run < last) || runs.len() >= 2)
+}
+
+/// The run that this seat started came to nothing. If that has happened to all wardens, those who move secrets begin
+/// again: unlike new secrets, these cannot go to another cohort without them.
+fn stall(cohort: &mut Cohort, starter: Seat, moves: bool) -> Result<(), Error> {
+    cohort.warden_mut(starter)?.stalled = true;
+    let mut seated = cohort.seats.iter().filter(|warden| warden.standing == Standing::Seated);
+    if moves && seated.all(|warden| warden.stalled) {
+        cohort.seats.iter_mut().for_each(|warden| warden.stalled = false);
+    }
+    Ok(())
+}
+
+/// Makes the secrets active, or moves those that still are, once the time to challenge has passed.
 pub fn activate(store: &mut Store, now: u64, cohort: u64, run: u64) -> Result<(), Error> {
     let config = store.get::<Head>(&())?.config;
     let record: Run = store.get(&(cohort, run))?;
@@ -182,11 +328,44 @@ pub fn activate(store: &mut Store, now: u64, cohort: u64, run: u64) -> Result<()
         return Err(Error::WrongState);
     }
     let mut holder: Cohort = store.get(&cohort)?;
+    let mut other = match &record.source {
+        Some(source) if source.cohort != cohort => Some(store.get::<Cohort>(&source.cohort)?),
+        _ => None,
+    };
+    let mut batch = Batch { run, secrets: 0, events: 0 };
+    let mut moved = 0u128;
     for (item, (id, key)) in record.secrets.iter().zip(&anchor.keys).enumerate() {
         let mut secret: Secret = store.get(id)?;
+        if let Some(source) = &record.source {
+            let (from, position, key) = source.places[item];
+            // One that was released or retired since stays where it was.
+            if secret.state != (State::Active { cohort: source.cohort, run: from, item: position, key }) {
+                continue;
+            }
+            other.as_mut().unwrap_or(&mut holder).batch(from)?.secrets -= 1;
+        }
         secret.state = State::Active { cohort, run, item: item as u16, key: *key };
-        holder.held = holder.held.checked_add(secret.reservation).ok_or(Error::Corrupt)?;
+        moved = moved.checked_add(secret.reservation).ok_or(Error::Corrupt)?;
+        batch.secrets += 1;
         store.put(id, &secret)?;
+    }
+    if record.source.is_none() || other.is_some() {
+        holder.held = holder.held.checked_add(moved).ok_or(Error::Corrupt)?;
+    }
+    if batch.secrets > 0 {
+        holder.batches.push(batch);
+    }
+    holder.tidy();
+    if let (Some(mut dealer), Some(source)) = (other, &record.source) {
+        let taken = dealer.uncover(moved)?;
+        if taken > 0 {
+            let mut head: Head = store.get(&())?;
+            head.keep(taken);
+            store.put(&(), &head)?;
+        }
+        dealer.tidy();
+        dealer.seats.iter_mut().for_each(|warden| warden.stalled = false);
+        store.put(&source.cohort, &dealer)?;
     }
     holder.seats.iter_mut().for_each(|warden| warden.stalled = false);
     holder.made = now;
@@ -208,6 +387,9 @@ pub enum Challenge {
     Signature { secret: u16, dealer: u16, header: Piece, dealt: Piece },
     /// A dealer did not prove that it knows its constant term.
     Constant { secret: u16, dealer: u16, dealt: Piece },
+    /// A dealer dealt something else than its share of a secret that moves. `share` is its public share, a piece of the
+    /// transcript of the run that the secret is from.
+    Moved { secret: u16, dealer: u16, dealt: Piece, share: Piece },
     /// The sum of the dealers' `k`-th commitments is another.
     Sum { secret: u16, k: u16, dealt: Vec<Piece>, sums: Piece },
     /// `P` is not the sum of the constant terms.
@@ -215,7 +397,16 @@ pub enum Challenge {
     /// A seat's public share does not follow from the sums.
     PublicShare { secret: u16, seat: Seat, sums: Piece, share: Piece },
     /// A dealer encrypted a wrong share to a seat. Only that seat can open it.
-    Share { secret: u16, dealer: u16, seat: Seat, header: Piece, dealt: Piece, opening: Opening },
+    /// `shares` are all that it encrypted for this secret.
+    Share {
+        secret: u16,
+        dealer: u16,
+        seat: Seat,
+        header: Piece,
+        dealt: Piece,
+        shares: Vec<WireScalar>,
+        opening: Opening,
+    },
 }
 
 /// A transcript's parts, decoded far enough for evidence about them.
@@ -224,16 +415,21 @@ struct Parts<'a> {
     layout: Layout,
     scope: &'a Scope,
     secrets: &'a [SecretId],
-    /// By seat.
-    share_keys: &'a [Bytes32],
+    /// By seat: the dealers', and the receivers'.
+    share_keys: &'a (Vec<Bytes32>, Vec<Bytes32>),
+    /// If the secrets are not new.
+    source: Option<(&'a Source, &'a Anchors)>,
+}
+
+/// The anchors of the runs that a run's secrets are from, by run.
+pub type Anchors = BTreeMap<u64, Anchor>;
+
+fn key_of(keys: &[Bytes32], seat: Seat) -> Result<Point, Error> {
+    let key = usize::from(seat).checked_sub(1).and_then(|position| keys.get(position));
+    vetted(*key.ok_or(Error::Unfounded)?)
 }
 
 impl Parts<'_> {
-    fn share_key(&self, seat: Seat) -> Result<Point, Error> {
-        let key = usize::from(seat).checked_sub(1).and_then(|position| self.share_keys.get(position));
-        vetted(*key.ok_or(Error::Unfounded)?)
-    }
-
     /// A dealer's header and what it dealt for a secret, and whether it signed that.
     fn signed(
         &self,
@@ -245,7 +441,7 @@ impl Parts<'_> {
         let (header, key) = self.header(dealer, header)?;
         let dealt = self.dealt(secret, dealer, dealt)?;
         let message = signed(self.scope, header.dealer, &self.secrets[usize::from(secret)], &header.key, &dealt);
-        let holds = share_key::signature_holds(&message, &self.share_key(header.dealer)?, &dealt.signature);
+        let holds = share_key::signature_holds(&message, &key_of(&self.share_keys.0, header.dealer)?, &dealt.signature);
         Ok((header, key, dealt, holds))
     }
 
@@ -260,7 +456,8 @@ impl Parts<'_> {
 
     fn decode_dealt(&self, contents: &[u8]) -> Option<Dealt> {
         let (dealt, params) = (Dealt::try_from_slice(contents).ok()?, &self.layout.params);
-        (dealt.commitments.len() == params.t() && dealt.shares.len() == params.n()).then_some(dealt)
+        let proven = dealt.proof.is_some() == self.source.is_none();
+        (proven && dealt.commitments.len() == params.t()).then_some(dealt)
     }
 
     /// The leaf's points, or `None` if it is malformed.
@@ -304,15 +501,9 @@ enum Guilty {
     Accepted,
 }
 
-fn judge(
-    scope: &Scope,
-    params: Params,
-    secrets: &[SecretId],
-    share_keys: &[Bytes32],
-    anchor: &Anchor,
-    challenge: &Challenge,
-) -> Result<Guilty, Error> {
-    let parts = Parts { anchor, layout: Layout::new(anchor, params), scope, secrets, share_keys };
+fn judge(parts: &Parts, challenge: &Challenge) -> Result<Guilty, Error> {
+    let Parts { anchor, scope, secrets, .. } = *parts;
+    let params = parts.layout.params;
     let wrong = match challenge {
         Challenge::Malformed { leaf, piece } => parts.points(*leaf, parts.piece(*leaf, piece)?).is_none(),
         Challenge::Point { leaf, piece, place } => {
@@ -328,7 +519,21 @@ fn judge(
             let dealt = parts.dealt(*secret, *dealer, dealt)?;
             let seat = anchor.dealers[usize::from(*dealer)];
             let constant = vetted(dealt.commitments[0])?;
-            !evidence::constant_holds(scope, seat, &secrets[usize::from(*secret)], &constant, &dealt.proof)
+            // Without one it is another transcript.
+            let proof = dealt.proof.ok_or(Error::Unfounded)?;
+            !evidence::constant_holds(scope, seat, &secrets[usize::from(*secret)], &constant, &proof)
+        }
+        Challenge::Moved { secret, dealer, dealt, share } => {
+            let (source, anchors) = parts.source.ok_or(Error::Unfounded)?;
+            let dealt = parts.dealt(*secret, *dealer, dealt)?;
+            let seat = anchor.dealers[usize::from(*dealer)];
+            let (run, item, _) = source.places[usize::from(*secret)];
+            let before = anchors.get(&run).ok_or(Error::Corrupt)?;
+            if !Layout::new(before, params).holds(before, Leaf::Share(item, seat), share) {
+                return Err(Error::Unfounded);
+            }
+            let share = share.contents[..].try_into().ok().and_then(Point::from_vetted).ok_or(Error::Corrupt)?;
+            !evidence::moved_holds(&anchor.dealers, seat, &share, &vetted(dealt.commitments[0])?)
         }
         Challenge::Sum { secret, k, dealt, sums } => {
             if dealt.len() != anchor.dealers.len() {
@@ -353,16 +558,20 @@ fn judge(
             let claimed = parts.points(leaf, parts.piece(leaf, share)?).ok_or(Error::Unfounded)?[0];
             *evidence::evaluate_at(&sums, *seat).as_bytes() != claimed
         }
-        Challenge::Share { secret, dealer, seat, header, dealt, opening } => {
+        Challenge::Share { secret, dealer, seat, header, dealt, shares, opening } => {
             let (header, key, dealt, signed) = parts.signed(*secret, *dealer, header, dealt)?;
             // Whoever accepted it answers for that: see [`Challenge::Signature`].
-            if !signed {
+            if !signed || sealed(shares) != dealt.sealed {
                 return Err(Error::Unfounded);
             }
-            let receiver = parts.share_key(*seat)?;
+            // Nor should anyone accept a deal that does not have one for each seat.
+            if shares.len() != params.n() {
+                return Ok(Guilty::Accepted);
+            }
+            let receiver = key_of(&parts.share_keys.1, *seat)?;
             let commitments = dealt.commitments.into_iter().map(vetted).collect::<Result<Vec<_>, _>>()?;
             let expected = evidence::evaluate_at(&commitments, *seat);
-            let (secret, share) = (&secrets[usize::from(*secret)], &dealt.shares[usize::from(*seat) - 1]);
+            let (secret, share) = (&secrets[usize::from(*secret)], &shares[usize::from(*seat) - 1]);
             let matches =
                 evidence::share_matches(scope, header.dealer, key, *seat, receiver, secret, share, &expected, opening);
             // The others could not know, so the dealer alone answers for it.
@@ -396,16 +605,37 @@ pub fn challenge(
     if now >= since.saturating_add(config.challenge_time) {
         return Err(Error::WrongState);
     }
-    let share_keys: Vec<_> = holder.seats.iter().map(|warden| warden.share_key).collect();
-    let scope = scope(config, cohort, run);
-    let guilty = match judge(&scope, config.params, &record.secrets, &share_keys, &anchor, challenge)? {
-        Guilty::Dealer(seat) => alloc::vec![seat],
-        Guilty::Accepted => accepted,
+    let mut other = match &record.source {
+        Some(source) if source.cohort != cohort => Some(store.get::<Cohort>(&source.cohort)?),
+        _ => None,
+    };
+    let share_keys = share_keys(run, &holder, other.as_ref())?;
+    let scope = scope(config, cohort, run, record.source.as_ref());
+    let mut anchors = Anchors::new();
+    if let (Some(source), Challenge::Moved { secret, .. }) = (&record.source, challenge) {
+        let (from, ..) = *source.places.get(usize::from(*secret)).ok_or(Error::Unfounded)?;
+        anchors.insert(from, active_anchor(store, source.cohort, from)?);
+    }
+    let parts = Parts {
+        anchor: &anchor,
+        layout: Layout::new(&anchor, config.params),
+        scope: &scope,
+        secrets: &record.secrets,
+        share_keys: &share_keys,
+        source: record.source.as_ref().map(|source| (source, &anchors)),
+    };
+    let (guilty, dealer) = match judge(&parts, challenge)? {
+        Guilty::Dealer(seat) => (alloc::vec![seat], true),
+        Guilty::Accepted => (accepted, false),
     };
     let mut taken = 0u128;
-    let covers = holder.held;
+    let at_fault = if dealer { other.as_mut().unwrap_or(&mut holder) } else { &mut holder };
+    let (covers, last) = (at_fault.held, at_fault.runs);
     for &seat in &guilty {
-        taken = taken.checked_add(holder.exclude(seat, covers)?).ok_or(Error::Corrupt)?;
+        taken = taken.checked_add(at_fault.exclude(seat, last, covers)?).ok_or(Error::Corrupt)?;
+    }
+    if let (Some(other), Some(source), true) = (&other, &record.source, dealer) {
+        store.put(&source.cohort, other)?;
     }
     let reward = part(taken, config.reward);
     store.pay(Payment::Out { to, amount: reward });
@@ -415,24 +645,50 @@ pub fn challenge(
     Ok(guilty)
 }
 
+/// The anchor of a run whose secrets are, or were, active.
+pub(crate) fn active_anchor(store: &Store, cohort: u64, run: u64) -> Result<Anchor, Error> {
+    match store.get::<Run>(&(cohort, run))?.stage {
+        Stage::Active { anchor } => Ok(anchor),
+        _ => Err(Error::Corrupt),
+    }
+}
+
+/// For [`find_fault`]: where a run's secrets are from, with the transcripts of those runs.
+pub struct Past<'a> {
+    pub source: &'a Source,
+    pub transcripts: &'a BTreeMap<u64, &'a Transcript>,
+}
+
 /// Everything anyone can check about a transcript whose anchor is `anchor`: the first fault, as the challenge that
-/// shows it, or `None` if it is sound. What is left is each seat's own shares, which only it can check. `share_keys` are
-/// the cohort's, by seat. The error is [`Error::Invalid`] if this is not the anchor's transcript.
+/// shows it, or `None` if it is sound. What is left is each seat's own shares, which only it can check. `share_keys` come
+/// from [`share_keys`], and `past` is for a run that moves secrets. With `only`, it looks at no other secret than the one at
+/// that position. The error is [`Error::Invalid`] if this is not the anchor's transcript.
 pub fn find_fault(
     scope: &Scope,
     secrets: &[SecretId],
-    share_keys: &[Bytes32],
+    share_keys: &(Vec<Bytes32>, Vec<Bytes32>),
     anchor: &Anchor,
     transcript: &Transcript,
+    past: Option<&Past>,
+    only: Option<u16>,
 ) -> Result<Option<Challenge>, Error> {
     let layout = transcript.layout();
     let complete = transcript.pieces.len() + transcript.shares.len() == layout.leaves().len();
     if transcript.anchor() != *anchor || !complete || secrets.len() != anchor.keys.len() {
         return Err(Error::Invalid);
     }
-    let parts = Parts { anchor, layout, scope, secrets, share_keys };
+    let anchors: Anchors = past
+        .map(|past| past.transcripts.iter().map(|(run, transcript)| (*run, transcript.anchor())).collect())
+        .unwrap_or_default();
+    let source = past.map(|past| (past.source, &anchors));
+    let parts = Parts { anchor, layout, scope, secrets, share_keys, source };
     let piece = |leaf| transcript.piece(leaf).ok_or(Error::Invalid);
-    for leaf in layout.leaves() {
+    let wanted = |secret: u16| only.is_none_or(|only| only == secret);
+    let concerned = |leaf: &Leaf| match leaf {
+        Leaf::Header(_) => true,
+        Leaf::Dealt(secret, _) | Leaf::Sums(secret) | Leaf::Share(secret, _) => wanted(*secret),
+    };
+    for leaf in layout.leaves().into_iter().filter(concerned) {
         let contents = piece(leaf)?;
         let Some(points) = parts.points(leaf, &contents.contents) else {
             return Ok(Some(Challenge::Malformed { leaf, piece: contents }));
@@ -445,7 +701,7 @@ pub fn find_fault(
     for dealer in 0..layout.dealers as u16 {
         challenges.push(Challenge::Ephemeral { dealer, header: piece(Leaf::Header(dealer))? });
     }
-    for secret in 0..layout.secrets as u16 {
+    for secret in (0..layout.secrets as u16).filter(|secret| wanted(*secret)) {
         let sums = piece(Leaf::Sums(secret))?;
         let dealt = (0..layout.dealers as u16)
             .map(|dealer| piece(Leaf::Dealt(secret, dealer)))
@@ -453,7 +709,15 @@ pub fn find_fault(
         for (dealer, dealt) in dealt.iter().enumerate() {
             let (dealer, header) = (dealer as u16, piece(Leaf::Header(dealer as u16))?);
             challenges.push(Challenge::Signature { secret, dealer, header, dealt: dealt.clone() });
-            challenges.push(Challenge::Constant { secret, dealer, dealt: dealt.clone() });
+            challenges.push(match past {
+                None => Challenge::Constant { secret, dealer, dealt: dealt.clone() },
+                Some(past) => {
+                    let (run, item, _) = past.source.places[usize::from(secret)];
+                    let share = Leaf::Share(item, anchor.dealers[usize::from(dealer)]);
+                    let share = past.transcripts.get(&run).and_then(|before| before.piece(share));
+                    Challenge::Moved { secret, dealer, dealt: dealt.clone(), share: share.ok_or(Error::Invalid)? }
+                }
+            });
         }
         for k in 0..layout.params.t() as u16 {
             challenges.push(Challenge::Sum { secret, k, dealt: dealt.clone(), sums: sums.clone() });
@@ -464,7 +728,7 @@ pub fn find_fault(
             challenges.push(Challenge::PublicShare { secret, seat, sums: sums.clone(), share });
         }
     }
-    let upheld = |challenge: &Challenge| judge(scope, layout.params, secrets, share_keys, anchor, challenge).is_ok();
+    let upheld = |challenge: &Challenge| judge(&parts, challenge).is_ok();
     Ok(challenges.into_iter().find(upheld))
 }
 

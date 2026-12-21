@@ -21,13 +21,20 @@ impl Node {
         // Blocks that are not final can be replaced, and what they made with them.
         self.requests = self.requests.min(head.requests);
         self.secrets.split_off(&head.requests);
+        self.numbers.retain(|_, number| *number < head.requests);
         while self.requests < head.requests {
             let Requested(id) = reader.get(&self.requests)?;
             self.secrets.insert(self.requests, (id, reader.get(&id)?));
+            self.numbers.insert(id, self.requests);
             self.requests += 1;
         }
-        // An active one stays as it is until an event ends it.
+        // An active one stays as it is until an event ends it, or it moves.
         let mut raised: BTreeSet<SecretId> = std::mem::take(&mut self.changed);
+        for id in &raised {
+            if let Some(number) = self.numbers.get(id).filter(|number| !self.secrets.contains_key(number)) {
+                self.secrets.insert(*number, (*id, reader.get(id)?));
+            }
+        }
         for (number, (id, secret)) in &mut self.secrets {
             if raised.remove(id) || !matches!(secret.state, State::Active { .. }) {
                 if reader.find::<Secret>(id)?.is_none() {
@@ -82,7 +89,12 @@ impl Node {
         let formation: Formation = reader.get(&())?;
         let next = head.cohorts;
         match formation {
-            Formation::Waiting { since, pool } if now < since.saturating_add(config.draw_time) => {
+            Formation::Waiting { since, pool, seat: Some((cohort, seat)) }
+                if now < since.saturating_add(config.draw_time) =>
+            {
+                self.post_replacement(reader, head, own, (since, pool, cohort, seat), now)
+            }
+            Formation::Waiting { since, pool, seat: None } if now < since.saturating_add(config.draw_time) => {
                 let Some((beacon, value)) = reader.beacon_for(head, since)? else { return Ok(()) };
                 let what = format!("post the draw of cohort {next}");
                 if !self.my_turn_in_pool(&what, head, own, now) {
@@ -99,7 +111,7 @@ impl Node {
                 let capacities: Capacities = reader.get(&())?;
                 let free: u128 = capacities.0.iter().map(|capacity| capacity.free).sum();
                 if !head.short && free >= config.capacity_target {
-                    return Ok(());
+                    return self.retire_closed(reader, head, own, &capacities, now);
                 }
                 // There is no draw to be had from too few.
                 let enough = self.pools.back().is_some_and(|(_, pool)| pool.wardens() >= config.params.n());
@@ -114,6 +126,32 @@ impl Node {
                 self.act(reader.0, now, &what, Instruction::StartDraw).map(drop)
             }
         }
+    }
+
+    /// Takes a closed cohort off the list of capacities, where its room would put off the next draw. One at a time, and
+    /// only now and then, as it reads every listed cohort.
+    fn retire_closed(
+        &mut self,
+        reader: &Reader,
+        head: &Head,
+        own: Option<&Registration>,
+        capacities: &Capacities,
+        now: u64,
+    ) -> Result<()> {
+        if !self.try_again("look for closed cohorts", 10 * self.timing.again, now) {
+            return Ok(());
+        }
+        for capacity in &capacities.0 {
+            if reader.get::<Cohort>(&capacity.cohort)?.phase == Phase::Closed {
+                let what = format!("take cohort {} off the list", capacity.cohort);
+                if self.my_turn_in_pool(&what, head, own, now) {
+                    let retire = Instruction::RetireCohort { cohort: capacity.cohort };
+                    self.act(reader.0, now, &what, retire)?;
+                }
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     fn close_formation(

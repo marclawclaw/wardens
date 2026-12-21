@@ -3,28 +3,30 @@
 //! An audit trusts LEZ for what its records say, and nobody for anything else. What it can compute again it does, rather
 //! than rely on the program having done it. What is too large for LEZ comes in a [`Dossier`], from any warden of the
 //! cohort, and is checked against LEZ.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
 use serde::Serialize;
 use serde_json::{json, Value};
-use wardens_core::anchor::{self, Proposal, Run, Stage, MAX_BATCH};
+use wardens_core::anchor::{self, find_fault, Past, Proposal, Run, Stage, MAX_BATCH};
 use wardens_core::cohort::{Cohort, Standing};
 use wardens_core::message::Instruction;
 use wardens_core::pool::Proof;
-use wardens_core::program::{order, Action, Beacon, Caller, Config, Extension, Head, Secret, Snapshot, State};
+use wardens_core::lifecycle::estate;
+use wardens_core::program::{
+    order, Action, Beacon, Caller, Config, Drawn, Extension, Head, Secret, Snapshot, State,
+};
 use wardens_core::release::{scope, Event, Gift, Given};
-use wardens_core::transcript::{Anchor, Leaf, SignedDeal, Transcript};
+use wardens_core::transcript::{Anchor, Leaf, Row, Transcript};
 use wardens_core::{draw, formation};
 use wardens_threshold::derive::Derivation;
 use wardens_threshold::release::{open_right_shares, Contribution, Opened, Release};
-use wardens_threshold::{dkg, interpolate_public, EncryptionSecret, Point, PublicKeyPackage, Seat, SecretId};
+use wardens_threshold::{interpolate_public, EncryptionSecret, Point, PublicKeyPackage, Seat, SecretId};
 use zeroize::Zeroizing;
 
 use crate::ledger::{Ledger, Reader};
-use crate::run::{batch_file, round};
 use crate::{Node, Result};
 
 /// What a secret's wardens keep about it, and LEZ has only digests of. None of it is secret: shares are encrypted.
@@ -33,9 +35,13 @@ pub struct Dossier {
     /// The places of the cohort's wardens in the pool that it was drawn from. `None` if whoever made this did not see the
     /// draw.
     pub draw: Option<Vec<Proof>>,
-    /// The deals that the secret came from, with those of the others of its run.
-    pub deals: Vec<SignedDeal>,
+    /// The rows of each run that the secret has been in: of the one that it is in now first, then of the one that it
+    /// moved from, and so on back to the run that made it. What one that stops short leaves out stays open.
+    pub runs: Vec<Vec<Row>>,
 }
+
+/// Runs that a dossier goes back.
+pub const MAX_HOPS: usize = 16;
 
 impl Dossier {
     /// More bytes than any dossier has. Who reads a file that others made refuses one that is larger: each point in it
@@ -43,7 +49,7 @@ impl Dossier {
     pub fn most(config: &Config) -> u64 {
         let (n, t) = (config.params.n() as u64, config.params.t() as u64);
         let dealt = 32 * (n + t) + 256;
-        n * (4096 + MAX_BATCH as u64 * dealt)
+        MAX_HOPS as u64 * n * (4096 + MAX_BATCH as u64 * dealt)
     }
 }
 
@@ -118,10 +124,25 @@ fn place(secret: &Secret) -> Option<Place> {
     }
 }
 
-/// The batch that a secret is from, as a dossier has it and LEZ confirms it.
-pub struct Origin {
+/// A run that the secret was in, as a dossier has it and LEZ confirms it.
+pub struct Hop {
+    place: Place,
+    anchor: Anchor,
     pub transcript: Transcript,
-    pub publics: Vec<PublicKeyPackage>,
+    /// Of the secret in this run.
+    pub public: PublicKeyPackage,
+}
+
+/// The runs that a secret has been in, the one that it is in now first.
+pub struct Origin {
+    pub hops: Vec<Hop>,
+}
+
+impl Origin {
+    /// The run that an event names, if the secret was in it.
+    fn at(&self, cohort: u64, run: u64, item: u16) -> Option<&Hop> {
+        self.hops.iter().find(|hop| (hop.place.cohort, hop.place.run, hop.place.item) == (cohort, run, item))
+    }
 }
 
 struct Auditor<'a> {
@@ -146,21 +167,17 @@ impl Auditor<'_> {
         }
     }
 
-    fn assignment(&self) -> Checked {
-        let (State::Assigned { cohort, .. } | State::Active { cohort, .. } | State::Over { cohort, .. }) =
-            self.secret.state
-        else {
-            return missing("the secret waits for a cohort");
-        };
-        let Some(drawn) = self.secret.drawn else { return wrong("LEZ does not say what the assignment went by") };
+    /// Whether `cohort` comes first, of those still open with room, in the draw for `id` that `drawn` names. Returns the
+    /// cohorts passed over.
+    fn drawn(&self, id: &[u8; 32], drawn: &Drawn, cohort: u64) -> Checked<Value> {
         let beacon = self.beacon(drawn.beacon, drawn.since)?;
         let Snapshot { capacities, .. } = self.reader.get(&drawn.capacities)?;
         if capacities.digest() != drawn.capacities {
-            return wrong("the list of cohorts is not the one that the assignment went by");
+            return wrong("the list of cohorts is not the one that the draw went by");
         }
         let listed = capacities.0.len();
         let value = self.reader.get(&drawn.beacon)?;
-        let order: Vec<_> = order(&self.id, &value, capacities).collect();
+        let order: Vec<_> = order(id, &value, capacities).collect();
         let Some(position) = order.iter().position(|other| *other == cohort) else {
             return wrong(format!("cohort {cohort} was not among those drawn"));
         };
@@ -172,6 +189,37 @@ impl Auditor<'_> {
             // LEZ passes over a cohort only if it has closed, or has no room left.
             "passedOver": order[..position],
         }))
+    }
+
+    /// The draw that gave the secret its first cohort, and the draw of each heir it went to since.
+    fn assignment(&self) -> Checked {
+        let (first, hops) = match self.secret.state {
+            State::Assigned { cohort, .. } => (cohort, Vec::new()),
+            State::Active { .. } | State::Over { .. } => {
+                // From the run that made it to the one that holds it.
+                let mut chain = self.chain()?;
+                chain.reverse();
+                let cohorts: Vec<u64> = chain.iter().map(|(place, ..)| place.cohort).collect();
+                (cohorts[0], cohorts)
+            }
+            _ => return missing("the secret waits for a cohort"),
+        };
+        let Some(drawn) = self.secret.drawn else { return wrong("LEZ does not say what the assignment went by") };
+        let mut checked = self.drawn(&self.id, &drawn, first)?;
+        let mut heirs = Vec::new();
+        for pair in hops.windows(2) {
+            let (from, to) = (pair[0], pair[1]);
+            if from == to {
+                continue;
+            }
+            let source: Cohort = self.reader.get(&from)?;
+            let Some(heir) = source.heirs.iter().rev().find(|heir| heir.cohort == to) else {
+                return wrong(format!("cohort {to} was never cohort {from}'s heir"));
+            };
+            heirs.push(self.drawn(&estate(from), &heir.drawn, to)?);
+        }
+        checked["heirs"] = json!(heirs);
+        Ok(checked)
     }
 
     fn cohort(&self) -> Checked {
@@ -192,15 +240,21 @@ impl Auditor<'_> {
             // The proofs are the dossier's, and LEZ had right ones.
             Err(error) => return missing(format!("the dossier's draw is not the cohort's: {error:?}")),
         };
-        if !drawn.iter().eq(cohort.seats.iter().map(|warden| &warden.account)) {
+        // Each seat's first warden. LEZ drew the others from the pool as it was then, which it does not keep.
+        let first: std::result::Result<Vec<_>, _> =
+            (1..=cohort.seats.len() as Seat).map(|seat| cohort.first(seat)).collect();
+        let first = first.map_err(|error| Stop::Wrong(format!("{error:?}")))?;
+        if !drawn.iter().eq(first.iter().map(|warden| &warden.account)) {
             return wrong("the cohort has other wardens than those drawn");
         }
+        let replaced: BTreeSet<_> = cohort.former.iter().map(|former| former.seat).collect();
         Ok(json!({
             "cohort": number,
             "beacon": cohort.beacon,
             "beaconValue": hex::encode(beacon),
             "poolStake": cohort.pool.stake.to_string(),
             "wardens": drawn.iter().map(hex::encode).collect::<Vec<_>>(),
+            "replacedSeats": replaced,
         }))
     }
 
@@ -216,46 +270,84 @@ impl Auditor<'_> {
         Ok((run, anchor))
     }
 
-    fn origin(&self) -> Checked<Origin> {
-        let place = self.place()?;
-        let (run, anchor) = self.anchor(&place)?;
-        let Some(dossier) = self.dossier else { return missing("there is no dossier to check it with") };
-        let cohort: Cohort = self.reader.get(&place.cohort)?;
-        let (scope, round) = round(&self.head.config, place.cohort, place.run, &cohort, &run.secrets)?;
-        // A dossier that is not the anchored transcript says nothing about the secret.
-        let other = |reason: String| Stop::Missing(format!("the dossier is not the anchored transcript: {reason}"));
-        let dealers: BTreeSet<_> = dossier.deals.iter().map(|signed| signed.deal.dealer).collect();
-        if dealers.len() != dossier.deals.len() {
-            return Err(other("a seat has several deals in it".into()));
+    /// Where the secret has been, from where it is now back to the run that made it, as LEZ has it. Each run that moved
+    /// it names the place it was in before, with the same key.
+    fn chain(&self) -> Checked<Vec<(Place, Run, Anchor)>> {
+        let mut place = self.place()?;
+        let mut chain = Vec::new();
+        loop {
+            let (run, anchor) = self.anchor(&place)?;
+            let before = run.source.as_ref().map(|source| {
+                let (run, item, key) = source.places.get(usize::from(place.item)).copied().unwrap_or_default();
+                Place { cohort: source.cohort, run, item, key }
+            });
+            chain.push((place, run, anchor));
+            let Some(before) = before else { return Ok(chain) };
+            if before.key != place.key {
+                return wrong(format!("run {} of cohort {} moved the secret to another key", place.run, place.cohort));
+            }
+            if chain.len() >= MAX_HOPS {
+                return missing(format!("the secret moved more than {MAX_HOPS} times"));
+            }
+            place = before;
         }
-        for signed in &dossier.deals {
-            let warden = cohort.warden(signed.deal.dealer).map_err(|error| other(format!("{error:?}")))?;
-            let key =
-                Point::from_bytes(warden.share_key).ok_or_else(|| Stop::Wrong("a share key is no point".into()))?;
-            if !signed.holds(&scope, &run.secrets, &key) {
-                return Err(other(format!("seat {} did not sign its deal", signed.deal.dealer)));
+    }
+
+    /// The transcript of each run in the chain, from the dossier, each checked for what anyone could have shown LEZ to
+    /// be wrong with it.
+    fn origin(&self) -> Checked<Origin> {
+        let chain = self.chain()?;
+        let Some(dossier) = self.dossier else { return missing("there is no dossier to check it with") };
+        let config = &self.head.config;
+        let mut hops = Vec::with_capacity(chain.len());
+        for (place, run, anchor) in &chain {
+            let what = format!("run {} of cohort {}", place.run, place.cohort);
+            let Some(rows) = dossier.runs.get(hops.len()) else {
+                return missing(format!("the dossier stops before {what}"));
+            };
+            // A dossier that is not the anchored transcript says nothing about the secret.
+            let transcript = Transcript::from_rows(config.params, run.secrets.len(), rows);
+            let Some(transcript) = transcript.filter(|transcript| transcript.anchor() == *anchor) else {
+                return missing(format!("the dossier does not have the anchored transcript of {what}"));
+            };
+            let public = transcript.publics(usize::from(place.item));
+            let public = public.ok_or_else(|| Stop::Wrong(format!("{what} has no public shares of the secret")))?;
+            hops.push(Hop { place: *place, anchor: anchor.clone(), transcript, public });
+        }
+        // From the first run on: a move is checked against the run before it.
+        for position in (0..hops.len()).rev() {
+            let (hop, run) = (&hops[position], &chain[position].1);
+            let what = format!("run {} of cohort {}", hop.place.run, hop.place.cohort);
+            let holder: Cohort = self.reader.get(&hop.place.cohort)?;
+            let other = run.source.as_ref().map(|source| source.cohort).filter(|cohort| *cohort != hop.place.cohort);
+            let source: Option<Cohort> = other.map(|cohort| self.reader.get(&cohort)).transpose()?;
+            let keys = anchor::share_keys(hop.place.run, &holder, source.as_ref());
+            let keys = keys.map_err(|error| Stop::Wrong(format!("{what}: {error:?}")))?;
+            let scope = anchor::scope(config, hop.place.cohort, hop.place.run, run.source.as_ref());
+            let before: BTreeMap<_, _> =
+                hops.get(position + 1).map(|before| (before.place.run, &before.transcript)).into_iter().collect();
+            let past = run.source.as_ref().map(|source| Past { source, transcripts: &before });
+            let only = Some(hop.place.item);
+            match find_fault(&scope, &run.secrets, &keys, &hop.anchor, &hop.transcript, past.as_ref(), only) {
+                Ok(None) => {}
+                Ok(Some(challenge)) => {
+                    return wrong(format!("{what} has a fault that nobody showed: {}", kind(&challenge)))
+                }
+                Err(error) => return missing(format!("{what} cannot be checked: {error:?}")),
             }
         }
-        let deals: Vec<_> = dossier.deals.iter().map(|signed| signed.deal.clone()).collect();
-        let qualified = dkg::qualify(&round, &deals, &[]).map_err(|error| other(format!("{error:?}")))?;
-        if qualified.dealers() != anchor.dealers {
-            return Err(other("it has other dealers".into()));
-        }
-        let transcript = Transcript::new(self.head.config.params, run.secrets.len(), &qualified, &dossier.deals);
-        let transcript = transcript.filter(|transcript| transcript.anchor() == anchor);
-        let transcript = transcript.ok_or_else(|| other("its digest differs".into()))?;
-        let publics = dkg::public_packages(&round, &qualified).map_err(|error| other(format!("{error:?}")))?;
-        Ok(Origin { transcript, publics })
+        Ok(Origin { hops })
     }
 
     fn key(&self, origin: &Checked<Origin>) -> Checked {
         let place = self.place()?;
-        let (_, anchor) = self.anchor(&place)?;
-        known(origin)?;
+        self.anchor(&place)?;
+        let first = known(origin)?.hops.last().ok_or_else(|| Stop::Missing("the secret was in no run".into()))?;
         Ok(json!({
-            "run": place.run,
-            "dealers": anchor.dealers,
-            "transcript": hex::encode(anchor.transcript),
+            "cohort": first.place.cohort,
+            "run": first.place.run,
+            "dealers": first.anchor.dealers,
+            "transcript": hex::encode(first.anchor.transcript),
             "key": hex::encode(place.key),
         }))
     }
@@ -269,7 +361,8 @@ impl Auditor<'_> {
         if proposal.anchor != anchor || accepted.len() < self.head.config.quorum.into() {
             return wrong("too few wardens accepted the transcript");
         }
-        let public = &known(origin)?.publics[usize::from(place.item)];
+        let now = known(origin)?.hops.first().ok_or_else(|| Stop::Missing("the secret was in no run".into()))?;
+        let public = &now.public;
         let seats: Vec<_> = self.head.config.params.seats().collect();
         let t = self.head.config.params.t();
         // With the first `t`, each other one takes a turn: so all are on the one polynomial.
@@ -289,10 +382,17 @@ impl Auditor<'_> {
         Ok(json!({ "challengeTime": self.head.config.challenge_time, "upheldChallenges": 0 }))
     }
 
+    /// LEZ took no move that did not keep the key. Whether each dealt what it had is in the checks with the dossier.
     fn unchanged(&self) -> Checked {
-        let (_, anchor) = self.anchor(&self.place()?)?;
-        // Cohorts cannot pass on or renew shares yet, so these are the ones that the run made.
-        Ok(json!({ "shares": hex::encode(anchor.shares), "changes": 0 }))
+        let chain = self.chain()?;
+        let runs: Vec<_> = chain
+            .iter()
+            .map(|(place, run, anchor)| {
+                let dealers = run.source.as_ref().map(|source| (source.cohort, source.dealers.clone()));
+                json!({ "cohort": place.cohort, "run": place.run, "shares": hex::encode(anchor.shares), "dealtBy": dealers })
+            })
+            .collect();
+        Ok(json!({ "key": hex::encode(chain[0].0.key), "changes": chain.len() - 1, "runs": runs }))
     }
 
     fn held(&self) -> Checked {
@@ -347,8 +447,8 @@ impl Auditor<'_> {
             return wrong("the extension is not the one that the policy names");
         }
         let events = self.events()?;
-        let place = match place(&self.secret) {
-            Some(place) => place,
+        let places: Vec<Place> = match place(&self.secret) {
+            Some(_) => self.chain()?.into_iter().map(|(place, ..)| place).collect(),
             None if events.is_empty() => return Ok(json!({ "events": [] })),
             None => return wrong("there are events of a secret that was never made"),
         };
@@ -360,7 +460,8 @@ impl Auditor<'_> {
             let Some(allowed) = allowed.filter(|allowed| allowed.action == event.action) else {
                 return wrong(format!("the policy does not allow event {number}"));
             };
-            if (event.cohort, event.run, event.item) != (place.cohort, place.run, place.item) {
+            let named = |place: &Place| (place.cohort, place.run, place.item) == (event.cohort, event.run, event.item);
+            if !places.iter().any(named) {
                 return wrong(format!("event {number} names shares that are not the secret's"));
             }
             if event.action == Action::Release && event.point != self.secret.recipient {
@@ -419,8 +520,10 @@ impl Auditor<'_> {
                     let Some(base) = Point::from_vetted(event.point) else {
                         return wrong(format!("event {number} names no point"));
                     };
-                    let public = &origin.publics[usize::from(event.item)];
-                    let derivation = Derivation::new(scope, self.id, public, base);
+                    let Some(hop) = origin.at(event.cohort, event.run, event.item) else {
+                        return wrong(format!("event {number} names shares that are not the secret's"));
+                    };
+                    let derivation = Derivation::new(scope, self.id, &hop.public, base);
                     derivation.is_ok_and(|derivation| derivation.check(part).is_ok())
                 }
                 Err(_) => true,
@@ -439,7 +542,11 @@ impl Auditor<'_> {
         let Some(recipient) = recipient.filter(|key| *key.public().as_bytes() == event.point) else {
             return missing("only the recipient can tell");
         };
-        let opened = self.open(number, &event, known(origin)?, recipient)?;
+        let origin = known(origin)?;
+        if origin.at(event.cohort, event.run, event.item).is_none() {
+            return wrong(format!("event {number} names shares that are not the secret's"));
+        }
+        let opened = self.open(number, &event, origin, recipient)?;
         if opened.secret.is_some() {
             return Ok(json!({ "event": number }));
         }
@@ -456,9 +563,10 @@ impl Auditor<'_> {
     }
 
     fn open(&self, number: u64, event: &Event, origin: &Origin, key: &EncryptionSecret) -> Result<Opened> {
-        let public = &origin.publics[usize::from(event.item)];
+        let hop =
+            origin.at(event.cohort, event.run, event.item).ok_or("the event names shares that are not the secret's")?;
         let scope = scope(&self.head.config, number, event);
-        let release = Release::new(scope, self.id, public, key.public()).map_err(failed)?;
+        let release = Release::new(scope, self.id, &hop.public, key.public()).map_err(failed)?;
         release.open_bundle(&self.shares_given(number)?, key, &mut ChaCha20Rng::from_entropy()).map_err(failed)
     }
 
@@ -481,6 +589,23 @@ fn known(origin: &Checked<Origin>) -> Checked<&Origin> {
         Err(Stop::Wrong(reason)) => wrong(reason.clone()),
         Err(Stop::Missing(reason)) => missing(reason.clone()),
         Err(Stop::Unread(reason)) => Err(Stop::Unread(reason.clone())),
+    }
+}
+
+/// What a challenge shows, in a word.
+fn kind(challenge: &anchor::Challenge) -> &'static str {
+    use anchor::Challenge::*;
+    match challenge {
+        Malformed { .. } => "a malformed leaf",
+        Point { .. } => "a point of the wrong group",
+        Ephemeral { .. } => "an ephemeral key without proof",
+        Signature { .. } => "an unsigned deal",
+        Constant { .. } => "a constant term without proof",
+        Moved { .. } => "a dealer that dealt something else than its share",
+        Sum { .. } => "a wrong sum of commitments",
+        Key { .. } => "a wrong key",
+        PublicShare { .. } => "a wrong public share",
+        Share { .. } => "a wrong encrypted share",
     }
 }
 
@@ -603,8 +728,10 @@ pub fn open_release(
     }
     let origin = auditor.origin().map_err(told)?;
     let opened = auditor.open(number, &event, &origin, key)?;
+    let hop =
+        origin.at(event.cohort, event.run, event.item).ok_or("the event names shares that are not the secret's")?;
     let complaint = |(seat, opening)| {
-        let share = origin.transcript.piece(Leaf::Share(event.item, seat)).ok_or("the transcript has no such share")?;
+        let share = hop.transcript.piece(Leaf::Share(event.item, seat)).ok_or("the transcript has no such share")?;
         Ok((seat, Instruction::Complain { event: number, seat, share, opening }))
     };
     Ok(Found {
@@ -628,19 +755,27 @@ impl Node {
     }
 
     /// What this warden keeps about a secret of one of its cohorts, for whoever wants to audit it.
+    /// It goes back as far as this warden has the runs' rows.
     pub fn dossier(&self, ledger: &dyn Ledger, id: &SecretId) -> Result<Dossier> {
         let reader = Reader(ledger);
-        let place = place(&reader.get(id)?).ok_or("no cohort has made the secret yet")?;
-        let Stage::Active { anchor } = reader.get::<Run>(&(place.cohort, place.run))?.stage else {
-            return Err("the run that made the secret is not complete".into());
-        };
-        let deals = self.vault.load(&batch_file(place.cohort, place.run, &anchor::digest(&anchor)))?;
-        let deals = deals.ok_or("this warden has no transcript of the secret")?;
+        let mut place = place(&reader.get(id)?).ok_or("no cohort has made the secret yet")?;
         let draw = self.vault.load(&draw_file(place.cohort))?;
-        Ok(Dossier {
-            draw: draw.map(|draw| borsh::from_slice(&draw)).transpose().map_err(failed)?,
-            deals: borsh::from_slice(&deals).map_err(failed)?,
-        })
+        let mut runs = Vec::new();
+        while runs.len() < MAX_HOPS {
+            let record: Run = reader.get(&(place.cohort, place.run))?;
+            if !matches!(record.stage, Stage::Active { .. }) {
+                return Err("the run that made the secret is not complete".into());
+            }
+            let Some(rows) = self.rows(&reader, place.cohort, place.run)? else { break };
+            runs.push(rows);
+            let Some(source) = &record.source else { break };
+            let Some((run, item, key)) = source.places.get(usize::from(place.item)).copied() else { break };
+            place = Place { cohort: source.cohort, run, item, key };
+        }
+        if runs.is_empty() {
+            return Err("this warden has no transcript of the secret".into());
+        }
+        Ok(Dossier { draw: draw.map(|draw| borsh::from_slice(&draw)).transpose().map_err(failed)?, runs })
     }
 
     /// Audits a secret, as its recipient if it is this node.

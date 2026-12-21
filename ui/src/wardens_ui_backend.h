@@ -17,6 +17,7 @@ public:
     void registerWarden(QString bond) override;
     void addBond(QString amount) override;
     void unbond(QString amount) override;
+    void leaveCohort(QString cohort) override;
     void collectBond() override;
     void openSecret(QString id) override;
     void raiseEvent(QString secret, int event, QString point) override;

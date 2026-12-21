@@ -8,17 +8,18 @@ audit each step.
 Secrets are Ed25519 scalars. What an application does with one is its own business: wardens watch nothing but LEZ, and
 anything specific to an application is an extension.
 
-**Status: early development. A cohort can form, generate secrets, and release them. A warden that is lost cannot be
-replaced yet. No one has audited the code; do not use it for anything of value.**
+**Status: early development. A cohort can form, generate secrets and release them; a warden can leave or be lost and
+another takes its seat, and a cohort that closes hands its secrets over to another. No one has audited the code; do not
+use it for anything of value.**
 
 | Part | Where | State |
 | --- | --- | --- |
 | Threshold engine | [`module/rust-lib/threshold`](module/rust-lib/threshold) | DKG, release, derivation, handover, repair, refresh, reshare |
-| Program rules | [`module/rust-lib/core`](module/rust-lib/core) | Joining, the stake pool, the beacon, cohort draws, extensions, secret requests and their assignment, DKG anchors and fraud proofs, penalties, summonses, releases and derivations. To do: replacing a warden |
+| Program rules | [`module/rust-lib/core`](module/rust-lib/core) | Joining, the stake pool, the beacon, cohort draws, extensions, secret requests and their assignment, DKG anchors and fraud proofs, penalties, summonses, releases and derivations, leaving and replacing wardens, moving secrets within a cohort or to an heir, leaked shares, freeing bonds |
 | `wardens` LEZ program | [`program/`](program) | Runs the rules above on a local LEZ v0.4.1 sequencer |
-| A warden's node | [`module/rust-lib/node`](module/rust-lib/node) | Forms cohorts, generates secrets over Logos Chat, checks in, summons wardens that are silent, recovers lost shares, serves the events of a policy, and audits secrets. To do: replacing a warden |
+| A warden's node | [`module/rust-lib/node`](module/rust-lib/node) | Forms cohorts, generates secrets over Logos Chat, checks in, summons wardens that are silent, recovers lost shares, serves the events of a policy, fills seats, repairs and merges batches, hands secrets over, and audits secrets along their moves |
 | `wardens_module`, the Logos Core module | [`module/`](module) | Runs the node on `lez_core` and `chat_module`. 16 wardens served 64 secrets end to end on one machine ([how](module/README.md#a-cohort-on-one-machine)) |
-| `wardens_ui`, the Basecamp app | [`ui/`](ui) | Bonds, cohorts, secrets and their audits, and releases |
+| `wardens_ui`, the Basecamp app | [`ui/`](ui) | Bonds, cohorts and leaving them, secrets and their audits, and releases |
 
 ## Threshold engine
 

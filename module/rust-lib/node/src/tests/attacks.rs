@@ -33,7 +33,7 @@ impl World {
         let run = cohort.runs.checked_sub(1).filter(|_| cohort.busy)?;
         let (head, record): (Head, Run) = (self.get(&()), self.get(&(0, run)));
         let keys = cohort.seats.iter().map(|warden| Point::from_bytes(warden.share_key).unwrap()).collect();
-        let scope = wardens_core::anchor::scope(&head.config, 0, run);
+        let scope = wardens_core::anchor::scope(&head.config, 0, run, None);
         let recipients = wardens_threshold::Recipients::new(head.config.params, keys).unwrap();
         let round = wardens_threshold::Round::new(scope, record.secrets.clone(), recipients).unwrap();
         Some((run, record, scope, round))

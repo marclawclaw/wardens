@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::prelude::v1::*;
 use std::vec;
@@ -81,7 +82,7 @@ impl World {
     fn round(&self, run: u64) -> Round {
         let keys = self.keys.iter().map(EncryptionSecret::public).collect();
         let recipients = Recipients::new(self.config.params, keys).unwrap();
-        Round::new(scope(&self.config, 0, run), self.secrets.clone(), recipients).unwrap()
+        Round::new(scope(&self.config, 0, run, None), self.secrets.clone(), recipients).unwrap()
     }
 
     /// A DKG by seats 1 to 4, with something done to the deals before their dealers sign them.
@@ -99,7 +100,7 @@ impl World {
 
     /// The deal signed by its dealer, which the others check when they get it.
     fn sign(&mut self, run: u64, deal: wardens_threshold::Deal) -> SignedDeal {
-        let (scope, dealer) = (scope(&self.config, 0, run), usize::from(deal.dealer) - 1);
+        let (scope, dealer) = (scope(&self.config, 0, run, None), usize::from(deal.dealer) - 1);
         let signed = SignedDeal::new(&scope, &self.secrets, deal, &self.keys[dealer], &mut self.rng).unwrap();
         assert!(signed.holds(&scope, &self.secrets, &self.keys[dealer].public()));
         signed
@@ -115,8 +116,17 @@ impl World {
     }
 
     fn find_fault(&self, run: u64, transcript: &Transcript) -> Option<Challenge> {
-        let scope = scope(&self.config, 0, run);
-        find_fault(&scope, &self.secrets, &self.share_keys(), &transcript.anchor(), transcript).unwrap()
+        let scope = scope(&self.config, 0, run, None);
+        find_fault(
+            &scope,
+            &self.secrets,
+            &(self.share_keys(), self.share_keys()),
+            &transcript.anchor(),
+            transcript,
+            None,
+            None,
+        )
+        .unwrap()
     }
 }
 
@@ -234,7 +244,7 @@ fn a_signature_is_for_one_deal() {
     let mut world = World::new(13);
     let (_, mut signed) = world.qualified(0, |_| ());
     let (good, other) = (signed.remove(0), signed.remove(0));
-    let (scope, secrets) = (scope(&world.config, 0, 0), world.secrets.clone());
+    let (scope, secrets) = (scope(&world.config, 0, 0, None), world.secrets.clone());
     let holds = |deal: &SignedDeal| deal.holds(&scope, &secrets, &world.keys[0].public());
     assert!(holds(&good));
     assert!(!good.holds(&scope, &secrets, &world.keys[1].public()));
@@ -264,23 +274,32 @@ fn a_signature_is_for_one_deal() {
 #[test]
 fn a_dealer_answers_only_for_what_it_signed() {
     let mut world = World::new(12);
+    let given = Cell::default();
     let (run, transcript) = world.anchored(|world, run| {
         // Seat 5 alters what dealer 2 sent it.
         let (_, mut signed) = world.qualified(run, |_| ());
         signed[1].deal.secrets[1].shares[4].0 += Scalar::ONE;
-        assert!(!signed[1].holds(&scope(&world.config, 0, run), &world.secrets, &world.keys[1].public()));
+        given.set(signed[1].deal.secrets[1].shares.clone());
+        assert!(!signed[1].holds(&scope(&world.config, 0, run, None), &world.secrets, &world.keys[1].public()));
         let round = world.round(run);
         let deals: Vec<_> = signed.iter().map(|signed| signed.deal.clone()).collect();
         let qualified = dkg::qualify(&round, &deals, &[]).unwrap();
         Transcript::new(world.config.params, 2, &qualified, &signed).unwrap()
     });
+    let given = given.into_inner();
     let round = world.round(run);
     let piece = |leaf| transcript.piece(leaf).unwrap();
     let (header, dealt) = (piece(Leaf::Header(1)), piece(Leaf::Dealt(1, 1)));
     let key = Point::from_bytes(Header::try_from_slice(&header.contents).unwrap().key).unwrap();
     let opening = evidence::open(&round, 2, key, 5, &world.keys[4], &mut world.rng).unwrap();
-    let share = Challenge::Share { secret: 1, dealer: 1, seat: 5, header, dealt, opening };
-    assert_eq!(world.challenge(run, &share), Err(Error::Unfounded));
+    // With the altered shares, and with what the dealer signed.
+    for delta in [Scalar::ZERO, -Scalar::ONE] {
+        let mut shares = given.clone();
+        shares[4].0 += delta;
+        let (header, dealt) = (header.clone(), dealt.clone());
+        let share = Challenge::Share { secret: 1, dealer: 1, seat: 5, header, dealt, shares, opening };
+        assert_eq!(world.challenge(run, &share), Err(Error::Unfounded));
+    }
     let fault = world.find_fault(run, &transcript).unwrap();
     assert!(matches!(fault, Challenge::Signature { secret: 1, dealer: 1, .. }), "{fault:?}");
     assert_eq!(world.challenge(run, &fault), Ok(vec![1, 2, 3, 4]));
@@ -388,8 +407,7 @@ fn any_altered_transcript_is_challenged() {
     };
     check("a commitment too many", reshape(&|dealt| dealt.commitments.push(other)));
     check("a commitment too few", reshape(&|dealt| dealt.commitments.truncate(usize::from(T) - 1)));
-    check("a share too many", reshape(&|dealt| dealt.shares.push(dealt.shares[0])));
-    check("a share too few", reshape(&|dealt| dealt.shares.truncate(usize::from(N) - 1)));
+    check("other shares", reshape(&|dealt| dealt.sealed[0] ^= 1));
     for count in [T - 1, T + 1] {
         let mut altered = honest.clone();
         let mut sums: Vec<Bytes32> = Vec::try_from_slice(&altered.pieces[12]).unwrap();
@@ -409,9 +427,9 @@ fn any_altered_transcript_is_challenged() {
     let mut unproven = honest.clone();
     let (header, mut dealt) =
         (Header::try_from_slice(&honest.pieces[0]).unwrap(), Dealt::try_from_slice(&honest.pieces[4]).unwrap());
-    dealt.proof = header.proof;
+    dealt.proof = Some(header.proof);
     let world = World::new(5);
-    let message = signed(&scope(&world.config, 0, 0), 1, &world.secrets[0], &header.key, &dealt);
+    let message = signed(&scope(&world.config, 0, 0, None), 1, &world.secrets[0], &header.key, &dealt);
     dealt.signature = wardens_threshold::share_key::sign(&message, &share_key(1), &mut ChaCha20Rng::seed_from_u64(1));
     unproven.pieces[4] = borsh::to_vec(&dealt).unwrap();
     check("a constant term not proven", unproven);
@@ -425,7 +443,13 @@ fn any_altered_transcript_is_challenged() {
 #[test]
 fn a_sound_transcript_withstands_every_challenge() {
     let mut world = World::new(6);
-    let (run, transcript) = world.anchored(World::honest);
+    let dealt_shares = Cell::default();
+    let (run, transcript) = world.anchored(|world, run| {
+        let (qualified, signed) = world.qualified(run, |_| ());
+        dealt_shares.set(signed.iter().map(|signed| signed.deal.secrets.clone()).collect::<Vec<_>>());
+        Transcript::new(world.config.params, 2, &qualified, &signed).unwrap()
+    });
+    let dealt_shares = dealt_shares.into_inner();
     let layout = transcript.layout();
     let piece = |leaf| transcript.piece(leaf).unwrap();
     let mut challenges = vec![];
@@ -453,7 +477,8 @@ fn a_sound_transcript_withstands_every_challenge() {
                 let (own, rng) = (seat.clamp(1, N), &mut world.rng);
                 let opening = evidence::open(&round, made.dealer, ephemeral, own, key, rng).unwrap();
                 let (header, dealt) = (header.clone(), dealt.clone());
-                challenges.push(Challenge::Share { secret, dealer, seat, header, dealt, opening });
+                let shares = dealt_shares[usize::from(dealer.min(3))][usize::from(secret.min(1))].shares.clone();
+                challenges.push(Challenge::Share { secret, dealer, seat, header, dealt, shares, opening });
             }
         }
     }
@@ -499,6 +524,7 @@ fn a_wrong_share_is_the_dealers_fault_alone() {
         seat,
         header: piece(Leaf::Header(1)),
         dealt: piece(Leaf::Dealt(1, 1)),
+        shares: signed[1].deal.secrets[1].shares.clone(),
         opening: complaint.opening,
     };
     assert_eq!(world.challenge(run, &challenge(4)), Err(Error::Unfounded));
@@ -509,6 +535,31 @@ fn a_wrong_share_is_the_dealers_fault_alone() {
         let expected = if seat == 2 { (0, Standing::Excluded) } else { (SEAT_BOND, Standing::Seated) };
         assert_eq!((warden.bond, warden.standing), expected);
     }
+}
+
+/// A deal has a share for every seat. Who accepts one that does not answers for it.
+#[test]
+fn a_deal_with_a_share_missing_costs_those_who_accept_it() {
+    let mut world = World::new(14);
+    let secrets = world.secrets.clone();
+    let run = world.start(1, START, &secrets).unwrap();
+    let (qualified, mut signed) = world.qualified(run, |_| ());
+    let mut deal = signed[1].deal.clone();
+    deal.secrets[1].shares.truncate(4);
+    let short = world.sign(run, deal);
+    let mut transcript = Transcript::new(world.config.params, 2, &qualified, &signed).unwrap();
+    let mut dealt = Dealt::try_from_slice(&transcript.pieces[4 + 4 + 1]).unwrap();
+    (dealt.sealed, dealt.signature) = (sealed(&short.deal.secrets[1].shares), short.signatures[1]);
+    transcript.pieces[4 + 4 + 1] = borsh::to_vec(&dealt).unwrap();
+    signed[1] = short;
+    (1..=QUORUM).for_each(|seat| world.accept(seat, run, &transcript.anchor()).unwrap());
+    let key = signed[1].deal.ephemeral.key;
+    let opening = evidence::open(&world.round(run), 2, key, 5, &world.keys[4], &mut world.rng).unwrap();
+    let piece = |leaf| transcript.piece(leaf).unwrap();
+    let (header, dealt) = (piece(Leaf::Header(1)), piece(Leaf::Dealt(1, 1)));
+    let shares = signed[1].deal.secrets[1].shares.clone();
+    let fault = Challenge::Share { secret: 1, dealer: 1, seat: 5, header, dealt, shares, opening };
+    assert_eq!(world.challenge(run, &fault), Ok(vec![1, 2, 3, 4]));
 }
 
 /// Wardens at fault lose all that does not cover the cohort's active secrets, and more than whoever shows it gets.

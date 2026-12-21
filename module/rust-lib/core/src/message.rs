@@ -6,6 +6,7 @@ use wardens_threshold::{Opening, Schnorr, Seat, SecretId};
 
 use crate::anchor::{self, Challenge};
 use crate::hash::hash;
+use crate::lifecycle::{self, Leaked};
 use crate::pool::Proof;
 use crate::program::{self, Caller, Config, Error, Extension, Head, Request};
 use crate::release::{self, Given};
@@ -155,6 +156,41 @@ pub enum Instruction {
         seat: Seat,
         proof: Proof,
     },
+    Leave {
+        cohort: u64,
+    },
+    StartReplacement {
+        cohort: u64,
+        seat: Seat,
+    },
+    Replace {
+        beacon: u64,
+        proofs: Vec<Proof>,
+        place: Proof,
+    },
+    StartMove {
+        cohort: u64,
+        source: u64,
+        secrets: Vec<SecretId>,
+        dealers: Vec<Seat>,
+    },
+    Succeed {
+        cohort: u64,
+    },
+    FindHeir {
+        cohort: u64,
+        beacon: u64,
+    },
+    TakeBond {
+        cohort: u64,
+        seat: Seat,
+        proof: Proof,
+    },
+    Leak {
+        leaked: Leaked,
+        share: Piece,
+        proof: Schnorr,
+    },
 }
 
 /// What an instruction gives back, for a client's dry run.
@@ -224,6 +260,24 @@ pub fn execute(store: &mut Store, caller: Caller, now: u64, instruction: &Instru
         }
         Instruction::Complete { event, seats } => release::complete(store, now, *event, seats).map(done),
         Instruction::Miss { event, seat, proof } => release::miss(store, caller, now, *event, *seat, proof).map(done),
+        Instruction::Leave { cohort } => lifecycle::leave(store, caller, *cohort).map(done),
+        Instruction::StartReplacement { cohort, seat } => {
+            formation::start_replacement(store, now, *cohort, *seat).map(done)
+        }
+        Instruction::Replace { beacon, proofs, place } => {
+            formation::replace(store, now, *beacon, proofs, place).map(Outcome::Id)
+        }
+        Instruction::StartMove { cohort, source, secrets, dealers } => {
+            anchor::start_move(store, caller, now, *cohort, *source, secrets, dealers).map(Outcome::Number)
+        }
+        Instruction::Succeed { cohort } => lifecycle::succeed(store, now, *cohort).map(done),
+        Instruction::FindHeir { cohort, beacon } => {
+            lifecycle::find_heir(store, now, *cohort, *beacon).map(Outcome::Assigned)
+        }
+        Instruction::TakeBond { cohort, seat, proof } => {
+            lifecycle::take_bond(store, caller, now, *cohort, *seat, proof).map(done)
+        }
+        Instruction::Leak { leaked, share, proof } => lifecycle::leak(store, caller, leaked, share, proof).map(done),
     }
 }
 

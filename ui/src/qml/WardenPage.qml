@@ -156,7 +156,16 @@ Page {
                         : modelData.run ? qsTr("Making %1 secrets: %2 deals, %3 checked").arg(modelData.run.secrets)
                                               .arg(modelData.run.deals).arg(modelData.run.verdicts)
                         : qsTr("%1 wardens in its group, %2 heard lately").arg(modelData.in_group).arg(modelData.heard_in_group)
-                value: qsTr("%1 held").arg(modelData.active)
+                value: !modelData.seated ? qsTr("left, %1 held").arg(modelData.active)
+                     : modelData.leaving ? qsTr("leaving, %1 held").arg(modelData.active)
+                     : qsTr("%1 held").arg(modelData.active)
+                // Another warden is drawn for the seat. Until then this one keeps its duties.
+                accessory: LogosButton {
+                    objectName: "leave-" + modelData.cohort
+                    visible: modelData.seated && !modelData.leaving && modelData.phase === "open"
+                    text: qsTr("Leave")
+                    onClicked: page.app.backend.leaveCohort(String(modelData.cohort))
+                }
             }
         }
     }

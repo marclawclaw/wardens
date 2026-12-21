@@ -32,6 +32,7 @@ Item {
         function addBond(amount) { say("addBond", amount) }
         function unbond(amount) { say("unbond", amount) }
         function collectBond() { say("collectBond") }
+        function leaveCohort(cohort) { say("leaveCohort", cohort) }
         function openSecret(id) { say("openSecret", id); secretId = id }
         function raiseEvent(secret, event, point) { say("raiseEvent", secret, event, point) }
         function openRelease(secret, dossier, out) { say("openRelease", secret, dossier, out) }
@@ -68,7 +69,7 @@ Item {
             backend.programJson = JSON.stringify({ n: 16, t: 11, seatBond: "1000000", leastBond: "1100000" })
             backend.statusJson = JSON.stringify({ error: null, events: [{ at: 1, what: "say ready for cohort 4" }],
                 node: { recipient_key: "33".repeat(32), share_key: "44".repeat(32), chat: "55".repeat(32),
-                        cohorts: [{ cohort: 4, seat: 3, phase: "open", in_group: 16, heard_in_group: 15, active: 27,
+                        cohorts: [{ cohort: 4, seat: 3, phase: "open", seated: true, leaving: false, in_group: 16, heard_in_group: 15, active: 27,
                                     waiting: 37, run: null }] } })
         }
 
@@ -133,6 +134,23 @@ Item {
             verify(!item("unbond").visible)
             item("collect").clicked()
             compare(last(), ["collectBond"])
+        }
+
+        function test_a_warden_leaves_a_cohort() {
+            setUp()
+            verify(item("leave-4").visible)
+            item("leave-4").clicked()
+            compare(last(), ["leaveCohort", "4"])
+            const cohort = { cohort: 4, seat: 3, phase: "open", seated: true, leaving: true, in_group: 16,
+                             heard_in_group: 15, active: 27, waiting: 37, run: null }
+            const status = cohorts => JSON.stringify({ error: null, events: [], node: {
+                recipient_key: "33".repeat(32), share_key: "44".repeat(32), chat: "55".repeat(32), cohorts: cohorts } })
+            backend.statusJson = status([cohort])
+            verify(!item("leave-4").visible)
+            cohort.leaving = false
+            cohort.seated = false
+            backend.statusJson = status([cohort])
+            verify(!item("leave-4").visible)
         }
 
         function test_an_audit_shows_each_check() {

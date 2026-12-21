@@ -320,7 +320,7 @@ fn a_part_is_rounded_down_and_never_overflows() {
 }
 
 fn run_record(stage: Stage) -> Run {
-    Run { starter: 1, secrets: vec![], stage }
+    Run { starter: 1, secrets: vec![], stage, source: None }
 }
 
 impl Chain {

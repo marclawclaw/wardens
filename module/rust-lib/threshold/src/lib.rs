@@ -41,7 +41,7 @@ use core::fmt;
 
 pub use channel::{EncryptionSecret, Ephemeral, Opening, Operation, Scope};
 pub use dealing::{Complaint, Deal, DealtSecret, Qualified, Recipients, Round};
-pub use group::{interpolate_public, Params, Point, WireScalar, MAX_SEATS};
+pub use group::{interpolate_public, publics, Params, Point, WireScalar, MAX_SEATS};
 pub use proof::{Dleq, Schnorr};
 
 /// The FROST ciphersuite whose types the engine uses.

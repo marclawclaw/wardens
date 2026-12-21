@@ -1,12 +1,16 @@
-//! A DKG's transcript, laid out so that anything wrong in it can be shown on LEZ from a few pieces.
+//! The transcript of a run, laid out so that anything wrong in it can be shown on LEZ from a few pieces.
 //!
 //! The anchor holds the root of these leaves, for `q` dealers and `K` secrets:
 //!
 //! 1. `q` [`Header`]s, in the dealers' order;
-//! 2. `K·q` [`Dealt`]s, secret by secret: each dealer's commitments, proof, encrypted shares and signature;
+//! 2. `K·q` [`Dealt`]s, secret by secret: each dealer's commitments, proof, a digest of the encrypted
+//!    shares, and signature;
 //! 3. `K` sums: for each secret, the `t` sums over the dealers of their commitments.
 //!
 //! A second tree holds every seat's public share `Y_i` of every secret, by itself because a refresh replaces it.
+//!
+//! The encrypted shares are not part of it. A warden keeps the transcript for as long as anyone may ask about the secret,
+//! and after a refresh it must not have its old shares in any form that its key opens.
 //!
 //! The sums are redundant, and are what keeps evidence small. Checking a `Y_i` straight from the dealers' commitments
 //! takes all `q·t` of them, some 700 points for a large cohort, which no transaction can decode. With the sums, either
@@ -16,7 +20,8 @@ use alloc::vec::Vec;
 use borsh::{BorshDeserialize, BorshSerialize};
 use rand_core::{CryptoRng, RngCore};
 use wardens_threshold::{
-    evidence, share_key, Deal, EncryptionSecret, Params, Point, Qualified, Schnorr, Scope, Seat, SecretId, WireScalar,
+    evidence, publics, share_key, Deal, EncryptionSecret, Params, Point, PublicKeyPackage, Qualified, Schnorr, Scope,
+    Seat, SecretId, WireScalar,
 };
 
 use crate::hash::hash;
@@ -37,16 +42,23 @@ pub struct Header {
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Dealt {
     pub commitments: Vec<Bytes32>,
-    pub proof: Schnorr,
-    pub shares: Vec<WireScalar>,
+    /// In a DKG, that the dealer knows its constant term. In a reshare that term is not its choice.
+    pub proof: Option<Schnorr>,
+    /// The digest of the encrypted shares, from [`sealed`].
+    pub sealed: Bytes32,
     /// By the dealer's share key, of [`signed`]. Without it the wardens that accept a transcript could alter what a dealer
     /// encrypted, and have it blamed.
     pub signature: Schnorr,
 }
 
+/// The digest of the shares that a dealer encrypted for one secret, by seat.
+pub fn sealed(shares: &[WireScalar]) -> Bytes32 {
+    hash("sealed", &[&encode(&shares)])
+}
+
 /// What a dealer signs of a deal. `key` is its ephemeral key.
 pub fn signed(scope: &Scope, dealer: Seat, secret: &SecretId, key: &Bytes32, dealt: &Dealt) -> Bytes32 {
-    let dealt = (&dealt.commitments, &dealt.proof, &dealt.shares);
+    let dealt = (&dealt.commitments, &dealt.proof, &dealt.sealed);
     hash("dealt", &[&encode(scope), &dealer.to_le_bytes(), secret, key, &encode(&dealt)])
 }
 
@@ -57,15 +69,24 @@ pub struct SignedDeal {
     pub signatures: Vec<Schnorr>,
 }
 
-/// The deal's part about one secret, as the transcript has it. `None` if a DKG's dealer would not deal it.
+/// What a transcript has of one dealer: all of its signed deal but the encrypted shares. The whole transcript follows from
+/// its dealers' rows.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Row {
+    pub header: Header,
+    /// By the secret's position.
+    pub dealt: Vec<Dealt>,
+}
+
+/// The deal's part about one secret, as the transcript has it.
 fn dealt(deal: &Deal, secret: usize, signature: Schnorr) -> Option<Dealt> {
     let dealt = deal.secrets.get(secret)?;
     let commitments = dealt.commitments.iter().map(|point| *point.as_bytes()).collect();
-    Some(Dealt { commitments, proof: dealt.proof?, shares: dealt.shares.clone(), signature })
+    Some(Dealt { commitments, proof: dealt.proof, sealed: sealed(&dealt.shares), signature })
 }
 
 impl SignedDeal {
-    /// `key` is the dealer's share key. `None` if the deal is not a DKG's of these secrets.
+    /// `key` is the dealer's share key. `None` if the deal is not of these secrets.
     pub fn new<R: RngCore + CryptoRng>(
         scope: &Scope,
         secrets: &[SecretId],
@@ -81,6 +102,17 @@ impl SignedDeal {
         };
         let signatures = secrets.iter().enumerate().map(&mut sign).collect::<Option<_>>()?;
         Some(Self { deal, signatures })
+    }
+
+    /// `None` if it does not have a signature for each secret.
+    pub fn row(&self) -> Option<Row> {
+        let Deal { dealer, ephemeral, secrets } = &self.deal;
+        if self.signatures.len() != secrets.len() {
+            return None;
+        }
+        let header = Header { dealer: *dealer, key: *ephemeral.key.as_bytes(), proof: ephemeral.proof };
+        let dealt = self.signatures.iter().enumerate().map(|(item, signature)| dealt(&self.deal, item, *signature));
+        Some(Row { header, dealt: dealt.collect::<Option<_>>()? })
     }
 
     /// Whether the dealer, whose share key is `key`, signed all of it. A warden drops a deal that is not.
@@ -197,31 +229,51 @@ fn encode<T: BorshSerialize>(value: &T) -> Vec<u8> {
 
 impl Transcript {
     /// Of a run whose deals qualified, for `secrets` secrets. `signed` are the dealers' messages, in any order. `None` if
-    /// one of a qualified dealer is missing, or its deal is not a DKG's.
+    /// one of a qualified dealer is missing.
     pub fn new(params: Params, secrets: usize, qualified: &Qualified, signed: &[SignedDeal]) -> Option<Self> {
-        let deals = qualified.deals();
-        let signatures = deals
-            .iter()
-            .map(|deal| Some(&signed.iter().find(|signed| signed.deal == *deal)?.signatures))
-            .collect::<Option<Vec<_>>>()?;
-        let header = |deal: &Deal| {
-            let (key, proof) = (*deal.ephemeral.key.as_bytes(), deal.ephemeral.proof);
-            encode(&Header { dealer: deal.dealer, key, proof })
-        };
-        let mut pieces: Vec<_> = deals.iter().map(header).collect();
+        let mut rows = Vec::new();
+        let mut commitments = Vec::new();
+        for deal in qualified.deals() {
+            rows.push(signed.iter().find(|signed| signed.deal == *deal)?.row()?);
+            commitments.push(deal.secrets.iter().map(|dealt| dealt.commitments.clone()).collect());
+        }
+        Self::build(params, secrets, &rows, &commitments)
+    }
+
+    /// From its dealers' rows, in the dealers' order. `None` if they do not have as many parts as they should, or name
+    /// points that are none. Nothing else about them is checked: see [`crate::anchor::find_fault`].
+    pub fn from_rows(params: Params, secrets: usize, rows: &[Row]) -> Option<Self> {
+        let points = |dealt: &Dealt| dealt.commitments.iter().map(|bytes| Point::from_bytes(*bytes)).collect();
+        let row = |row: &Row| row.dealt.iter().map(points).collect::<Option<Vec<Vec<Point>>>>();
+        Self::build(params, secrets, rows, &rows.iter().map(row).collect::<Option<Vec<_>>>()?)
+    }
+
+    /// `commitments` are those of the rows: by row, secret and degree.
+    fn build(params: Params, secrets: usize, rows: &[Row], commitments: &[Vec<Vec<Point>>]) -> Option<Self> {
+        let shaped = |row: &Vec<Vec<Point>>| row.len() == secrets && row.iter().all(|dealt| dealt.len() == params.t());
+        if !commitments.iter().all(shaped) {
+            return None;
+        }
+        let mut pieces: Vec<_> = rows.iter().map(|row| encode(&row.header)).collect();
         let (mut sums, mut keys, mut shares) = (Vec::new(), Vec::new(), Vec::new());
         for secret in 0..secrets {
-            for (deal, signatures) in deals.iter().zip(&signatures) {
-                pieces.push(encode(&dealt(deal, secret, *signatures.get(secret)?)?));
-            }
-            let commitment = |k: usize| deals.iter().map(move |deal| &deal.secrets[secret].commitments[k]);
-            let sum: Vec<Point> = (0..params.t()).map(|k| evidence::sum(commitment(k))).collect();
+            pieces.extend(rows.iter().map(|row| encode(&row.dealt[secret])));
+            let sum = |k: usize| evidence::sum(commitments.iter().map(|row| &row[secret][k]));
+            let sum: Vec<Point> = (0..params.t()).map(sum).collect();
             keys.push(*sum[0].as_bytes());
             shares.extend(params.seats().map(|seat| evidence::evaluate_at(&sum, seat).as_bytes().to_vec()));
             sums.push(encode(&sum));
         }
         pieces.extend(sums);
-        Some(Self { params, dealers: qualified.dealers(), keys, pieces, shares })
+        Some(Self { params, dealers: rows.iter().map(|row| row.header.dealer).collect(), keys, pieces, shares })
+    }
+
+    /// Everyone's public shares of one of its secrets, as the engine takes them. `None` if there is none such.
+    pub fn publics(&self, secret: usize) -> Option<PublicKeyPackage> {
+        let n = self.params.n();
+        let shares = self.shares.get(secret * n..(secret + 1) * n)?.iter();
+        let shares = shares.map(|share| Point::from_bytes(share[..].try_into().ok()?)).collect::<Option<Vec<_>>>()?;
+        publics(&Point::from_bytes(*self.keys.get(secret)?)?, &shares, &self.params).ok()
     }
 
     pub fn anchor(&self) -> Anchor {

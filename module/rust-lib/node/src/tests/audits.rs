@@ -21,7 +21,7 @@ impl World {
     }
 
     /// Changes a record as no instruction would.
-    fn tamper<R: Record + borsh::BorshDeserialize>(&self, id: &R::Id, change: impl FnOnce(&mut R)) {
+    pub(super) fn tamper<R: Record + borsh::BorshDeserialize>(&self, id: &R::Id, change: impl FnOnce(&mut R)) {
         let mut record: R = self.get(id);
         change(&mut record);
         self.lez.0.borrow_mut().insert(key::<R>(id), borsh::to_vec(&record).unwrap());
@@ -182,13 +182,13 @@ fn a_dossier_proves_nothing_unless_lez_has_its_digest() {
         names(&audit, Finding::Unknown)
     };
     let mut dossier = good.clone();
-    dossier.deals.pop();
+    dossier.runs[0].pop();
     assert_eq!(found(&dossier), ["key", "shares", "opened"]);
     let mut dossier = good.clone();
-    dossier.deals[1].deal.secrets[0].shares[2] = WireScalar(Scalar::ONE);
+    dossier.runs[0][1].dealt[0].sealed[0] ^= 1;
     assert_eq!(found(&dossier), ["key", "shares", "opened"]);
     let mut dossier = good.clone();
-    dossier.deals.clear();
+    dossier.runs.clear();
     assert_eq!(found(&dossier), ["key", "shares", "opened"]);
     let mut dossier = good.clone();
     dossier.draw.as_mut().unwrap().swap(0, 1);

@@ -19,7 +19,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use wardens_threshold::Seat;
 
 use crate::bond::{self, PoolRoot, Registration};
-use crate::cohort::{Cohort, Phase, Standing, Warden};
+use crate::cohort::{Cohort, Former, Phase, Standing, Warden, MAX_FORMER};
 use crate::draw;
 use crate::hash::hash;
 use crate::pool::{Node, Pool, Proof};
@@ -34,6 +34,8 @@ pub enum Formation {
     Waiting {
         since: u64,
         pool: Node,
+        /// The seat of a cohort that the draw is to fill again. If there is none, it is for a new cohort.
+        seat: Option<(u64, Seat)>,
     },
     /// For this cohort's wardens to say that they are here.
     Gathering {
@@ -49,6 +51,7 @@ impl Record for Formation {
 /// A warden drawn says when it was here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Ready {
+    pub by: AccountId,
     pub at: u64,
     /// Its account's address in Logos Chat. Nothing on LEZ checks it.
     pub chat: [u8; 32],
@@ -80,11 +83,7 @@ pub(crate) fn check_unfrozen(store: &Store, config: &Config, now: u64) -> Result
 /// could finish, because the pool is too small or no beacon value came, can be started over.
 pub fn start_draw(store: &mut Store, now: u64) -> Result<(), Error> {
     let Head { config, short, .. } = store.get(&())?;
-    match store.get::<Formation>(&())? {
-        Formation::None => {}
-        Formation::Waiting { since, .. } if now >= since.saturating_add(config.draw_time) => {}
-        _ => return Err(Error::WrongState),
-    }
+    check_vacant(store, &config, now)?;
     let capacities: Capacities = store.get(&())?;
     if capacities.0.len() >= MAX_COHORTS {
         return Err(Error::Full);
@@ -93,7 +92,79 @@ pub fn start_draw(store: &mut Store, now: u64) -> Result<(), Error> {
         return Err(Error::WrongState);
     }
     let pool = store.get::<PoolRoot>(&())?.0;
-    store.put(&(), &Formation::Waiting { since: now, pool })
+    store.put(&(), &Formation::Waiting { since: now, pool, seat: None })
+}
+
+/// Whether a draw may be started: none is under way, or nobody finished it in time.
+fn check_vacant(store: &Store, config: &Config, now: u64) -> Result<(), Error> {
+    match store.get::<Formation>(&())? {
+        Formation::None => Ok(()),
+        Formation::Waiting { since, .. } if now >= since.saturating_add(config.draw_time) => Ok(()),
+        _ => Err(Error::WrongState),
+    }
+}
+
+/// Whether a draw may fill this seat again. Each time, all secrets must have been dealt anew since the last, so that no
+/// two who have left have shares of the same batch.
+fn check_replaceable(cohort: &Cohort, seat: Seat) -> Result<(), Error> {
+    let warden = cohort.warden(seat)?;
+    let vacant = warden.standing == Standing::Lost || warden.leaving && warden.standing == Standing::Seated;
+    let able = cohort.phase == Phase::Open && !cohort.busy && cohort.settled() && cohort.former.len() < MAX_FORMER;
+    if !vacant || !able {
+        return Err(Error::WrongState);
+    }
+    Ok(())
+}
+
+/// Anyone starts the draw of a new warden for the seat of one that is lost or wants to leave. One at a time, with the
+/// draws of cohorts.
+pub fn start_replacement(store: &mut Store, now: u64, cohort: u64, seat: Seat) -> Result<(), Error> {
+    let config = store.get::<Head>(&())?.config;
+    check_vacant(store, &config, now)?;
+    check_replaceable(&store.get(&cohort)?, seat)?;
+    let pool = store.get::<PoolRoot>(&())?.0;
+    store.put(&(), &Formation::Waiting { since: now, pool, seat: Some((cohort, seat)) })
+}
+
+/// What the draw for a seat goes by.
+pub fn seat_seed(cohort: u64, seat: Seat, beacon: &[u8; 32]) -> [u8; 32] {
+    hash("seat-draw", &[&cohort.to_le_bytes(), &seat.to_le_bytes(), beacon])
+}
+
+/// Anyone posts the draw for a seat: the first warden drawn that has none in the cohort, with the proofs that
+/// [`draw::prove_other`] gives for [`seat_seed`]. It has the seat at once, and its shares once the cohort has dealt them.
+/// `place` is for its place in the pool.
+pub fn replace(store: &mut Store, now: u64, beacon: u64, proofs: &[Proof], place: &Proof) -> Result<AccountId, Error> {
+    let mut head: Head = store.get(&())?;
+    let config = head.config.clone();
+    let Formation::Waiting { since, pool, seat: Some((cohort, seat)) } = store.get(&())? else {
+        return Err(Error::WrongState);
+    };
+    if now >= since.saturating_add(config.draw_time) {
+        return Err(Error::WrongState);
+    }
+    let randomness = first_beacon_after(store, &config, beacon, since)?;
+    let mut holder: Cohort = store.get(&cohort)?;
+    check_replaceable(&holder, seat)?;
+    let seated: Vec<_> = holder.seats.iter().map(|warden| warden.account).collect();
+    let account = draw::verify_other(&pool, &seat_seed(cohort, seat, &randomness.value), &seated, proofs)
+        .map_err(|_| Error::WrongDraw)?;
+    let mut registration: Registration = store.get(&account)?;
+    registration.bond = registration.bond.checked_sub(config.seat_bond).ok_or(Error::Bond)?;
+    let next = Warden::new(account, registration.share_key, config.seat_bond, holder.runs);
+    bond::place(store, &mut head, &account, &mut registration, place)?;
+    store.put(&account, &registration)?;
+    let until = holder.runs;
+    let before = core::mem::replace(holder.warden_mut(seat)?, next);
+    holder.former.push(Former { seat, warden: before, until });
+    // It can fill no seat again, so it cannot let a warden go: it hands its secrets over instead.
+    if holder.former.len() >= MAX_FORMER {
+        holder.close();
+    }
+    store.put(&cohort, &holder)?;
+    store.put(&(), &Formation::None)?;
+    store.put(&(), &head)?;
+    Ok(account)
 }
 
 /// What cohort `number`'s draw goes by.
@@ -105,7 +176,7 @@ pub fn seed(number: u64, beacon: &[u8; 32]) -> [u8; 32] {
 pub fn post_draw(store: &mut Store, now: u64, beacon: u64, proofs: &[Proof]) -> Result<u64, Error> {
     let mut head: Head = store.get(&())?;
     let config = head.config.clone();
-    let Formation::Waiting { since, pool } = store.get(&())? else { return Err(Error::WrongState) };
+    let Formation::Waiting { since, pool, seat: None } = store.get(&())? else { return Err(Error::WrongState) };
     if now >= since.saturating_add(config.draw_time) {
         return Err(Error::WrongState);
     }
@@ -119,36 +190,30 @@ pub fn post_draw(store: &mut Store, now: u64, beacon: u64, proofs: &[Proof]) -> 
         // The pool had no warden without it, and nothing takes it before the draw is over: not `unbonding_time`, and no fine.
         registration.bond = registration.bond.checked_sub(config.seat_bond).ok_or(Error::Bond)?;
         store.put(&account, &registration)?;
-        seats.push(Warden {
-            account,
-            share_key: registration.share_key,
-            bond: config.seat_bond,
-            standing: Standing::Seated,
-            stalled: false,
-        });
+        seats.push(Warden::new(account, registration.share_key, config.seat_bond, 0));
     }
-    let phase = Phase::Gathering { since: now };
-    store.create(
-        &cohort,
-        &Cohort { seats, pool, started: since, beacon, phase, held: 0, runs: 0, busy: false, made: now, due: 0 },
-    )?;
+    store.create(&cohort, &Cohort::new(seats, pool, since, beacon, now))?;
     store.put(&(), &Formation::Gathering { cohort })?;
     head.cohorts += 1;
     store.put(&(), &head)?;
     Ok(cohort)
 }
 
-/// A warden drawn is here.
+/// A warden drawn is here. One that was away then, or replaces another, can say so later.
 pub fn ready(store: &mut Store, caller: Caller, now: u64, cohort: u64, chat: [u8; 32]) -> Result<(), Error> {
     let config = store.get::<Head>(&())?.config;
     let record: Cohort = store.get(&cohort)?;
-    let seat = record.seat(&caller.account()?)?;
+    let by = caller.account()?;
+    let seat = record.seat(&by)?;
     match record.phase {
-        Phase::Gathering { since } if now < since.saturating_add(config.ready_time) => {
-            store.create(&(cohort, seat), &Ready { at: now, chat })
-        }
-        _ => Err(Error::WrongState),
+        Phase::Gathering { since } if now >= since.saturating_add(config.ready_time) => return Err(Error::WrongState),
+        Phase::Void => return Err(Error::WrongState),
+        _ => {}
     }
+    if store.find::<Ready>(&(cohort, seat))?.is_some_and(|ready| ready.by == by) {
+        return Err(Error::Exists);
+    }
+    store.put(&(cohort, seat), &Ready { by, at: now, chat })
 }
 
 /// What closing a formation makes of a warden, and the fine it pays.

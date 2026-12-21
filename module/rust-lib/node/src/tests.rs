@@ -35,6 +35,7 @@ fn config(n: u16, t: u16) -> Config {
         fee: 0,
         fine: 10,
         reward: 25,
+        leak_reward: 50,
         summons_fee: 7,
         answer_time: 30 * MINUTE,
         beacon_source: Caller::Account(USER),
@@ -544,7 +545,7 @@ impl World {
         let record: Run = self.get(&(0, run));
         let head: Head = self.get(&());
         let keys = self.cohort(0).seats.iter().map(|w| Point::from_bytes(w.share_key).unwrap()).collect();
-        let scope = wardens_core::anchor::scope(&head.config, 0, run);
+        let scope = wardens_core::anchor::scope(&head.config, 0, run, None);
         let recipients = wardens_threshold::Recipients::new(head.config.params, keys).unwrap();
         let round = wardens_threshold::Round::new(scope, record.secrets.clone(), recipients).unwrap();
         let mut node = node.unwrap();
@@ -659,6 +660,7 @@ fn a_warden_that_missed_a_run_gets_its_shares() {
 
 mod attacks;
 mod audits;
+mod lifecycle;
 mod releases;
 
 /// LEZ, where another request gets into a block before each of the first few messages.

@@ -45,6 +45,9 @@ pub trait WardensModule: Send + Sync + 'static {
     fn unbond(&self, amount: String) -> String;
     /// Collects what was asked back. A job.
     fn collect_bond(&self) -> String;
+    /// Asks for another warden to take this one's seat in a cohort. Until one has, it keeps the seat's duties; its bond
+    /// there comes back once the cohort holds nothing from its time. A job.
+    fn leave_cohort(&self, cohort: String) -> String;
 
     /// Registers an extension, which says who may request secrets and what releases them: `{ "requesters": [caller],
     /// "events": [{ "action": "release" | "releaseToNamed" | "derive" | "retire", "raiser": caller }] }`, with a caller
@@ -481,6 +484,7 @@ enum Task {
     SaveDossier(SecretId, PathBuf),
     OpenRelease(SecretId, Option<PathBuf>, PathBuf),
     Dispute(SecretId, PathBuf),
+    Leave(u64),
 }
 
 fn read_dossier(lez: &Lez, path: &std::path::Path) -> Result<Dossier> {
@@ -635,6 +639,7 @@ fn perform(node: &mut Node, program: AccountId, task: Task) -> Result<Value> {
     match task {
         Task::Register(bond) => node.register(&lez, now, bond).map(|()| Value::Null),
         Task::Bond(change) => node.change_bond(&lez, now, change).map(|()| Value::Null),
+        Task::Leave(cohort) => node.leave(&lez, now, cohort).map(|()| Value::Null),
         Task::Create(instruction) => {
             let now = || now_ms().saturating_sub(LAG);
             node.instruct_new(&lez, now, &instruction).map(|outcome| json::outcome(&outcome))
@@ -738,6 +743,11 @@ impl WardensModule for Wardens {
 
     fn collect_bond(&self) -> String {
         self.0.start_job("collect the bond", Ok(Task::Bond(Change::Collect)))
+    }
+
+    fn leave_cohort(&self, cohort: String) -> String {
+        let cohort = cohort.trim().parse().map_err(|_| format!("not a cohort's number: {cohort}"));
+        self.0.start_job("leave a cohort", cohort.map(Task::Leave))
     }
 
     fn register_extension(&self, extension_json: String) -> String {
