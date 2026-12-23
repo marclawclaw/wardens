@@ -22,12 +22,21 @@ cargo build --release -p wardens-methods     # needs the RISC Zero toolchain (rz
 
 ## Run it on a local sequencer
 
-Build LEZ v0.4.1's sequencer with `--features standalone`, start it, and have a wallet with a funded account in
-`LEE_WALLET_HOME_DIR`. Then:
+Build LEZ v0.4.1's sequencer and wallet in a checkout of its tag (its programs come prebuilt):
 
 ```sh
-cargo run --release -p wardens-smoke -- <funded account> [<seats> <threshold> <secrets>]
+RISC0_SKIP_BUILD=1 cargo build --release -p sequencer_service -p wallet --features sequencer_service/standalone
 ```
+
+Then `smoke/local.sh` starts a new sequencer, funds a wallet from its genesis and runs the test:
+
+```sh
+cargo build --release -p wardens-smoke
+smoke/local.sh <LEZ checkout> target/release/wardens-smoke [<seats> <threshold> <secrets>]
+```
+
+With a sequencer and a wallet of your own, run `wardens-smoke <funded account> [<seats> <threshold> <secrets>]` with
+`LEE_WALLET_HOME_DIR` set. CI's Smoke workflow runs it every night, and on demand with other sizes.
 
 It deploys the program and takes it through all it can do, as its first lines say: wardens put up bonds and a cohort is
 drawn, it makes secrets, releases and derives from them, and an application's program keeps keys with it; wardens cheat

@@ -1,0 +1,73 @@
+name: Smoke
+
+# The whole program on a standalone LEZ v0.4.1 sequencer: some 15 minutes of mostly waiting, so nightly and on demand
+# rather than on every push.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      sizes:
+        description: "Seats, threshold and secrets, such as `16 11 64`; empty for the default"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  LEZ: v0.4.1
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: logos-blockchain/logos-execution-zone
+          ref: ${{ env.LEZ }}
+          path: lez
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev libssl-dev pkg-config libpcsclite-dev jq
+
+      # LEZ's sequencer and wallet change only with its tag. Its programs come prebuilt in `artifacts/`.
+      - id: lez
+        uses: actions/cache@v4
+        with:
+          path: |
+            lez/target/release/sequencer_service
+            lez/target/release/wallet
+          key: lez-${{ env.LEZ }}-standalone
+      - if: steps.lez.outputs.cache-hit != 'true'
+        working-directory: lez
+        env:
+          RISC0_SKIP_BUILD: "1"
+        run: cargo build --release --locked -p sequencer_service -p wallet --features sequencer_service/standalone
+
+      # The wardens guest, as in CI's guest job.
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: ~/.risc0
+          key: rzup-rust-1.94.1-cargo-risczero-3.1.0
+      - run: |
+          test -x ~/.risc0/bin/rzup || curl -sSfL https://risczero.com/install | bash
+          echo "$HOME/.risc0/bin" >> "$GITHUB_PATH"
+      - run: |
+          rzup install rust 1.94.1
+          rzup install cargo-risczero 3.1.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: program
+      - working-directory: program
+        run: cargo build --release --locked -p wardens-smoke
+
+      # The wallet prints every transaction whole; the test's own lines are the rest.
+      - working-directory: program
+        env:
+          SIZES: ${{ inputs.sizes }}
+        run: |
+          set -o pipefail
+          smoke/local.sh ../lez target/release/wardens-smoke $SIZES | grep -v '^Transaction data is'
