@@ -11,6 +11,10 @@ registry for Logos Chat. Nothing leaves the machine.
 With --lockbox, the secrets are not requested by a warden: they are the boxes of `lockbox`, an example application that
 keeps its keys with Wardens, and lockbox-demo has them used. The wardens serve its program as any other.
 
+With --guests N, N more accounts are funded, each with a wallet of its own, for apps such as Basecamp to join with. For
+each, guest-<i>/ has the wallet, a delivery configuration and guest.json, which says what to give the app. With --keep,
+everything stays up for them.
+
 See ../README.md for how to build these.
 """
 import argparse, json, os, re, secrets, signal, socket, subprocess, sys, threading, time
@@ -236,6 +240,7 @@ def main():
         parser.add_argument(f"--{name}", type=int, default=default)
     parser.add_argument("--lockbox", type=lambda path: Path(path).resolve(), help="lockbox-demo's path")
     parser.add_argument("--keep", action="store_true", help="leave everything running at the end")
+    parser.add_argument("--guests", type=int, default=0, help="funded accounts for apps to join with")
     parser.add_argument("packages", nargs="+", type=lambda path: Path(path).resolve())
     args = parser.parse_args()
     args.dir.mkdir(parents=True)
@@ -261,8 +266,9 @@ def run(args, processes, daemons):
     keys = [secrets.token_hex(32) for _ in range(args.seats)]
     # The lockbox's users pay from an account of their own: the operator's is busy with beacon values.
     users = [secrets.token_hex(32)] if args.lockbox else []
+    guests = [secrets.token_hex(32) for _ in range(args.guests)]
     until("the sequencer listens", 60, lez.listens, 0.3)
-    operator, accounts = lez.wallet("operator", [PAYER_SECRET, *keys, *users])
+    operator, accounts = lez.wallet("operator", [PAYER_SECRET, *keys, *users, *guests])
     wallets = [lez.wallet(f"warden-{index}", [key])[0] for index, key in enumerate(keys)]
     log("LEZ is up")
 
@@ -305,6 +311,8 @@ def run(args, processes, daemons):
         return re.search(r"devnet: (\w+)", devnet_log.read_text())
     program = until("the program is deployed", 600, deployed).group(1)
     log(f"the program is {program}")
+    for index, key in enumerate(guests):
+        guest(args, lez, index, key, accounts[len(accounts) - len(guests) + index], program, nodes[0])
 
     def join(warden):
         warden.wardens("configure", "str:" + json.dumps(
@@ -415,6 +423,24 @@ class Lockbox:
         until("the lockbox is done", 1800, lambda: self.said(r"^lockbox: done$"), 5)
         assert self.process.wait(60) == 0, self.log.read_text()[-1500:]
         log("the lockbox's owner has cancelled the last box")
+
+
+def guest(args, lez, index, key, account, program, node):
+    """A funded account with a wallet of its own, and what an app needs to join this network with it."""
+    home, _ = lez.wallet(f"guest-{index}", [key])
+    folder = args.dir / f"guest-{index}"
+    folder.mkdir()
+    delivery = folder / "delivery.json"
+    delivery.write_text(json.dumps({"mode": "Core", "messagingOverrides": {
+        **NETWORK, "numShardsInCluster": 8, "entryNodes": [node], "storenode": node}}))
+    found = {
+        "wallet": {"config": str(home / "wallet_config.json"), "storage": str(home / "storage.json"), "password": ""},
+        "configure": {"program": program, "account": hex_account(account), "times": TIMES},
+        "env": {"LOGOS_CHAT_CONTACT_REGISTRY_URL": f"http://127.0.0.1:{args.port + 1}",
+                "LOGOS_CHAT_DELIVERY_CONFIG_PATH": str(delivery)},
+    }
+    (folder / "guest.json").write_text(json.dumps(found, indent=2))
+    log(f"guest {index}: account {account}, in {folder}/guest.json")
 
 
 def release(args, recipient, other, secret, app):

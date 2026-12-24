@@ -143,6 +143,10 @@ void WardensUiBackend::collectBond() {
     if (isContextReady()) modules().wardens_module.collect_bondAsyncResult(started("collectBond", {}));
 }
 
+void WardensUiBackend::requestSecret(QString requestJson) {
+    if (isContextReady()) modules().wardens_module.request_secretAsyncResult(requestJson, started("requestSecret", {}));
+}
+
 void WardensUiBackend::raiseEvent(QString secret, QString action, QString point) {
     if (!isContextReady()) return;
     QJsonObject sent{{"secret", secret}, {"action", action}};

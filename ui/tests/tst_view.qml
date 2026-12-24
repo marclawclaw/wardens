@@ -34,6 +34,7 @@ Item {
         function collectBond() { say("collectBond") }
         function leaveCohort(cohort) { say("leaveCohort", cohort) }
         function openSecret(id) { say("openSecret", id); secretId = id }
+        function requestSecret(json) { say("requestSecret", JSON.parse(json)) }
         function raiseEvent(secret, action, point) { say("raiseEvent", secret, action, point) }
         function openRelease(secret, dossier, out) { say("openRelease", secret, dossier, out) }
         function disputeRelease(secret, dossier) { say("disputeRelease", secret, dossier) }
@@ -209,6 +210,32 @@ Item {
                 const said = item("check-" + name).evidence
                 verify(said.length > 10 && !/undefined|NaN|%\d/.test(said), name + ": " + said)
             }
+        }
+
+        function test_a_secret_is_requested_with_its_policy() {
+            setUp()
+            view.page = 1
+            verify(item("request").enabled, "this node's key and the default policy")
+            // As a click does: the box changes, then says so.
+            item("allow-derive").toggle()
+            item("allow-derive").clicked()
+            type("value", "12x")
+            verify(!item("request").enabled)
+            type("value", "5000")
+            type("recipient", "abc")
+            verify(!item("request").enabled)
+            type("recipient", "")
+            item("request").clicked()
+            const [what, sent] = last()
+            compare(what, "requestSecret")
+            compare(sent.actions, ["release", "derive", "retire"])
+            compare(sent.recipient, "33".repeat(32))
+            compare(sent.value, "5000")
+            verify(/^[0-9a-f]{64}$/.test(sent.context), sent.context)
+            backend.jobsJson = JSON.stringify([{ number: 2, what: "requestSecret", subject: "", state: "waiting" }])
+            verify(!item("request").enabled, "one at a time")
+            backend.jobsJson = JSON.stringify([{ number: 2, what: "requestSecret", subject: "", state: "done", result: { id: "77".repeat(32) } }])
+            verify(item("requestJob").message.indexOf("is requested") >= 0, item("requestJob").message)
         }
 
         function test_an_unfinished_id_names_no_secret() {

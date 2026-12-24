@@ -17,6 +17,18 @@ Page {
     readonly property var secret: app ? app.secret : null
     readonly property var audit: app ? Format.job(app.jobs, "audit", secretId) : null
     readonly property var found: audit && audit.state === "done" ? audit.result : null
+    readonly property var requested: app ? Format.job(app.jobs, "requestSecret", "") : null
+    readonly property string ownKey: app && app.status.node ? app.status.node.recipient_key : ""
+    readonly property var actionNames: ["release", "releaseToNamed", "derive", "retire"]
+    property var allowed: ["release", "retire"]
+    readonly property var chosen: actionNames.filter(name => allowed.includes(name))
+
+    // A label for the request. Nothing depends on it being hard to guess.
+    function freshContext() {
+        let digits = ""
+        for (let i = 0; i < 64; i++) digits += Math.floor(Math.random() * 16).toString(16)
+        return digits
+    }
 
     function stateName(state) {
         return ({ pending: qsTr("Waiting for a cohort"), assigned: qsTr("Being made"), active: qsTr("Held"),
@@ -52,7 +64,7 @@ Page {
             Layout.fillWidth: true
             visible: !!page.app && page.app.requests.length === 0
             title: qsTr("No secrets yet")
-            message: qsTr("An application on LEZ requests them.")
+            message: qsTr("Request one below. An application's program can request them too.")
         }
         Repeater {
             model: page.app ? page.app.requests : []
@@ -66,6 +78,73 @@ Page {
                 showChevron: true
                 onClicked: page.app.backend.openSecret(modelData.id)
             }
+        }
+
+        Heading {
+            text: qsTr("Request a secret")
+        }
+        LogosText {
+            Layout.fillWidth: true
+            text: qsTr("A cohort makes it, and nobody ever has all of it until it is released. This account pays, and only its events count for it.")
+            color: Theme.palette.textSecondary
+            wrapMode: Text.Wrap
+        }
+        LogosFormField {
+            Layout.fillWidth: true
+            label: qsTr("Policy")
+            help: qsTr("What you may later have the wardens do with it.")
+            Flow {
+                spacing: Theme.spacing.medium
+                Repeater {
+                    model: page.actionNames
+                    LogosCheckbox {
+                        required property string modelData
+                        objectName: "allow-" + modelData
+                        text: Format.action(modelData)
+                        checked: page.allowed.includes(modelData)
+                        onClicked: page.allowed = checked ? [...page.allowed, modelData]
+                                                          : page.allowed.filter(name => name !== modelData)
+                    }
+                }
+            }
+        }
+        LogosFormField {
+            Layout.fillWidth: true
+            label: qsTr("Released to")
+            help: qsTr("The key that a release opens to. This node's own key is the default.")
+            error: recipient.text === "" || Format.isId(recipient.text) ? "" : qsTr("A key is 64 hex digits.")
+            LogosTextField {
+                id: recipient
+                objectName: "recipient"
+                placeholderText: page.ownKey
+            }
+        }
+        LogosFormField {
+            Layout.fillWidth: true
+            label: qsTr("Value at risk")
+            help: qsTr("What it is worth to you, in LEZ's native token. Cohorts take it only if their bonds cover it.")
+            error: value.text === "" || /^[0-9]+$/.test(value.text.trim()) ? "" : qsTr("A whole number.")
+            LogosTextField {
+                id: value
+                objectName: "value"
+                text: "1000"
+            }
+        }
+        LogosButton {
+            objectName: "request"
+            readonly property string to: recipient.text.trim() || page.ownKey
+            text: qsTr("Request")
+            variant: LogosButton.Variant.Primary
+            enabled: page.chosen.length > 0 && Format.isId(to) && /^[0-9]+$/.test(value.text.trim())
+                     && !(page.requested && page.requested.state === "waiting")
+            onClicked: page.app.backend.requestSecret(JSON.stringify({ actions: page.chosen, recipient: to.toLowerCase(),
+                                                                       value: value.text.trim(), context: page.freshContext() }))
+        }
+        JobNotice {
+            objectName: "requestJob"
+            job: page.requested
+            waitingText: qsTr("Sending the request to LEZ.")
+            doneText: page.requested && page.requested.result ? qsTr("Secret %1 is requested. A cohort makes it within minutes.").arg(Format.short_(page.requested.result.id)) : ""
         }
     }
 
