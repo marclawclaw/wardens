@@ -121,6 +121,23 @@ Item {
             compare(last()[1].account, "66".repeat(32))
         }
 
+        function test_an_account_can_be_given_as_the_wallet_shows_it() {
+            view.page = 3
+            type("program", "11".repeat(32))
+            type("account", "B89YsbMh2D1esiMg9CHQ7e7o5UCwxJm5X8ryjPsLLV0B")
+            verify(!item("save").enabled, "0 is no Base58 digit")
+            type("account", "Public/B89YsbMh2D1esiMg9CHQ7e7o5UCwxJm5X8ryjPsLLVHB")
+            type("timings", "{\"turn\": 0}")
+            verify(!item("save").enabled, "no turn takes no time")
+            type("timings", "{\"turn\": 20, \"deal\": 300}")
+            item("save").clicked()
+            compare(last()[1].account, "96699a16486ec00f5719ec6eeeb6ed5c9d373c28da2ebc44f3e8d005b7e8d682")
+            compare(last()[1].times, { turn: 20, deal: 300 })
+            type("timings", "")
+            item("save").clicked()
+            verify(!("times" in last()[1]))
+        }
+
         function test_a_warden_sees_its_bond_and_what_it_holds() {
             setUp()
             backend.wardenJson = JSON.stringify({ bond: "2000000", unbonding: null, away: false, inPool: true })

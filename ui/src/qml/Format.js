@@ -25,6 +25,38 @@ function isId(text) {
     return /^[0-9a-fA-F]{64}$/.test(text.trim())
 }
 
+/// An account as hex, from hex or from the Base58 that LEZ's wallet shows. Empty if it is neither.
+function accountHex(text) {
+    const given = text.trim()
+    if (isId(given)) return given.toLowerCase()
+    const digits = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    let bytes = []
+    for (const letter of given.replace(/^Public\//, "")) {
+        let carry = digits.indexOf(letter)
+        if (carry < 0) return ""
+        for (let i = 0; i < bytes.length; i++) {
+            carry += bytes[i] * 58
+            bytes[i] = carry & 255
+            carry >>= 8
+        }
+        for (; carry > 0; carry >>= 8) bytes.push(carry & 255)
+    }
+    for (const letter of given.replace(/^Public\//, "")) {
+        if (letter !== "1") break
+        bytes.push(0)
+    }
+    if (bytes.length !== 32) return ""
+    return bytes.reverse().map(byte => (byte < 16 ? "0" : "") + byte.toString(16)).join("")
+}
+
+/// Timings in seconds, as JSON; null if empty, undefined if wrong.
+function times(text) {
+    if (text.trim() === "") return null
+    const found = read(text, undefined)
+    if (!found || typeof found !== "object" || Array.isArray(found)) return undefined
+    return Object.values(found).every(seconds => Number.isInteger(seconds) && seconds > 0) ? found : undefined
+}
+
 function isAmount(text) {
     return /^[1-9]\d{0,37}$/.test(text.trim())
 }

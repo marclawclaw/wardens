@@ -17,6 +17,7 @@ Page {
         program.text = config ? config.program : ""
         account.text = config ? config.account : ""
         preset.text = config ? config.deliveryPreset : ""
+        timings.text = config && config.times ? JSON.stringify(config.times) : ""
     }
 
     // What was saved, and not each look at it: that would undo what is being typed.
@@ -30,10 +31,16 @@ Page {
                 objectName: "save"
                 text: qsTr("Save")
                 variant: LogosButton.Variant.Primary
-                enabled: Format.isId(program.text) && Format.isId(account.text)
-                onClicked: page.app.backend.configure(JSON.stringify(Object.assign({}, page.config || {}, {
-                    program: program.text.trim(), account: account.text.trim(), deliveryPreset: preset.text.trim()
-                })))
+                enabled: Format.isId(program.text) && Format.accountHex(account.text) !== ""
+                         && Format.times(timings.text) !== undefined
+                onClicked: {
+                    const config = Object.assign({}, page.config || {}, {
+                        program: program.text.trim().toLowerCase(), account: Format.accountHex(account.text),
+                        deliveryPreset: preset.text.trim(), times: Format.times(timings.text)
+                    })
+                    if (!config.times) delete config.times
+                    page.app.backend.configure(JSON.stringify(config))
+                }
             }
         ]
         LogosFormField {
@@ -47,8 +54,8 @@ Page {
         }
         LogosFormField {
             label: qsTr("Account")
-            help: qsTr("An account of the open LEZ wallet. It bonds, signs and pays the fees.")
-            error: account.text === "" || Format.isId(account.text) ? "" : qsTr("It is 64 hex digits.")
+            help: qsTr("An account of the open LEZ wallet, as the wallet shows it or in hex. It bonds, signs and pays the fees.")
+            error: account.text === "" || Format.accountHex(account.text) !== "" ? "" : qsTr("Not an account.")
             LogosTextField {
                 id: account
                 objectName: "account"
@@ -60,6 +67,16 @@ Page {
             LogosTextField {
                 id: preset
                 objectName: "preset"
+            }
+        }
+        LogosFormField {
+            label: qsTr("Timings")
+            help: qsTr("Only on a test network that uses its own: seconds, as JSON, the same for every warden. Leave it empty otherwise.")
+            error: Format.times(timings.text) !== undefined ? "" : qsTr("Not timings, such as {\"turn\": 20}.")
+            LogosTextField {
+                id: timings
+                objectName: "timings"
+                placeholderText: "{\"turn\": 20, \"deal\": 300}"
             }
         }
     }
