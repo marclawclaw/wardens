@@ -54,7 +54,10 @@ function times(text) {
     if (text.trim() === "") return null
     const found = read(text, undefined)
     if (!found || typeof found !== "object" || Array.isArray(found)) return undefined
-    return Object.values(found).every(seconds => Number.isInteger(seconds) && seconds > 0) ? found : undefined
+    // A null is a timing left at its default, as the module gives it back.
+    const given = {}
+    for (const name in found) if (found[name] !== null) given[name] = found[name]
+    return Object.values(given).every(seconds => Number.isInteger(seconds) && seconds > 0) ? given : undefined
 }
 
 function isAmount(text) {

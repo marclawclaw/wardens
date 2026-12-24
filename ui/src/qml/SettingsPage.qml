@@ -17,7 +17,8 @@ Page {
         program.text = config ? config.program : ""
         account.text = config ? config.account : ""
         preset.text = config ? config.deliveryPreset : ""
-        timings.text = config && config.times ? JSON.stringify(config.times) : ""
+        const times = config && config.times ? Format.times(JSON.stringify(config.times)) : null
+        timings.text = times && Object.keys(times).length ? JSON.stringify(times) : ""
     }
 
     // What was saved, and not each look at it: that would undo what is being typed.

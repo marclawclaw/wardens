@@ -138,6 +138,18 @@ Item {
             verify(!("times" in last()[1]))
         }
 
+        function test_timings_left_at_their_default_come_back_as_null() {
+            view.page = 3
+            backend.configJson = JSON.stringify({ program: "11".repeat(32), account: "22".repeat(32), deliveryPreset: "",
+                                                  times: { turn: 20, keep: null } })
+            compare(item("timings").text, "{\"turn\":20}")
+            verify(item("save").enabled, "a null timing is one left at its default")
+            type("timings", "{\"turn\": 20, \"keep\": null}")
+            verify(item("save").enabled)
+            item("save").clicked()
+            compare(last()[1].times, { turn: 20 })
+        }
+
         function test_a_warden_sees_its_bond_and_what_it_holds() {
             setUp()
             backend.wardenJson = JSON.stringify({ bond: "2000000", unbonding: null, away: false, inPool: true })
