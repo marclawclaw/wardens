@@ -49,6 +49,28 @@ function accountHex(text) {
     return bytes.reverse().map(byte => (byte < 16 ? "0" : "") + byte.toString(16)).join("")
 }
 
+/// An account in the Base58 that LEZ's wallet shows, from hex; the text as it is if it is not hex.
+function accountBase58(hex) {
+    if (!isId(hex)) return hex
+    const digits = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    const bytes = hex.match(/../g).map(pair => parseInt(pair, 16))
+    let places = []
+    for (const byte of bytes) {
+        let carry = byte
+        for (let i = 0; i < places.length; i++) {
+            carry += places[i] * 256
+            places[i] = carry % 58
+            carry = Math.floor(carry / 58)
+        }
+        for (; carry > 0; carry = Math.floor(carry / 58)) places.push(carry % 58)
+    }
+    for (const byte of bytes) {
+        if (byte !== 0) break
+        places.push(0)
+    }
+    return places.reverse().map(place => digits[place]).join("")
+}
+
 /// Timings in seconds, as JSON; null if empty, undefined if wrong.
 function times(text) {
     if (text.trim() === "") return null

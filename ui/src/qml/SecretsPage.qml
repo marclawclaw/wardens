@@ -227,7 +227,7 @@ Page {
             LogosCopyableText {
                 readonly property var raiser: page.secret ? page.secret.raiser : null
                 text: Format.short_(copyText)
-                copyText: !raiser ? "" : raiser.program || raiser.account || ""
+                copyText: !raiser ? "" : raiser.program || Format.accountBase58(raiser.account || "")
             }
         }
 

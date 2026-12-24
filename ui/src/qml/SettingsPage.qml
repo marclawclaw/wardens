@@ -15,7 +15,7 @@ Page {
 
     function load() {
         program.text = config ? config.program : ""
-        account.text = config ? config.account : ""
+        account.text = config ? Format.accountBase58(config.account) : ""
         preset.text = config ? config.deliveryPreset : ""
         const times = config && config.times ? Format.times(JSON.stringify(config.times)) : null
         timings.text = times && Object.keys(times).length ? JSON.stringify(times) : ""

@@ -140,14 +140,16 @@ Item {
 
         function test_timings_left_at_their_default_come_back_as_null() {
             view.page = 3
-            backend.configJson = JSON.stringify({ program: "11".repeat(32), account: "22".repeat(32), deliveryPreset: "",
-                                                  times: { turn: 20, keep: null } })
+            backend.configJson = JSON.stringify({ program: "11".repeat(32), account: "96699a16486ec00f5719ec6eeeb6ed5c9d373c28da2ebc44f3e8d005b7e8d682",
+                                                  deliveryPreset: "", times: { turn: 20, keep: null } })
             compare(item("timings").text, "{\"turn\":20}")
+            compare(item("account").text, "B89YsbMh2D1esiMg9CHQ7e7o5UCwxJm5X8ryjPsLLVHB", "an account reads as the wallet shows it")
             verify(item("save").enabled, "a null timing is one left at its default")
             type("timings", "{\"turn\": 20, \"keep\": null}")
             verify(item("save").enabled)
             item("save").clicked()
             compare(last()[1].times, { turn: 20 })
+            compare(last()[1].account, "96699a16486ec00f5719ec6eeeb6ed5c9d373c28da2ebc44f3e8d005b7e8d682")
         }
 
         function test_a_warden_sees_its_bond_and_what_it_holds() {
