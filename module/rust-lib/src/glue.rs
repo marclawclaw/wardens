@@ -388,8 +388,9 @@ impl Phone {
             Ok(false) => Err("chat_module has not joined its network yet".into()),
             Err(error) => {
                 if line.joined.is_none_or(|last| last.elapsed() > JOIN_AGAIN) {
-                    line.joined = Some(Instant::now());
+                    // One that failed is not under way. While Basecamp starts, it may refuse the first call.
                     join(config)?;
+                    line.joined = Some(Instant::now());
                     return Err("chat_module is joining its network".into());
                 }
                 Err(error)
