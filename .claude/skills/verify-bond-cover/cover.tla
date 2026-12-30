@@ -23,7 +23,6 @@ CONSTANTS
   SeatBond,       \* Config::seat_bond.
   MaxRuns,        \* Bound: runs a cohort may start.
   MaxFormer,      \* cohort.rs MAX_FORMER.
-  ExcuseFinding,  \* TRUE leaves out the known finding, to look for others.
   Break           \* Name of a rule of the code to leave out, or "none".
 
 VARIABLES
@@ -172,7 +171,7 @@ Finish(cohorts, c) ==
   IN IF from \in Cohorts THEN [cohorts EXCEPT ![c].busy = FALSE, ![from].busy = FALSE]
      ELSE [cohorts EXCEPT ![c].busy = FALSE]
 
-\* expire
+\* expire, and activate if a seat of c was excluded since the run began
 Expire(c) ==
   /\ run[c].is = "Live"
   /\ cohort' = Finish(cohort, c)
@@ -197,9 +196,10 @@ ChallengeAccepted(c, S) ==
   /\ run' = [run EXCEPT ![c] = None]
   /\ UNCHANGED <<batches, room, secret, event, excused>>
 
-\* activate. It does not ask whether the cohort is still open: SKILL.md, finding 1.
+\* activate. A run comes to nothing if a seat of c was excluded since it began.
 Activate(c) ==
   /\ run[c].is = "Live"
+  /\ Has("excluded-seat-ends-run") => \A i \in Seats : cohort[c].seats[i].standing /= "Excluded"
   /\ LET from == run[c].source
          new == from = "new"
          \* One that was retired, released or shown to be out since stays where it was.
@@ -212,18 +212,12 @@ Activate(c) ==
          received == IF from = c THEN cohort ELSE [cohort EXCEPT ![c].held = @ + worth]
          dealt == IF new \/ from = c THEN received
                   ELSE [received EXCEPT ![from] = Uncover(@, worth)]
-         \* The seats of the finding. They pay for a late secret with what was left
-         \* for the others, so those are part of it.
-         late == IF S = {} THEN {} ELSE {i \in Seats : cohort[c].seats[i].standing = "Excluded"}
      IN /\ secret' = [s \in Secrets |->
                         IF s \in S THEN [is |-> "Active", cohort |-> c, run |-> r] ELSE secret[s]]
         /\ batches' = [left EXCEPT ![c][r] = [secrets |-> Cardinality(S), events |-> 0]]
         /\ cohort' = Finish(dealt, c)
-        /\ excused' = IF ExcuseFinding
-                      THEN excused \cup {<<s, c, i, cohort[c].seats[i].from>> : s \in S \cup ActiveIn(c), i \in late}
-                      ELSE excused
   /\ run' = [run EXCEPT ![c] = None]
-  /\ UNCHANGED <<room, event>>
+  /\ UNCHANGED <<room, event, excused>>
 
 ----------------------------------------------------------------------------
 (* release.rs *)

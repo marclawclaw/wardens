@@ -5,8 +5,8 @@
 #   check.sh breaks   leaves out one rule of the code at a time: each must break the promise
 #   check.sh deep     the handover with three secrets (a few minutes)
 #
-# Exit: 0 everything holds, 1 something new breaks, 2 it could not run, 3 only finding 1 breaks,
-# 4 nothing new breaks in the model, but covered code has changed since the sync commit.
+# Exit: 0 everything holds, 1 something breaks, 2 it could not run,
+# 4 nothing breaks in the model, but covered code has changed since the sync commit.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 unset JAVA_TOOL_OPTIONS _JAVA_OPTIONS
@@ -59,7 +59,6 @@ check)
     else
         echo "Covered code is as it was at the sync commit $sync."
     fi
-    tlc finding-1 "$here/finding-1.cfg" 1; finding=$?
     tlc handover "$here/handover.cfg" 2 & first=$!
     tlc replacement "$here/replacement.cfg" 2 & second=$!
     wait $first; handover=$?
@@ -68,13 +67,11 @@ check)
     report handover $handover
     report tight $tight
     report replacement $replacement
-    report finding-1 $finding
     [ $handover = 0 ] && [ $tight = 0 ] && [ $replacement = 0 ] || exit 1
     if [ -n "$changes" ]; then
-        echo "Nothing new breaks in cover.tla. That says nothing about the changes above until it describes them."
+        echo "Nothing breaks in cover.tla. That says nothing about the changes above until it describes them."
         exit 4
     fi
-    [ $finding = 0 ] || { echo "Only finding 1 breaks. SKILL.md says what it is."; exit 3; }
     ;;
 breaks)
     missed=0
