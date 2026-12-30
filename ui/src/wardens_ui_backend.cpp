@@ -106,7 +106,10 @@ void WardensUiBackend::refresh() {
         auto& module = modules().wardens_module;
         module.statusAsyncResult(polled<QString>(round, [this](const QJsonValue& status) { setStatusJson(text(status)); }));
         module.programAsyncResult(polled<QString>(round, [this](const QJsonValue& program) { setProgramJson(text(program)); }));
-        module.wardenAsyncResult(QString(), polled<QString>(round, [this](const QJsonValue& warden) { setWardenJson(text(warden)); }));
+        module.wardenAsyncResult(QString(), polled<QString>(round, [this](const QJsonValue& warden) {
+            // "null" is an account that is no warden, and empty is not known yet.
+            setWardenJson(warden.isObject() ? text(warden) : QStringLiteral("null"));
+        }));
         module.requestsAsyncResult(0, kRequestsShown, polled<QString>(round, [this](const QJsonValue& found) { setRequestsJson(text(found)); }));
         if (!secretId().isEmpty()) lookAtSecret(secretId(), round);
     }));
@@ -166,7 +169,11 @@ void WardensUiBackend::setJob(int number, const QJsonObject& job) {
 void WardensUiBackend::configure(QString configJson) {
     if (!isContextReady()) return;
     setLastError({});
-    modules().wardens_module.configureAsyncResult(configJson, answered<QString>([this](const QJsonValue&) { refresh(); }));
+    modules().wardens_module.configureAsyncResult(configJson, answered<QString>([this](const QJsonValue&) {
+        // It was about the account before.
+        setWardenJson({});
+        refresh();
+    }));
 }
 
 void WardensUiBackend::registerWarden(QString bond) {

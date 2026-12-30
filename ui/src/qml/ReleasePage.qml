@@ -14,6 +14,8 @@ Page {
     // What the field names. While an id is being typed, the page has nothing to say about the one before.
     readonly property bool named: secretId !== "" && field.text.trim().toLowerCase() === secretId
     readonly property var secret: app && named ? app.secret : null
+    readonly property string action: kind.actions[kind.currentIndex] || ""
+    readonly property bool takesPoint: Format.takesPoint(action)
     readonly property var raised: app ? Format.job(app.jobs, "raiseEvent", secretId) : null
     readonly property var opened: app ? Format.job(app.jobs, "openRelease", secretId) : null
     readonly property var result: opened && opened.state === "done" ? opened.result : null
@@ -56,8 +58,9 @@ Page {
         }
         LogosFormField {
             Layout.fillWidth: true
-            label: qsTr("Key or point")
-            help: qsTr("Only for a release to a named key, and for a derived value.")
+            visible: page.takesPoint
+            label: page.action === "derive" ? qsTr("Point") : qsTr("Key")
+            help: page.action === "derive" ? qsTr("The wardens multiply the secret by it.") : qsTr("The key that the release opens to.")
             error: point.text === "" || Format.isId(point.text) ? "" : qsTr("It is 64 hex digits.")
             LogosTextField {
                 id: point
@@ -68,7 +71,7 @@ Page {
             objectName: "raise"
             text: qsTr("Raise")
             enabled: !!page.secret && page.secret.state.state === "active" && kind.count > 0
-                     && (point.text === "" || Format.isId(point.text))
+                     && (!page.takesPoint || Format.isId(point.text))
             onClicked: confirm.open()
         }
         JobNotice {
@@ -156,7 +159,7 @@ Page {
         objectName: "confirm"
         title: qsTr("Raise this event?")
         message: qsTr("A %1 of secret %2. It cannot be taken back, and you pay the wardens for it. After a release the secret is its recipient's.")
-                     .arg(Format.action(kind.actions[kind.currentIndex])).arg(page.secretId)
+                     .arg(Format.action(page.action)).arg(page.secretId)
         leftActions: [
             LogosButton {
                 text: qsTr("Cancel")
@@ -170,7 +173,7 @@ Page {
                 variant: LogosButton.Variant.Primary
                 onClicked: {
                     confirm.close()
-                    page.app.backend.raiseEvent(page.secretId, kind.actions[kind.currentIndex], point.text.trim())
+                    page.app.backend.raiseEvent(page.secretId, page.action, page.takesPoint ? point.text.trim() : "")
                 }
             }
         ]

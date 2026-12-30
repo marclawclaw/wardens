@@ -12,6 +12,9 @@ Page {
 
     readonly property var asset: app && app.program ? app.program.asset : "native"
 
+    readonly property string leastBond: app && app.program ? app.program.leastBond : "0"
+    readonly property bool enough: Format.atLeast(amount.text, leastBond, asset)
+
     signal setUp()
 
     readonly property var node: app && app.status.node ? app.status.node : null
@@ -44,7 +47,8 @@ Page {
         severity: LogosNotice.Warning
         title: qsTr("The node cannot do all of its work")
         message: page.app && page.app.status.error ? page.app.status.error : ""
-        shown: message.length > 0
+        // The app says it above, when it is why nothing can be read.
+        shown: message.length > 0 && message !== page.app.pollError
     }
 
     LogosNotice {
@@ -63,7 +67,8 @@ Page {
             objectName: "bond"
             label: qsTr("Free bond")
             value: page.warden ? Format.tokens(page.warden.bond, page.asset) : "–"
-            caption: !page.warden ? qsTr("Not registered")
+            caption: page.app && !page.app.wardenKnown ? qsTr("Not known yet")
+                   : !page.warden ? qsTr("Not registered")
                    : page.warden.unbonding ? qsTr("%1 can be collected on %2").arg(Format.tokens(page.warden.unbonding.amount, page.asset))
                                                                               .arg(Format.time(page.warden.unbonding.ready))
                    : page.warden.inPool ? qsTr("Can be drawn") : qsTr("Too little to be drawn")
@@ -84,7 +89,7 @@ Page {
 
     ColumnLayout {
         Layout.fillWidth: true
-        visible: !!page.app && !!page.app.program
+        visible: !!page.app && !!page.app.program && page.app.wardenKnown
         spacing: Theme.spacing.medium
 
         Heading {
@@ -93,8 +98,9 @@ Page {
         LogosFormField {
             Layout.fillWidth: true
             label: qsTr("Amount")
+            error: page.warden || amount.text === "" || page.enough ? "" : qsTr("It takes at least %1.").arg(Format.tokens(page.leastBond, page.asset))
             help: page.warden ? "" : qsTr("At least %1. A seat takes %2 of it.")
-                .arg(Format.tokens(page.app && page.app.program ? page.app.program.leastBond : 0, page.asset))
+                .arg(Format.tokens(page.leastBond, page.asset))
                 .arg(Format.tokens(page.app && page.app.program ? page.app.program.seatBond : 0, page.asset))
             LogosTextField {
                 id: amount
@@ -110,7 +116,7 @@ Page {
                 visible: !page.warden
                 text: qsTr("Register")
                 variant: LogosButton.Variant.Primary
-                enabled: Format.isAmount(amount.text, page.asset)
+                enabled: Format.isAmount(amount.text, page.asset) && page.enough
                 onClicked: page.app.backend.registerWarden(Format.units(amount.text, page.asset))
             }
             LogosButton {

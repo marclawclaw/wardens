@@ -17,6 +17,8 @@ Rectangle {
     readonly property var status: Format.read(backend ? backend.statusJson : "", ({}))
     readonly property var program: Format.read(backend ? backend.programJson : "", null)
     readonly property var warden: Format.read(backend ? backend.wardenJson : "", null)
+    /// Whether LEZ has said if the account is a warden.
+    readonly property bool wardenKnown: !!backend && backend.wardenJson !== ""
     readonly property var requests: Format.read(backend ? backend.requestsJson : "", [])
     readonly property var secret: Format.read(backend ? backend.secretJson : "", null)
     readonly property var event: Format.read(backend ? backend.eventJson : "", null)
@@ -60,7 +62,7 @@ Rectangle {
             Layout.fillWidth: true
             Layout.fillHeight: true
             title: qsTr("Wardens")
-            subtitle: root.program ? qsTr("%1 of %2 wardens hold each secret").arg(root.program.t).arg(root.program.n)
+            subtitle: root.program ? qsTr("Any %1 of a cohort's %2 wardens can release its secrets").arg(root.program.t).arg(root.program.n)
                                    : root.config ? qsTr("Connecting") : qsTr("Not set up yet")
             sections: [{ title: qsTr("Warden") }, { title: qsTr("Secrets") }, { title: qsTr("Release") },
                        { title: qsTr("Settings") }]
