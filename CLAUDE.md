@@ -1,0 +1,3 @@
+# Wardens
+
+- In a Claude cloud session, before any Nix command, run `ca-session-start` in this repository if it is installed (`command -v ca-session-start`), with a 10-minute timeout. Do it once per session.
