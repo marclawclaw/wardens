@@ -65,10 +65,33 @@ impl Reader<'_> {
     }
 }
 
+/// Why the program refuses something, in words for whoever asked for it.
+fn reason(error: &Error) -> String {
+    match error {
+        Error::NotFound => "there is no such thing on LEZ",
+        Error::Exists => "it is on LEZ already",
+        Error::Forbidden => "this account may not do that",
+        Error::Invalid => "what was sent does not fit what was asked for",
+        Error::TooMuch => "the value at risk is more than any cohort could cover",
+        Error::Full => "every cohort place is taken",
+        Error::Bond => "the bond is too small, or not free",
+        Error::Frozen => "a cohort is being drawn, and bonds do not change until that is over",
+        Error::WrongState => "it is too early or too late for that",
+        // The node's own doing, not the caller's.
+        Error::NotLoaded(_)
+        | Error::Corrupt
+        | Error::WrongBeacon
+        | Error::WrongDraw
+        | Error::WrongPlace
+        | Error::Unfounded => return format!("{error:?}"),
+    }
+    .into()
+}
+
 /// Runs an instruction here, and packs it with the records it needs. Refuses what the program would.
 pub fn prepare(ledger: &dyn Ledger, caller: Caller, now: u64, instruction: Instruction) -> Result<(Outcome, Message)> {
     let (outcome, store) = dry_run(|key| ledger.read(key), |store| execute(store, caller, now, &instruction))?;
-    let outcome = outcome.map_err(|error| format!("refused: {error:?}"))?;
+    let outcome = outcome.map_err(|error| format!("refused: {}", reason(&error)))?;
     let root = root_key();
     let claims: Vec<Claim> = store.loaded().iter().filter(|(key, _)| **key != root).map(own).collect();
     Ok((outcome, Message::Execute { caller, now, instruction, claims }))
