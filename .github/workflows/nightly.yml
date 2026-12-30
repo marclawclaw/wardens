@@ -1,0 +1,142 @@
+name: Nightly
+
+# Packages of the module and the app that install without a local build, in a catalogue that logosctl and Basecamp read:
+# `logos-repo.json` names it, and the `nightly` release has its index. The README says how to use it.
+on:
+  schedule:
+    - cron: "43 1 * * *"
+  workflow_dispatch:
+  # What the build itself depends on. A pull request builds the packages and publishes nothing.
+  pull_request:
+    paths:
+      - .github/workflows/nightly.yml
+      - logos-repo.json
+      - "*/flake.*"
+      - "*/metadata.json"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      new: ${{ steps.version.outputs.new }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The version counts the commits.
+          fetch-depth: 0
+
+      # 0.1.0 becomes 0.1.<commits>. Not a pre-release such as 0.1.0-<commits>: the app's `~0.1.0` would not take it. The
+      # app asks for a module at least as new as itself, so that updating it brings the module along.
+      - id: version
+        run: |
+          version=$(jq -r '.version | split(".")[:2] | join(".")' module/metadata.json).$(git rev-list --count HEAD)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh release view "nightly-$version" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+              echo "::notice::$version is out already: nothing was committed since"
+              echo "new=false" >> "$GITHUB_OUTPUT"
+              exit
+          fi
+          echo "new=true" >> "$GITHUB_OUTPUT"
+          for part in module ui; do
+              jq --arg version "$version" '
+                  .version = $version
+                  | (.dependencies[] | select(.name == "wardens_module").version) = "~" + $version
+              ' "$part/metadata.json" > metadata.json
+              mv metadata.json "$part/metadata.json"
+          done
+
+      - if: steps.version.outputs.new == 'true'
+        uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            extra-substituters = https://cache.nix.logos.co/public
+            extra-trusted-public-keys = public:zaDAOkd+E3cQyFm9J7qejQYd9HoLJc1SJvnk68hNWeI=
+
+      # The app is built with the module next to it, not with the one that its lock names.
+      - if: steps.version.outputs.new == 'true'
+        run: |
+          nix build ./module#lgx-portable -o lgx-module
+          nix build ./ui#lgx-portable -o lgx-ui --no-write-lock-file \
+              --override-input wardens_module "path:$PWD/module"
+          mkdir packages
+          cp -L lgx-module/*.lgx "packages/wardens_module-${{ steps.version.outputs.version }}.lgx"
+          cp -L lgx-ui/*.lgx "packages/wardens_ui-${{ steps.version.outputs.version }}.lgx"
+          ls -l packages
+
+      - if: steps.version.outputs.new == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: packages/*.lgx
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: logos-co/logos-modules-release-tool
+          ref: v1.5
+          path: release-tool
+      - if: needs.build.outputs.new == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: packages
+      - if: needs.build.outputs.new == 'true'
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          gh release create "nightly-$VERSION" packages/*.lgx --prerelease --target "$GITHUB_SHA" \
+              --title "Nightly $VERSION" --notes "Built from $GITHUB_SHA for Linux on x86-64."
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            extra-substituters = https://cache.nix.logos.co/public
+            extra-trusted-public-keys = public:zaDAOkd+E3cQyFm9J7qejQYd9HoLJc1SJvnk68hNWeI=
+      # Made again every night, new packages or not, so that a night that failed here is made up for.
+      - run: |
+          nix build github:logos-co/logos-package/4bdd9041ebfbd06c2b22134afdcd27fce8a43f3c#lgx -o lgx
+          export PATH="$PWD/lgx/bin:$PATH"
+          # Not the REST list, which can lack the assets of a release made just now.
+          gh api graphql --paginate -F owner='{owner}' -F name='{repo}' -f query='
+              query($owner: String!, $name: String!, $endCursor: String) {
+                repository(owner: $owner, name: $name) {
+                  releases(first: 100, after: $endCursor) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes { isDraft tagName releaseAssets(first: 10) { nodes { name downloadUrl digest } } }
+                  }
+                }
+              }' --jq '
+              .data.repository.releases.nodes[] | select(.isDraft | not) | select(.tagName | startswith("nightly-"))
+              | .releaseAssets.nodes[] | select(.name | endswith(".lgx")) | "\(.digest // "") \(.downloadUrl)"
+          ' > urls.txt
+          cat urls.txt
+          gh release view nightly > /dev/null 2>&1 ||
+              gh release create nightly --prerelease --title "Nightly catalogue" \
+                  --notes "The index of the nightly packages. The README says how to install them."
+          mkdir previous catalogue
+          gh release download nightly --pattern index.json --pattern '*.png' --dir previous || true
+          reuse=
+          if [ -f previous/index.json ]; then reuse="--reuse previous/index.json"; fi
+          python3 release-tool/index.py build urls.txt -o catalogue/index.json --icons-dir "" $reuse
+          # The icons first: the index names them.
+          find catalogue -name '*.png' -exec gh release upload nightly --clobber {} +
+          gh release upload nightly --clobber catalogue/index.json
