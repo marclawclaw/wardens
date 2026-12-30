@@ -356,6 +356,11 @@ Otherwise a recipient could wait with its complaint until they are all late.
 A seat's bond covers all of the cohort's active secrets. When a warden gives a wrong share, it loses at once what does not
 cover other secrets. The rest follows as those are released or retired.
 
+What it keeps does not cover secrets of a run that is under way, of which it has shares too. So a run comes to nothing if
+a seat of the cohort that receives was excluded since it began: new secrets go to another cohort, and those that were to
+move stay where they are. A move that fails so leaves shares that nobody can show, as any failed move does (see Known
+limits).
+
 ### A secret can be retired under an open event
 
 Then nobody owes a part any more, and the event is closed without any.

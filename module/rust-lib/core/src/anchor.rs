@@ -320,6 +320,9 @@ fn stall(cohort: &mut Cohort, starter: Seat, moves: bool) -> Result<(), Error> {
 }
 
 /// Makes the secrets active, or moves those that still are, once the time to challenge has passed.
+///
+/// If a seat was excluded since the run began, the run comes to nothing: that seat has shares of the secrets, and no bond
+/// to cover them. New ones can go to another cohort, and those that were to move stay where they are.
 pub fn activate(store: &mut Store, now: u64, cohort: u64, run: u64) -> Result<(), Error> {
     let config = store.get::<Head>(&())?.config;
     let record: Run = store.get(&(cohort, run))?;
@@ -328,6 +331,9 @@ pub fn activate(store: &mut Store, now: u64, cohort: u64, run: u64) -> Result<()
         return Err(Error::WrongState);
     }
     let mut holder: Cohort = store.get(&cohort)?;
+    if holder.seats.iter().any(|warden| warden.standing == Standing::Excluded) {
+        return finish(store, cohort, run, holder, record, Stage::Failed { guilty: Vec::new() });
+    }
     let mut other = match &record.source {
         Some(source) if source.cohort != cohort => Some(store.get::<Cohort>(&source.cohort)?),
         _ => None,

@@ -30,9 +30,9 @@ Yes, if it changes what one of these reads, checks or writes, or adds an instruc
 | `formation.rs` | `check_replaceable`, `replace` | `Replace` |
 | `summons.rs` | `lose_seat`, `take_seat` | `LoseSeat` |
 
-Sync commit: `2507a74`
+Sync commit: `8d1e49bd017f46f04a8ddee81f796d8cf048c69a`
 
-That is the last commit at which someone confirmed that `cover.tla` describes these functions.
+Write it in full: after a squash merge, `check.sh` fetches it from GitHub by that name. It is the last commit at which someone confirmed that `cover.tla` describes these functions.
 
 ## Run it
 
@@ -51,11 +51,10 @@ section.
 
 | Exit | Meaning |
 | --- | --- |
-| 0 | Everything holds, and finding 1 is gone |
-| 1 | Something new breaks |
+| 0 | Everything holds. This is the expected result at the sync commit |
+| 1 | Something breaks |
 | 2 | It could not run |
-| 3 | Only finding 1 breaks. This is the expected result at the sync commit |
-| 4 | Nothing new breaks in the model, but covered code has changed since the sync commit. The result counts once the model describes the changes |
+| 4 | Nothing breaks in the model, but covered code has changed since the sync commit. The result counts once the model describes the changes |
 
 ## When covered code has changed
 
@@ -74,8 +73,8 @@ purpose, and `docs/decisions.md` says so.
 ## When it breaks
 
 `check.sh` names what broke and the instructions that lead there, the shortest way. To read it in plain words, use the
-`/statechart` skill of the pstack plugin on `cover.tla` with the configuration that broke (`handover.cfg`, `tight.cfg`,
-`replacement.cfg` or `finding-1.cfg`).
+`/statechart` skill of the pstack plugin on `cover.tla` with the configuration that broke (`handover.cfg`, `tight.cfg` or
+`replacement.cfg`).
 
 - `Covered`: a warden has a share of an active secret and not the bond for it. The promise itself.
 - `RoomAddsUp`: an open cohort's free room and its reservations do not add up to a seat's bond, so room is promised twice or
@@ -84,34 +83,13 @@ purpose, and `docs/decisions.md` says so.
   fails with `Error::Corrupt` for good.
 
 Then decide which it is, by replaying the steps in the code. Write them as a test in
-`module/rust-lib/core/src/lifecycle/tests.rs`, one call per step. Its `World` has a helper for most of them, and `finding-1.patch`
-is an example with a complaint. Run it with `cargo test -p wardens-core` in `module/rust-lib`, set up as
+`module/rust-lib/core/src/lifecycle/tests.rs`, one call per step. Its `World` has a helper for most of them, and
+`a_run_makes_nothing_once_a_seat_is_excluded` is an example with a complaint. Run it with `cargo test -p wardens-core` in `module/rust-lib`, set up as
 `.github/workflows/ci.yml` does.
 
 - **A step fails in the code**, with `WrongState` or another error: the model allows what the code does not. Correct the action.
 - **Every step goes through**: it is a bug. Report the steps, and what the wardens' bonds are at the end. Do not change the
   model.
-
-## Finding 1, open
-
-**A run that is under way when a seat is excluded still makes its secrets active.** `activate` does not ask whether a seat was
-excluded since the run started. `exclude` leaves the seat a bond for the secrets active at that moment only.
-
-1. Cohort A holds secret X, and has a run under way for secret Y, with its anchor accepted.
-2. X is to be released. Seat 1 gives a wrong share, and the recipient complains (`release::complain`). Seat 1 is excluded and
-   keeps only what covers A's other active secrets. Y is not one yet. A closes.
-3. The time to challenge passes, and `anchor::activate` makes Y active in A.
-
-Seat 1 has a share of Y and no bond for it. If Y gets out, `report_misuse` collects less than Y's reservation from every seat, and
-whoever paid for Y is paid less. The same happens to secrets on their way to an heir when a seat of the heir is excluded, and
-with `lifecycle::leak` in place of the complaint, which is the shorter way that TLC shows.
-
-`finding-1.patch` adds a test that does this in the real code and fails: `git apply` it, and run
-`cargo test -p wardens-core replay_ -- --nocapture`.
-
-`finding-1.cfg` checks the code as it is. The other configurations set `ExcuseFinding`, which leaves out the seats that finding 1
-leaves without cover, so that they can find anything else. **Once the code is fixed**, put the fix in `Activate` or `Exclude`. When
-`finding-1` holds, remove `ExcuseFinding`, `late`, `finding-1.cfg`, `finding-1.patch` and this section, and exit 3 from `check.sh`.
 
 ## What a pass covers
 

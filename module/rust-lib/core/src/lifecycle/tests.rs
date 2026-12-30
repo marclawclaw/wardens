@@ -953,3 +953,63 @@ fn a_secret_that_got_out_costs_its_cohort() {
     assert!(matches!(world.secret(0).state, State::Over { .. }));
     assert_eq!(world.report(finder_caller, finder, 0, &s), Err(Error::WrongState), "once");
 }
+
+/// A seat excluded for a wrong share of one secret has no bond for another that is being made, so that one is not made.
+#[test]
+fn a_run_makes_nothing_once_a_seat_is_excluded() {
+    use wardens_threshold::WireScalar;
+    let mut world = World::new(1);
+    let new = world.request(1);
+    let run = world.start(2, &new).unwrap();
+    let (transcript, _) = world.generated(0, run, &new);
+    world.accepted(0, run, &transcript);
+
+    let event = world.raise(0, RELEASE);
+    let record: Event = world.chain.read(&event);
+    let (held, config, now) = (&world.held[&(0, 0)], world.chain.config(), world.chain.now);
+    let scope = release::scope(&config, event, &record);
+    let recipient = Point::from_vetted(record.point).unwrap();
+    let release = wardens_threshold::release::Release::new(scope, record.secret, &held.publics[0], recipient).unwrap();
+    let mut wrong = release.contribute(&held.shares[0][0], &mut world.rng).unwrap();
+    wrong.share = WireScalar(wrong.share.0 + wrong.share.0);
+    let opening = release.open(&wrong, &share_key(500), &mut world.rng).unwrap().err().unwrap();
+    let share = held.transcript.piece(Leaf::Share(0, 1)).unwrap();
+    let given = release::Given::Share(wrong);
+    world.chain.run(|store| release::give(store, signer(1), now, event, &given, None)).unwrap();
+    world.chain.run(|store| release::complain(store, ANYONE, now, event, 1, &share, &opening)).unwrap();
+    assert_eq!(world.cohort(0).seats[0].bond, 0);
+
+    world.chain.now += config.challenge_time;
+    let now = world.chain.now;
+    world.chain.run(|store| activate(store, now, 0, run)).unwrap();
+    let cohort = world.cohort(0);
+    assert_eq!((cohort.busy, cohort.held), (false, world.secret(0).reservation));
+    // Another cohort can make it.
+    world.chain.run(|store| crate::program::reassign(store, now, &new[0])).unwrap();
+    assert!(matches!(world.secret(1).state, State::Pending { .. }));
+}
+
+/// Nor do secrets move to an heir with such a seat. They stay where they are covered, and go to another heir.
+#[test]
+fn an_heir_takes_nothing_once_a_seat_is_excluded() {
+    let mut world = World::new(2);
+    world.close();
+    let first = world.chain.cohort(21..=20 + N);
+    assert_eq!(world.heir(0), Some(first));
+    let before = world.moved(1, first, 0, &[0], &[1, 2, 3]);
+    let run = world.move_to(1, first, 0, &[1], &[1, 2, 3]).unwrap();
+    let (transcript, _) = world.dealt(first, run, |_| ());
+    world.accepted(first, run, &transcript);
+    let share = world.held[&(first, before)].shares[2][0].clone();
+    let leaked = Leaked { cohort: first, run: before, item: 0, seat: 3 };
+    world.leak(ANYONE, ANYONE.account().unwrap(), leaked, &share).unwrap();
+
+    let (state, held) = (world.secret(1).state, world.cohort(0).held);
+    world.chain.now += world.chain.config().challenge_time;
+    let now = world.chain.now;
+    world.chain.run(|store| activate(store, now, first, run)).unwrap();
+    assert_eq!((world.secret(1).state, world.cohort(0).held), (state, held));
+    let second = world.chain.cohort(31..=30 + N);
+    assert_eq!(world.heir(0), Some(second));
+    world.moved(1, second, 0, &[1], &[1, 2, 3]);
+}
