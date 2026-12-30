@@ -195,10 +195,12 @@ Item {
                 recipient_key: "33".repeat(32), share_key: "44".repeat(32), chat: "55".repeat(32), cohorts: cohorts } })
             backend.statusJson = status([cohort])
             verify(!item("leave-4").visible)
+            compare(item("seats").value, "1", "it keeps the seat until another warden takes it")
             cohort.leaving = false
             cohort.seated = false
             backend.statusJson = status([cohort])
             verify(!item("leave-4").visible)
+            compare(item("seats").value, "0")
         }
 
         function test_an_audit_shows_each_check() {

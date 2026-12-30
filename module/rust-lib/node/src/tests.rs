@@ -519,6 +519,8 @@ fn a_warden_that_goes_silent_loses_its_seat() {
     world.start(gone);
     world.until("it is back", 10, |world| !world.get::<Registration>(&account(gone)).away);
     assert_eq!(world.cohort(0).warden(2).unwrap().standing, Standing::Lost);
+    let status = world.wardens[gone].node.as_ref().unwrap().status();
+    assert!(!status.cohorts[0].seated, "it does not count the seat as its own");
 }
 
 impl World {
