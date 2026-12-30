@@ -198,7 +198,7 @@ impl Membership {
                 Phase::Void => "void",
             }
             .into(),
-            seated: self.record.warden(self.seat).is_ok_and(|warden| warden.account == account),
+            seated: self.record.seat(&account).is_ok(),
             leaving: self.record.warden(self.seat).is_ok_and(|warden| warden.account == account && warden.leaving),
             group: self.group.clone(),
             in_group: self.in_group.len(),

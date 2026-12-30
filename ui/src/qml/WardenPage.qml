@@ -76,7 +76,7 @@ Page {
         LogosStatCard {
             objectName: "seats"
             label: qsTr("Seats")
-            value: String(page.cohorts.length)
+            value: String(page.cohorts.filter(cohort => cohort.seated).length)
             caption: page.app && page.app.program ? qsTr("Each holds %1").arg(Format.tokens(page.app.program.seatBond, page.asset)) : ""
         }
         LogosStatCard {
