@@ -30,9 +30,9 @@ Yes, if it changes what one of these reads, checks or writes, or adds an instruc
 | `formation.rs` | `check_replaceable`, `replace` | `Replace` |
 | `summons.rs` | `lose_seat`, `take_seat` | `LoseSeat` |
 
-Sync commit: `2507a74`
+Sync commit: `8d1e49bd017f46f04a8ddee81f796d8cf048c69a`
 
-That is the last commit at which someone confirmed that `cover.tla` describes these functions.
+Write it in full: after a squash merge, `check.sh` fetches it from GitHub by that name. It is the last commit at which someone confirmed that `cover.tla` describes these functions.
 
 ## Run it
 

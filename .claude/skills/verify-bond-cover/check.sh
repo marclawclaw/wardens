@@ -51,6 +51,8 @@ check)
     sync=$(sed -n 's/^Sync commit: `\([0-9a-f]*\)`$/\1/p' "$here/SKILL.md")
     root=$(git -C "$here" rev-parse --show-toplevel)
     core=module/rust-lib/core/src
+    # A squash merge leaves the commit out of the branch, but GitHub still has it.
+    git -C "$root" cat-file -e "$sync^{commit}" 2>/dev/null || git -C "$root" fetch -q origin "$sync"
     changes=$(git -C "$root" diff --stat -p -U0 "$sync" -- \
         $core/{anchor,cohort,formation,lifecycle,program,release,summons}.rs) || fail "no sync commit $sync here"
     if [ -n "$changes" ]; then
