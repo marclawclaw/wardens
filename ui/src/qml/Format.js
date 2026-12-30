@@ -12,9 +12,50 @@ function short_(hex) {
     return hex && hex.length > 20 ? hex.slice(0, 8) + "…" + hex.slice(-8) : hex || ""
 }
 
-/// Digits in groups of three. Amounts are larger than a number can hold.
-function amount(digits) {
-    return String(digits || "0").replace(/\B(?=(\d{3})+(?!\d))/g, "\u202f")
+/// LEZ counts its native token in lepta, and its wallet shows tokens of 10^9 lepta, as here. Bonds in another token are
+/// in its own units, whose name and decimals the program does not know. Amounts are larger than a number can hold, so
+/// they stay digits.
+var DECIMALS = 9
+var SYMBOL = "TestToken"
+
+/// Lepta as tokens, without grouping: "1.5".
+function tokenDigits(lepta) {
+    const digits = String(lepta || "0").replace(/^0+(?=\d)/, "")
+    const padded = digits.padStart(DECIMALS + 1, "0")
+    const whole = padded.slice(0, -DECIMALS)
+    const fraction = padded.slice(-DECIMALS).replace(/0+$/, "")
+    return fraction ? whole + "." + fraction : whole
+}
+
+function native(asset) {
+    return !asset || asset === "native"
+}
+
+/// An amount of the program's asset, grouped in threes and named: "1\u202f000.5 TestToken".
+function tokens(amount, asset) {
+    if (!native(asset))
+        return group(String(amount || "0")) + "\u00a0" + unitName(asset)
+    const [whole, fraction] = tokenDigits(amount).split(".")
+    return (fraction ? group(whole) + "." + fraction : group(whole)) + "\u00a0" + SYMBOL
+}
+
+/// What amounts of the asset are in.
+function unitName(asset) {
+    return native(asset) ? SYMBOL : qsTr("units of token %1").arg(short_(asset.token))
+}
+
+function group(digits) {
+    return digits.replace(/\B(?=(\d{3})+(?!\d))/g, "\u202f")
+}
+
+/// An amount as typed ("1.5") as LEZ counts it ("1500000000"); empty if it is not one, or finer than LEZ counts.
+function units(text, asset) {
+    if (!native(asset))
+        return /^\d+$/.test(String(text).trim()) ? String(text).trim().replace(/^0+(?=\d)/, "") : ""
+    const found = /^(\d*)(?:\.(\d*))?$/.exec(String(text).trim())
+    if (!found || (found[1] + (found[2] || "")) === "" || (found[2] || "").length > DECIMALS)
+        return ""
+    return (found[1] + (found[2] || "").padEnd(DECIMALS, "0")).replace(/^0+(?=\d)/, "")
 }
 
 function time(ms) {
@@ -82,8 +123,9 @@ function times(text) {
     return Object.values(given).every(seconds => Number.isInteger(seconds) && seconds > 0) ? given : undefined
 }
 
-function isAmount(text) {
-    return /^[1-9]\d{0,37}$/.test(text.trim())
+/// An amount as typed, more than none, that fits in LEZ's amounts.
+function isAmount(text, asset) {
+    return /^[1-9]\d{0,37}$/.test(units(text, asset))
 }
 
 /// The latest job of a kind about something, or null.

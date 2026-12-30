@@ -10,6 +10,8 @@ import "Format.js" as Format
 Page {
     id: page
 
+    readonly property var asset: app && app.program ? app.program.asset : "native"
+
     signal release()
 
     readonly property string secretId: app && app.backend ? app.backend.secretId : ""
@@ -122,12 +124,13 @@ Page {
         LogosFormField {
             Layout.fillWidth: true
             label: qsTr("Value at risk")
-            help: qsTr("What it is worth to you, in LEZ's native token. Cohorts take it only if their bonds cover it.")
-            error: value.text === "" || /^[0-9]+$/.test(value.text.trim()) ? "" : qsTr("A whole number.")
+            help: qsTr("What it is worth to you, in %1. Cohorts take it only if their bonds cover it.").arg(Format.unitName(page.asset))
+            error: value.text === "" || Format.units(value.text, page.asset) !== "" ? "" : Format.native(page.asset) ? qsTr("An amount, to 9 decimal places.") : qsTr("A whole number.")
             LogosTextField {
                 id: value
                 objectName: "value"
-                text: "1000"
+                // A thousand of what LEZ counts.
+                text: Format.native(page.asset) ? "0.000001" : "1000"
             }
         }
         LogosButton {
@@ -135,10 +138,10 @@ Page {
             readonly property string to: recipient.text.trim() || page.ownKey
             text: qsTr("Request")
             variant: LogosButton.Variant.Primary
-            enabled: page.chosen.length > 0 && Format.isId(to) && /^[0-9]+$/.test(value.text.trim())
+            enabled: page.chosen.length > 0 && Format.isId(to) && Format.units(value.text, page.asset) !== ""
                      && !(page.requested && page.requested.state === "waiting")
             onClicked: page.app.backend.requestSecret(JSON.stringify({ actions: page.chosen, recipient: to.toLowerCase(),
-                                                                       value: value.text.trim(), context: page.freshContext() }))
+                                                                       value: Format.units(value.text, page.asset), context: page.freshContext() }))
         }
         JobNotice {
             objectName: "requestJob"
@@ -179,7 +182,7 @@ Page {
             }
             LogosStatCard {
                 label: qsTr("Value at risk")
-                value: page.secret ? Format.amount(page.secret.value) : ""
+                value: page.secret ? Format.tokens(page.secret.value, page.asset) : ""
             }
             LogosStatCard {
                 objectName: "lastEvent"

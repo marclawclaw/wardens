@@ -10,6 +10,8 @@ import "Format.js" as Format
 Page {
     id: page
 
+    readonly property var asset: app && app.program ? app.program.asset : "native"
+
     signal setUp()
 
     readonly property var node: app && app.status.node ? app.status.node : null
@@ -60,9 +62,9 @@ Page {
         LogosStatCard {
             objectName: "bond"
             label: qsTr("Free bond")
-            value: page.warden ? Format.amount(page.warden.bond) : "–"
+            value: page.warden ? Format.tokens(page.warden.bond, page.asset) : "–"
             caption: !page.warden ? qsTr("Not registered")
-                   : page.warden.unbonding ? qsTr("%1 can be collected on %2").arg(Format.amount(page.warden.unbonding.amount))
+                   : page.warden.unbonding ? qsTr("%1 can be collected on %2").arg(Format.tokens(page.warden.unbonding.amount, page.asset))
                                                                               .arg(Format.time(page.warden.unbonding.ready))
                    : page.warden.inPool ? qsTr("Can be drawn") : qsTr("Too little to be drawn")
         }
@@ -70,7 +72,7 @@ Page {
             objectName: "seats"
             label: qsTr("Seats")
             value: String(page.cohorts.length)
-            caption: page.app && page.app.program ? qsTr("Each holds %1").arg(Format.amount(page.app.program.seatBond)) : ""
+            caption: page.app && page.app.program ? qsTr("Each holds %1").arg(Format.tokens(page.app.program.seatBond, page.asset)) : ""
         }
         LogosStatCard {
             objectName: "held"
@@ -92,12 +94,12 @@ Page {
             Layout.fillWidth: true
             label: qsTr("Amount")
             help: page.warden ? "" : qsTr("At least %1. A seat takes %2 of it.")
-                .arg(Format.amount(page.app && page.app.program ? page.app.program.leastBond : 0))
-                .arg(Format.amount(page.app && page.app.program ? page.app.program.seatBond : 0))
+                .arg(Format.tokens(page.app && page.app.program ? page.app.program.leastBond : 0, page.asset))
+                .arg(Format.tokens(page.app && page.app.program ? page.app.program.seatBond : 0, page.asset))
             LogosTextField {
                 id: amount
                 objectName: "amount"
-                validator: RegularExpressionValidator { regularExpression: /\d{0,38}/ }
+                validator: RegularExpressionValidator { regularExpression: /\d{0,29}(\.\d{0,9})?/ }
             }
         }
         Flow {
@@ -108,22 +110,22 @@ Page {
                 visible: !page.warden
                 text: qsTr("Register")
                 variant: LogosButton.Variant.Primary
-                enabled: Format.isAmount(amount.text)
-                onClicked: page.app.backend.registerWarden(amount.text)
+                enabled: Format.isAmount(amount.text, page.asset)
+                onClicked: page.app.backend.registerWarden(Format.units(amount.text, page.asset))
             }
             LogosButton {
                 objectName: "addBond"
                 visible: !!page.warden
                 text: qsTr("Add")
-                enabled: Format.isAmount(amount.text)
-                onClicked: page.app.backend.addBond(amount.text)
+                enabled: Format.isAmount(amount.text, page.asset)
+                onClicked: page.app.backend.addBond(Format.units(amount.text, page.asset))
             }
             LogosButton {
                 objectName: "unbond"
                 visible: !!page.warden && !page.warden.unbonding
                 text: qsTr("Ask back")
-                enabled: Format.isAmount(amount.text)
-                onClicked: page.app.backend.unbond(amount.text)
+                enabled: Format.isAmount(amount.text, page.asset)
+                onClicked: page.app.backend.unbond(Format.units(amount.text, page.asset))
             }
             LogosButton {
                 objectName: "collect"

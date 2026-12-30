@@ -8,6 +8,7 @@
 #include <QTimer>
 
 #include <functional>
+#include <memory>
 
 /// Relays between the view and wardens_module. It decides nothing: the module checks what it is asked, and LEZ what it
 /// sends.
@@ -38,12 +39,20 @@ private:
     /// For an answer of the module: its result goes to `then`, and an error to the view.
     template <typename Answer>
     auto answered(Then then);
+    /// For an answer while looking: an error goes to `round`, which shows it when all of it is in.
+    struct Round;
+    template <typename Answer>
+    auto polled(std::shared_ptr<Round> round, Then then);
+    void ended(const Round& round);
     /// The same for the number of a job, about `subject`, that the view is to see through to its end.
     auto started(const QString& what, const QString& subject);
+    void lookAtSecret(const QString& id, std::shared_ptr<Round> round);
     void followJobs();
     void setJob(int number, const QJsonObject& job);
 
     QTimer* m_poll = nullptr;
     QTimer* m_jobs = nullptr;
     QJsonArray m_begun;
+    /// Rounds of looking in a row that failed.
+    int m_failedRounds = 0;
 };

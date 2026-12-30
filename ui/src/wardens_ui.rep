@@ -12,7 +12,8 @@ class WardensUi
     PROP(QString secretJson READONLY)        // and its record
     PROP(QString eventJson READONLY)         // and its last event
     PROP(QString jobsJson READONLY)          // what was asked for here, the latest first
-    PROP(QString lastError READONLY)
+    PROP(QString lastError READONLY)         // of what was asked for, until it is dismissed
+    PROP(QString pollError READONLY)         // of looking, while it lasts
 
     SLOT(void configure(QString configJson))
     SLOT(void registerWarden(QString bond))

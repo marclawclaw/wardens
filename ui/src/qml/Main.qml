@@ -22,6 +22,7 @@ Rectangle {
     readonly property var event: Format.read(backend ? backend.eventJson : "", null)
     readonly property var jobs: Format.read(backend ? backend.jobsJson : "", [])
     readonly property string error: backend ? backend.lastError : ""
+    readonly property string pollError: backend ? backend.pollError : ""
 
     property alias page: sections.currentIndex
 
@@ -43,6 +44,15 @@ Rectangle {
                 root.backend.clearError()
                 shown = Qt.binding(() => message.length > 0)
             }
+        }
+
+        // What goes wrong while looking at LEZ. It goes when a look succeeds.
+        LogosNotice {
+            objectName: "pollError"
+            Layout.fillWidth: true
+            severity: LogosNotice.Warning
+            message: root.pollError
+            shown: message.length > 0
         }
 
         LogosSections {

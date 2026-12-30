@@ -25,6 +25,7 @@ Item {
         property string eventJson: ""
         property string jobsJson: ""
         property string lastError: ""
+        property string pollError: ""
         property var calls: []
         function say(...call) { calls = [...calls, call] }
         function configure(json) { say("configure", JSON.parse(json)) }
@@ -58,7 +59,7 @@ Item {
 
         function init() {
             for (const name of ["statusJson", "configJson", "programJson", "wardenJson", "requestsJson", "secretId",
-                                "secretJson", "eventJson", "jobsJson", "lastError"])
+                                "secretJson", "eventJson", "jobsJson", "lastError", "pollError"])
                 backend[name] = ""
             backend.calls = []
             view.page = 0
@@ -102,9 +103,13 @@ Item {
             verify(!item("notSetUp").visible)
             compare(item("bond").caption, "Not registered")
             verify(!item("register").enabled)
-            type("amount", "3000000")
+            type("amount", "0.0000000001")
+            verify(!item("register").enabled, "finer than a lepta")
+            type("amount", "0")
+            verify(!item("register").enabled)
+            type("amount", "3.5")
             item("register").clicked()
-            compare(last(), ["registerWarden", "3000000"])
+            compare(last(), ["registerWarden", "3500000000"])
             backend.jobsJson = JSON.stringify([{ number: 1, what: "register", subject: "", state: "failed", error: "refused: Bond" }])
             compare(item("bondJob").message, "refused: Bond")
         }
@@ -155,13 +160,16 @@ Item {
         function test_a_warden_sees_its_bond_and_what_it_holds() {
             setUp()
             backend.wardenJson = JSON.stringify({ bond: "2000000", unbonding: null, away: false, inPool: true })
-            compare(item("bond").value, "2\u202f000\u202f000")
+            compare(item("bond").value, "0.002\u00a0TestToken", "in tokens, as the wallet shows them")
+            compare(item("seats").caption, "Each holds 0.001\u00a0TestToken")
             compare(item("seats").value, "1")
             compare(item("held").value, "27")
             verify(!item("register").visible)
             verify(item("unbond").visible)
             verify(!item("away").visible)
-            backend.wardenJson = JSON.stringify({ bond: "2000000", unbonding: { amount: "5", ready: 10 }, away: true, inPool: false })
+            backend.wardenJson = JSON.stringify({ bond: "1234567000000000", unbonding: { amount: "5", ready: 10 }, away: true, inPool: false })
+            compare(item("bond").value, "1\u202f234\u202f567\u00a0TestToken")
+            verify(item("bond").caption.startsWith("0.000000005\u00a0TestToken can be collected"), item("bond").caption)
             verify(item("away").visible)
             verify(!item("unbond").visible)
             item("collect").clicked()
@@ -252,7 +260,7 @@ Item {
             item("allow-derive").clicked()
             type("value", "12x")
             verify(!item("request").enabled)
-            type("value", "5000")
+            type("value", "5000.25")
             type("recipient", "abc")
             verify(!item("request").enabled)
             type("recipient", "")
@@ -261,7 +269,7 @@ Item {
             compare(what, "requestSecret")
             compare(sent.actions, ["release", "derive", "retire"])
             compare(sent.recipient, "33".repeat(32))
-            compare(sent.value, "5000")
+            compare(sent.value, "5000250000000")
             verify(/^[0-9a-f]{64}$/.test(sent.context), sent.context)
             backend.jobsJson = JSON.stringify([{ number: 2, what: "requestSecret", subject: "", state: "waiting" }])
             verify(!item("request").enabled, "one at a time")
@@ -332,6 +340,32 @@ Item {
                 verify(!item("error").visible)
                 compare(last(), ["clearError"])
             }
+        }
+
+        function test_bonds_in_another_token_are_in_its_own_units() {
+            setUp()
+            backend.programJson = JSON.stringify({ n: 16, t: 11, seatBond: "1000000", leastBond: "1100000", asset: { token: "99".repeat(32) } })
+            backend.wardenJson = JSON.stringify({ bond: "2000000", unbonding: null, away: false, inPool: true })
+            compare(item("bond").value, "2\u202f000\u202f000\u00a0units of token 99999999…99999999")
+            type("amount", "1.5")
+            verify(!item("unbond").enabled, "its decimals are not known")
+            type("amount", "15")
+            item("unbond").clicked()
+            compare(last(), ["unbond", "15"])
+            view.page = 1
+            type("value", "1.5")
+            verify(!item("request").enabled)
+            type("value", "1000")
+            verify(item("request").enabled)
+        }
+
+        function test_trouble_while_looking_shows_while_it_lasts() {
+            verify(!item("pollError").visible)
+            backend.pollError = "No LEZ wallet is open, or it has no accounts: open it in the LEZ wallet app"
+            verify(item("pollError").visible)
+            verify(!item("error").visible, "it is not an error of something asked for")
+            backend.pollError = ""
+            verify(!item("pollError").visible)
         }
 
         function test_it_fits_a_phone() {
