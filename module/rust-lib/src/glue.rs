@@ -170,7 +170,7 @@ impl Ledger for Lez {
             // root before and after, it could ask.
             let root = root_key();
             if *key == root || self.account(&root)?.is_none() {
-                return Err("LEZ does not answer, or the program has not been started".into());
+                return Err(no_root());
             }
             held = self.account(key)?;
             if held.is_none() && self.account(&root)?.is_none() {
@@ -223,6 +223,15 @@ impl Ledger for Lez {
         }
         Ok(false)
     }
+}
+
+/// Why the program's root cannot be read. `lez_core` reads through its open wallet, and without one it finds nothing.
+fn no_root() -> String {
+    let accounts = modules().lez_core.list_accounts_with_timeout(READ_TIMEOUT);
+    if accounts.is_ok_and(|accounts| accounts.as_array().is_some_and(Vec::is_empty)) {
+        return "No LEZ wallet is open, or it has no accounts: open it in the LEZ wallet app".into();
+    }
+    "LEZ does not answer, or the program has not been started".into()
 }
 
 /// What `chat_module` decided, in the answer that the client hands over.
