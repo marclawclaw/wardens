@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "name": "wardens-nightly",
+  "displayName": "Wardens nightly",
+  "description": "Nightly builds of wardens_module and wardens_ui, from master.",
+  "homepage": "https://github.com/marclawclaw/wardens",
+  "indexUrl": "https://github.com/marclawclaw/wardens/releases/download/nightly/index.json",
+  "trustedSigners": []
+}
