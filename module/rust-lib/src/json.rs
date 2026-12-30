@@ -5,10 +5,11 @@ use wardens_core::bond::Registration;
 use wardens_core::cohort::{Cohort, Phase, Standing};
 use wardens_core::message::{Instruction, Outcome};
 use wardens_core::program::{Action, Actions, Caller, Head, Request, Secret, State};
-use wardens_core::release::{Event, Gift};
+use wardens_core::release::{Event, Gift, Given};
 use wardens_core::tokens::Asset;
 use wardens_core::AccountId;
 use wardens_node::audit::{action, shown};
+use wardens_threshold::derive;
 
 use crate::bytes32;
 
@@ -177,7 +178,20 @@ pub fn raise(text: &str, payer: AccountId) -> Result<Instruction, String> {
     Ok(Instruction::RaiseEvent { secret: bytes32(&read.secret)?, action, point, payer })
 }
 
-/// An event and the parts given for it.
+/// The secret times the event's point, once the parts that count are there. LEZ checked each when it was given.
+fn derived(event: &Event, gifts: &[Gift]) -> Option<String> {
+    let seats = event.done.as_ref().filter(|seats| event.action == Action::Derive && !seats.is_empty())?;
+    let part = |seat: &_| {
+        gifts.iter().find_map(|gift| match gift.given {
+            Given::Part(part) if part.seat == *seat => Some(part),
+            _ => None,
+        })
+    };
+    let parts = seats.iter().map(part).collect::<Option<Vec<_>>>()?;
+    Some(shown(derive::join(&parts).ok()?.as_bytes()))
+}
+
+/// An event and the parts given for it. `derived` is the value of a derivation that is done: the secret times `point`.
 pub fn event(event: &Event, gifts: &[Gift]) -> Value {
     let parts =
         gifts.iter().map(|gift| json!({ "seat": gift.given.seat(), "at": gift.at, "wrong": gift.bad.is_some() }));
@@ -191,12 +205,46 @@ pub fn event(event: &Event, gifts: &[Gift]) -> Value {
         "cohort": event.cohort,
         "parts": parts.collect::<Vec<_>>(),
         "done": event.done.is_some(),
+        "derived": derived(event, gifts),
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use wardens_threshold::derive::Part;
+    use wardens_threshold::Point;
+
     use super::*;
+
+    #[test]
+    fn a_derivation_that_is_over_has_its_value() {
+        let mut encoded = [0x66; 32];
+        encoded[0] = 0x58;
+        let value = Point::from_bytes(encoded).unwrap();
+        let part = Part { seat: 3, value, proof: borsh::from_slice(&[0; 64]).unwrap() };
+        let gifts = [Gift { at: 1, bad: None, given: Given::Part(part) }];
+        let mut raised = Event {
+            secret: [1; 32],
+            action: Action::Derive,
+            point: encoded,
+            since: 0,
+            previous: None,
+            cohort: 0,
+            run: 0,
+            item: 0,
+            payer: [3; 32],
+            due: 9,
+            done: None,
+        };
+        assert_eq!(event(&raised, &gifts)["derived"], Value::Null);
+        raised.done = Some(vec![3]);
+        // One share of one is the secret, so its part is the value.
+        assert_eq!(event(&raised, &gifts)["derived"], hex::encode(value.eighth()));
+        raised.done = Some(vec![4]);
+        assert_eq!(event(&raised, &gifts)["derived"], Value::Null);
+        raised.done = Some(Vec::new());
+        assert_eq!(event(&raised, &gifts)["derived"], Value::Null);
+    }
 
     #[test]
     fn what_callers_send_is_read() {

@@ -32,6 +32,8 @@ logosctl call wardens_module open_release str:<secret> str: str:/path/to/new/fil
 `action` is one that the secret's policy allows. The program accepts it only from the secret's raiser. The
 wardens give their shares once the event is final, by default ten minutes later. This account pays them `event_fee` each.
 
+A `derive` event takes a `point` as well. Once it is over, `event` has its value under `derived`: the secret times the point.
+
 `open_release` is for the recipient: a secret can be opened here if it was requested for the `recipient_key` in `status`.
 It writes the secret to a new file and never shows it. If a share is wrong, it says whose. That takes a dossier as the
 second argument, and then `dispute_release` shows it to the program, which makes that share public.

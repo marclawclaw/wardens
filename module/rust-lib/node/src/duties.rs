@@ -220,12 +220,13 @@ impl Node {
             State::Pending { since, .. } if *assigned < ASSIGNED_AT_ONCE => {
                 let Some((beacon, _)) = reader.beacon_for(head, since)? else { return Ok(()) };
                 // Whoever has the turn at one goes on with the next.
-                let what = format!("assign secret {number}, requested at {since}");
-                if *assigned == 0 && !self.my_turn_in_pool(&what, head, own, now) {
+                let turn = format!("assign secret {number}, requested at {since}");
+                if *assigned == 0 && !self.my_turn_in_pool(&turn, head, own, now) {
                     *assigned = ASSIGNED_AT_ONCE;
                     return Ok(());
                 }
                 *assigned += 1;
+                let what = format!("assign secret {number}");
                 self.act(reader.0, now, &what, Instruction::Assign { secret: id, beacon })?;
             }
             State::Assigned { cohort, since, .. } => {

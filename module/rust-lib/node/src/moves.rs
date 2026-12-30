@@ -450,7 +450,8 @@ impl Node {
             warden.standing == Standing::Lost || warden.leaving && warden.standing == Standing::Seated
         });
         // Without anyone else in the pool, the draw would come to nothing, and keep the pool as it is meanwhile.
-        let others = self.pools.back().is_some_and(|(_, pool)| pool.wardens() > record.seats.len());
+        let seated: Vec<_> = record.seats.iter().map(|warden| warden.account).collect();
+        let others = self.pools.back().is_some_and(|(_, pool)| pool.has_other(&seated));
         let Some((seat, _)) = vacant.filter(|_| able && others) else { return Ok(()) };
         match reader.get::<Formation>(&())? {
             Formation::None => {}

@@ -128,6 +128,17 @@ function isAmount(text, asset) {
     return /^[1-9]\d{0,37}$/.test(units(text, asset))
 }
 
+/// Whether an amount as typed is at least `least`, which is in what LEZ counts. Both are digits of any length.
+function atLeast(text, least, asset) {
+    const amount = units(text, asset)
+    return amount.length > least.length || amount.length === least.length && amount >= least
+}
+
+/// Whether an action's event names a key or a point.
+function takesPoint(action) {
+    return action === "releaseToNamed" || action === "derive"
+}
+
 /// The latest job of a kind about something, or null.
 function job(jobs, what, subject) {
     return jobs.find(job => job.what === what && job.subject === subject) || null

@@ -137,6 +137,11 @@ impl Pool {
         self.slots.iter().flatten().count()
     }
 
+    /// Whether it has a warden that is none of `these`.
+    pub fn has_other(&self, these: &[AccountId]) -> bool {
+        self.slots.iter().flatten().any(|leaf| !these.contains(&leaf.warden))
+    }
+
     pub fn set(&mut self, slot: u16, leaf: Option<Leaf>) {
         let slot = usize::from(slot);
         if slot >= self.slots.len() {

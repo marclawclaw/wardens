@@ -87,7 +87,8 @@ pub trait WardensModule: Send + Sync + 'static {
     fn requests(&self, before: u64, count: u64) -> String;
     /// A cohort by its number, read from LEZ.
     fn cohort(&self, number: u64) -> String;
-    /// An event by its number, with the parts given for it, read from LEZ.
+    /// An event by its number, with the parts given for it, read from LEZ. A derivation that is over has its value too, as
+    /// `derived`: the secret times the event's point.
     fn event(&self, number: u64) -> String;
 
     fn on_context_ready(&self, _ctx: &RustModuleContext) {}
@@ -387,8 +388,9 @@ impl Phone {
             Ok(false) => Err("chat_module has not joined its network yet".into()),
             Err(error) => {
                 if line.joined.is_none_or(|last| last.elapsed() > JOIN_AGAIN) {
-                    line.joined = Some(Instant::now());
+                    // One that failed is not under way. While Basecamp starts, it may refuse the first call.
                     join(config)?;
+                    line.joined = Some(Instant::now());
                     return Err("chat_module is joining its network".into());
                 }
                 Err(error)

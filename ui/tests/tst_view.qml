@@ -101,12 +101,20 @@ Item {
             setUp()
             view.page = 0
             verify(!item("notSetUp").visible)
+            compare(item("bond").caption, "Not known yet")
+            verify(!item("register").visible, "it may be a warden already")
+            backend.wardenJson = "null"
             compare(item("bond").caption, "Not registered")
+            verify(item("register").visible)
             verify(!item("register").enabled)
             type("amount", "0.0000000001")
             verify(!item("register").enabled, "finer than a lepta")
             type("amount", "0")
             verify(!item("register").enabled)
+            type("amount", "0.001")
+            verify(!item("register").enabled, "less than the program takes")
+            type("amount", "0.0011")
+            verify(item("register").enabled)
             type("amount", "3.5")
             item("register").clicked()
             compare(last(), ["registerWarden", "3500000000"])
@@ -187,10 +195,12 @@ Item {
                 recipient_key: "33".repeat(32), share_key: "44".repeat(32), chat: "55".repeat(32), cohorts: cohorts } })
             backend.statusJson = status([cohort])
             verify(!item("leave-4").visible)
+            compare(item("seats").value, "1", "it keeps the seat until another warden takes it")
             cohort.leaving = false
             cohort.seated = false
             backend.statusJson = status([cohort])
             verify(!item("leave-4").visible)
+            compare(item("seats").value, "0")
         }
 
         function test_an_audit_shows_each_check() {
@@ -205,6 +215,13 @@ Item {
             backend.secretJson = JSON.stringify(secret)
             compare(item("state").text, "Held")
             compare(item("cohort").value, "4")
+            verify(!item("derived").visible)
+            const event = { number: 5, action: "derive", done: false, parts: [], derived: null }
+            backend.eventJson = JSON.stringify(event)
+            verify(!item("derived").visible)
+            backend.eventJson = JSON.stringify(Object.assign({}, event, { done: true, derived: "88".repeat(32) }))
+            verify(item("derived").visible)
+            compare(item("derived").copyText, "88".repeat(32))
             compare(item("policy").text, "release, retirement")
             type("dossier", " /tmp/dossier ")
             item("audit").clicked()
@@ -307,6 +324,46 @@ Item {
             verify(!item("raise").enabled)
         }
 
+        function test_a_look_at_the_program_leaves_what_is_typed() {
+            setUp()
+            view.page = 1
+            // By key, as setting the text would undo what else sets it.
+            item("value").textInput.forceActiveFocus()
+            item("value").textInput.selectAll()
+            for (const key of "0.0008") keyClick(key)
+            compare(item("value").text, "0.0008")
+            const program = JSON.parse(backend.programJson)
+            backend.programJson = JSON.stringify(Object.assign(program, { requests: 3 }))
+            compare(item("value").text, "0.0008")
+        }
+
+        function test_a_point_goes_only_with_an_action_that_takes_one() {
+            setUp()
+            view.page = 2
+            backend.secretId = root.id
+            backend.secretJson = JSON.stringify(Object.assign({}, secret, { actions: ["release", "derive"] }))
+            verify(!item("point").visible)
+            verify(item("raise").enabled)
+            item("kind").currentIndex = 1
+            verify(item("point").visible)
+            verify(!item("raise").enabled, "it takes a point")
+            type("point", "44".repeat(32))
+            verify(item("raise").enabled)
+            const dialog = item("confirm")
+            item("raise").clicked()
+            tryCompare(dialog, "opened", true)
+            findChild(dialog.footer, "confirmRaise").clicked()
+            compare(last(), ["raiseEvent", root.id, "derive", "44".repeat(32)])
+            tryCompare(dialog, "visible", false)
+            // What was typed for the one before stays behind.
+            item("kind").currentIndex = 0
+            verify(!item("point").visible)
+            item("raise").clicked()
+            tryCompare(dialog, "opened", true)
+            findChild(dialog.footer, "confirmRaise").clicked()
+            compare(last(), ["raiseEvent", root.id, "release", ""])
+        }
+
         function test_a_release_is_opened_into_a_file() {
             setUp()
             view.page = 2
@@ -364,8 +421,13 @@ Item {
             backend.pollError = "No LEZ wallet is open, or it has no accounts: open it in the LEZ wallet app"
             verify(item("pollError").visible)
             verify(!item("error").visible, "it is not an error of something asked for")
+            setUp()
+            const status = JSON.parse(backend.statusJson)
+            backend.statusJson = JSON.stringify(Object.assign(status, { error: backend.pollError }))
+            verify(!item("nodeError").visible, "said once")
             backend.pollError = ""
             verify(!item("pollError").visible)
+            verify(item("nodeError").visible)
         }
 
         function test_it_fits_a_phone() {

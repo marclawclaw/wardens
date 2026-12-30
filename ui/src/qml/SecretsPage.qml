@@ -11,6 +11,8 @@ Page {
     id: page
 
     readonly property var asset: app && app.program ? app.program.asset : "native"
+    // Its own property, and not each look at the program: that would undo what is being typed.
+    readonly property bool nativeAsset: Format.native(asset)
 
     signal release()
 
@@ -125,12 +127,12 @@ Page {
             Layout.fillWidth: true
             label: qsTr("Value at risk")
             help: qsTr("What it is worth to you, in %1. Cohorts take it only if their bonds cover it.").arg(Format.unitName(page.asset))
-            error: value.text === "" || Format.units(value.text, page.asset) !== "" ? "" : Format.native(page.asset) ? qsTr("An amount, to 9 decimal places.") : qsTr("A whole number.")
+            error: value.text === "" || Format.units(value.text, page.asset) !== "" ? "" : page.nativeAsset ? qsTr("An amount, to 9 decimal places.") : qsTr("A whole number.")
             LogosTextField {
                 id: value
                 objectName: "value"
                 // A thousand of what LEZ counts.
-                text: Format.native(page.asset) ? "0.000001" : "1000"
+                text: page.nativeAsset ? "0.000001" : "1000"
             }
         }
         LogosButton {
@@ -193,6 +195,17 @@ Page {
             }
         }
 
+        LogosFormField {
+            Layout.fillWidth: true
+            visible: !!page.app && !!page.app.event && !!page.app.event.derived
+            label: qsTr("Derived value")
+            help: qsTr("The secret times the point that the last event names. It does not give the secret away.")
+            LogosCopyableText {
+                objectName: "derived"
+                text: Format.short_(copyText)
+                copyText: page.app && page.app.event && page.app.event.derived ? page.app.event.derived : ""
+            }
+        }
         LogosFormField {
             Layout.fillWidth: true
             visible: !!page.secret && !!page.secret.state.key
