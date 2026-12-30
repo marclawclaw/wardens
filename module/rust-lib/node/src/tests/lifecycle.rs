@@ -76,6 +76,21 @@ fn a_lost_seat_is_filled_and_dealt_its_shares() {
 }
 
 #[test]
+fn a_warden_can_leave_when_the_others_seated_have_no_bond_to_spare() {
+    let mut world = World::new(config(4, 2), 5);
+    world.formed(1);
+    let leaver = world.warden(0, 1);
+    for seat in 2..=4 {
+        let index = world.warden(0, seat);
+        let spare = world.get::<Registration>(&account(index)).bond;
+        let node = world.wardens[index].node.as_mut().unwrap();
+        node.change_bond(&world.lez, world.now, Change::TakeBack(spare)).unwrap();
+    }
+    world.wardens[leaver].node.as_mut().unwrap().leave(&world.lez, world.now, 0).unwrap();
+    world.until("the seat has another warden", 60, |world| world.warden(0, 1) != leaver);
+}
+
+#[test]
 fn a_closed_cohort_hands_its_secrets_over() {
     let mut config = config(4, 2);
     // Room for two cohorts.
