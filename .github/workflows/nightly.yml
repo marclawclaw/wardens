@@ -115,9 +115,18 @@ jobs:
       - run: |
           nix build github:logos-co/logos-package/4bdd9041ebfbd06c2b22134afdcd27fce8a43f3c#lgx -o lgx
           export PATH="$PWD/lgx/bin:$PATH"
-          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '
-              .[] | select(.draft | not) | select(.tag_name | startswith("nightly-"))
-              | .assets[] | select(.name | endswith(".lgx")) | "\(.digest) \(.browser_download_url)"
+          # Not the REST list, which can lack the assets of a release made just now.
+          gh api graphql --paginate -F owner='{owner}' -F name='{repo}' -f query='
+              query($owner: String!, $name: String!, $endCursor: String) {
+                repository(owner: $owner, name: $name) {
+                  releases(first: 100, after: $endCursor) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes { isDraft tagName releaseAssets(first: 10) { nodes { name downloadUrl digest } } }
+                  }
+                }
+              }' --jq '
+              .data.repository.releases.nodes[] | select(.isDraft | not) | select(.tagName | startswith("nightly-"))
+              | .releaseAssets.nodes[] | select(.name | endswith(".lgx")) | "\(.digest // "") \(.downloadUrl)"
           ' > urls.txt
           cat urls.txt
           gh release view nightly > /dev/null 2>&1 ||
