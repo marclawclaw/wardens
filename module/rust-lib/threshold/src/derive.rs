@@ -36,6 +36,17 @@ pub fn holds(scope: &Scope, secret: &SecretId, public: &Point, base: &Point, par
     part.proof.verify(&scope.context(part.seat, secret), public, base, &part.value)
 }
 
+/// `s·H` from parts that were checked before: those of the seats that count for an event, for one. It takes `t` of them,
+/// which this cannot tell.
+pub fn join(parts: &[Part]) -> Result<Point, Error> {
+    let seats: Vec<_> = parts.iter().map(|part| part.seat).collect();
+    let mut sum = EdwardsPoint::identity();
+    for (part, coefficient) in parts.iter().zip(lagrange(&seats, None)?) {
+        sum += part.value.element() * coefficient;
+    }
+    Ok(Point::new(sum))
+}
+
 impl<'a> Derivation<'a> {
     /// `base` is `H`.
     pub fn new(scope: Scope, secret: SecretId, public: &'a PublicKeyPackage, base: Point) -> Result<Self, Error> {
@@ -72,7 +83,7 @@ impl<'a> Derivation<'a> {
         for part in parts {
             match self.check(part) {
                 Ok(()) => {
-                    good.insert(part.seat, part.value);
+                    good.insert(part.seat, *part);
                 }
                 Err(fault) => faults.push((part.seat, fault)),
             }
@@ -80,11 +91,7 @@ impl<'a> Derivation<'a> {
         if good.len() < needed {
             return Err(Error::NotEnough { needed, have: good.len(), faults });
         }
-        let seats: Vec<_> = good.keys().copied().take(needed).collect();
-        let mut sum = EdwardsPoint::identity();
-        for (value, coefficient) in good.values().zip(lagrange(&seats, None)?) {
-            sum += value.element() * coefficient;
-        }
-        Ok((Point::new(sum), faults))
+        let good: Vec<_> = good.into_values().take(needed).collect();
+        Ok((join(&good)?, faults))
     }
 }

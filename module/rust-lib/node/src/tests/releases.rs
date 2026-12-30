@@ -2,7 +2,7 @@
 use wardens_core::anchor::MAX_BATCH;
 use wardens_core::release::{scope, Event, Gift, Given};
 use wardens_core::store::key;
-use wardens_threshold::derive::Derivation;
+use wardens_threshold::derive::{join, Derivation};
 use wardens_threshold::release::Release;
 use wardens_threshold::{Seat, WireScalar};
 
@@ -205,6 +205,9 @@ fn a_derived_value_comes_out_without_the_secret() {
     let parts: Vec<_> = world.gifts(number).into_iter().map(part).collect();
     let (value, faults) = derivation.combine(&parts).unwrap();
     assert!(faults.is_empty());
+    let counted: Vec<_> =
+        parts.iter().filter(|part| event.done.as_ref().unwrap().contains(&part.seat)).copied().collect();
+    assert_eq!(join(&counted), Ok(value));
 
     // The secret is still there to be released, and gives the same value.
     let number = world.raise(secrets[0], RELEASE, None);
