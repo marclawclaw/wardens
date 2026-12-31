@@ -23,21 +23,24 @@ use it for anything of value.**
 | A warden's node | [`module/rust-lib/node`](module/rust-lib/node) | Forms cohorts, generates secrets over Logos Chat, checks in, summons wardens that are silent, recovers lost shares, serves the events of a policy, fills seats, repairs and merges batches, hands secrets over, and audits secrets along their moves |
 | `wardens_module`, the Logos Core module | [`module/`](module) | Runs the node on `lez_core` and `chat_module`. 16 wardens served 64 secrets end to end on one machine ([how](module/README.md#a-cohort-on-one-machine)) |
 | `wardens_ui`, the Basecamp app | [`ui/`](ui) | Bonds, cohorts and leaving them, secrets and their audits, and releases |
+| `sealed_letter_ui`, an example Basecamp app | [`examples/sealed-letter`](examples/sealed-letter) | A letter that its reader can open only once its keeper says so |
 
 ## Install the nightly build
 
-`wardens_module` and `wardens_ui` are built from `master` every night, for Linux on x86-64, so using them takes no local
-build. They are in a catalogue of their own. Add it once, next to the one of Logos, which has the modules that they need:
+`wardens_module`, `wardens_ui` and the example app `sealed_letter_ui` are built from `master` every night, for Linux on
+x86-64, so using them takes no local build. They are in a catalogue of their own. Add it once, next to the one of Logos,
+which has the modules that they need:
 
 ```sh
 logosctl catalog add https://raw.githubusercontent.com/marclawclaw/wardens/master/logos-repo.json
 logosctl package install wardens_ui      # and wardens_module with what it needs; or only wardens_module
+logosctl package install sealed_letter_ui  # the example app
 logosctl package upgrade wardens_ui      # to a later night's
 ```
 
-In Basecamp, add the same address in Settings → Repositories, then install Wardens. The packages are for a portable
-`logosctl` or Basecamp, as Logos releases them, not for one built with plain `nix build`. They are not signed, and
-Basecamp says so before it installs them.
+In Basecamp, add the same address in Settings → Repositories, then install Wardens, and Sealed Letter to try an app that
+uses it. The packages are for a portable `logosctl` or Basecamp, as Logos releases them, not for one built with plain
+`nix build`. They are not signed, and Basecamp says so before it installs them.
 
 A nightly's version counts the commits: 0.1.50 is `master` at its 50th.
 [Its release](https://github.com/marclawclaw/wardens/releases) names the commit, and

@@ -7,6 +7,9 @@ four calls of the `wardens` program. Nothing is registered first, and Wardens ne
 simulated cohort in [the smoke test](../program/smoke/src/main.rs), and against real warden nodes with
 [`cohort.py --lockbox`](../module/README.md#a-cohort-on-one-machine).
 
+An application whose rule is "this account decides" needs no program: its secret names that account as the raiser.
+[`examples/sealed-letter`](../examples/sealed-letter) is a Basecamp app that does so.
+
 ## The four calls
 
 | Call | Sent by | What it does |
