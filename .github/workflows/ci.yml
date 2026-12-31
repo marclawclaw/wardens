@@ -40,8 +40,12 @@ jobs:
       - run: cargo test --workspace --exclude wardens_module --locked
       - run: cargo test -p wardens_module --no-default-features --locked
 
+  # The app and the example app.
   ui:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: .
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
