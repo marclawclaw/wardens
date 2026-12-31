@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls as Controls
 import QtQuick.Layouts
 
 import Logos.Controls
@@ -82,6 +83,8 @@ Page {
     LogosWarningDialog {
         id: confirm
         objectName: "confirm"
+        // On the window: the page is only as tall as what it lists.
+        anchors.centerIn: Controls.Overlay.overlay
         title: qsTr("Let the reader open this letter?")
         message: qsTr("The wardens will release the key of letter %1 to its reader. It cannot be taken back, and you pay the wardens for it.")
                      .arg(Letters.short_(page.asked))

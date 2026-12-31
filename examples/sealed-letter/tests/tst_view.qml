@@ -143,6 +143,18 @@ Item {
             compare(last(), ["letOpen", id])
         }
 
+        function test_the_keeper_is_told_what_letting_it_open_means() {
+            view.page = 1
+            letters(secret())
+            waitForPolish(root.Window.window)
+            item("letOpen-0").clicked()
+            const dialog = item("confirm")
+            tryCompare(dialog, "opened", true)
+            waitForPolish(root.Window.window)
+            verify(dialog.height >= dialog.implicitHeight, "the message has its room")
+            dialog.close()
+        }
+
         function test_a_reader_opens_a_letter_once_the_shares_are_there() {
             view.page = 2
             item("pasted").text = "junk"

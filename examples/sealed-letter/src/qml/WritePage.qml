@@ -53,6 +53,7 @@ Page {
         readonly property string to: page.app ? reader.text.trim().toLowerCase() || page.app.readerKey : ""
         readonly property string by: page.app ? keeper.text.trim() === "" ? page.app.account : Letters.accountHex(keeper.text) : ""
         text: qsTr("Get a key for a letter")
+        variant: LogosButton.Variant.Primary
         enabled: Letters.isId(to) && by !== "" && !(page.asked && page.asked.state === "waiting")
         onClicked: {
             page.picked = ""
