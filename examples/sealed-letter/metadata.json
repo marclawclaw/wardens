@@ -1,0 +1,25 @@
+{
+  "name": "sealed_letter_ui",
+  "display_name": "Sealed Letter",
+  "version": "0.1.0",
+  "type": "ui_qml",
+  "interface": "universal",
+  "category": "security",
+  "description": "An example of Wardens: a letter that its reader can open only once its keeper says so.",
+  "author": "marclawclaw",
+  "main": "sealed_letter_ui_plugin",
+  "backend": "module",
+  "icon": "src/icons/sealed_letter.png",
+  "view": "qml/Main.qml",
+  "dependencies": [
+    { "name": "wardens_module", "version": "~0.1.0" }
+  ],
+  "provides": [],
+  "uses": [],
+  "codegen": { "rep": "src/sealed_letter_ui.rep" },
+  "nix": {
+    "packages": { "build": [], "runtime": ["libsodium"] },
+    "external_libraries": [],
+    "cmake": { "find_packages": [], "extra_sources": [], "extra_include_dirs": [], "extra_link_libraries": [] }
+  }
+}

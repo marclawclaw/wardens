@@ -1,0 +1,25 @@
+// What the view shows, mostly JSON from wardens_module, and what it can ask for. A letter's secret is in none of it.
+class SealedLetterUi
+{
+    PROP(bool available=false READONLY)      // wardens_module answers
+    PROP(QString statusJson READONLY)        // status()
+    PROP(QString configJson READONLY)        // get_config()
+    PROP(QString programJson READONLY)       // program()
+    PROP(QString lettersJson READONLY)       // the latest requests that are letters' keys
+    PROP(QString sealedJson READONLY)        // { id, text }: the last letter sealed here
+    PROP(QString letterId READONLY)          // the secret of the sealed letter that is looked at, if it is one
+    PROP(QString letterJson READONLY)        // and its record
+    PROP(QString eventJson READONLY)         // and its last event
+    PROP(QString letterText READONLY)        // and what it says, once it is opened
+    PROP(QString jobsJson READONLY)          // what was asked for here, the latest first
+    PROP(QString lastError READONLY)         // of what was asked for, until it is dismissed
+    PROP(QString pollError READONLY)         // of looking, while it lasts
+
+    SLOT(void askForKey(QString reader, QString keeper))
+    SLOT(void seal(QString id, QString text))
+    SLOT(void letOpen(QString id))
+    SLOT(void look(QString sealed))
+    SLOT(void read())
+    SLOT(void refresh())
+    SLOT(void clearError())
+}
