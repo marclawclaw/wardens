@@ -35,7 +35,7 @@ logosctl package install wardens_ui      # and wardens_module with what it needs
 logosctl package upgrade wardens_ui      # to a later night's
 ```
 
-In Basecamp, add the same address in Settings → Repositories, then install Wardens. The packages are for a portable
+In Basecamp, add the same address in Settings → Repositories, then install φ Wardens. The packages are for a portable
 `logosctl` or Basecamp, as Logos releases them, not for one built with plain `nix build`. They are not signed, and
 Basecamp says so before it installs them.
 
