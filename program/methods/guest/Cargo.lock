@@ -256,6 +256,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c02d123df017efcdfbd739ef81735b36c5ba83ec3c59c80a9d7ecc718f92e50"
 
 [[package]]
+name = "auction"
+version = "0.1.0"
+dependencies = [
+ "borsh",
+ "curve25519-dalek",
+ "sha2",
+ "wardens-core",
+ "wardens-threshold",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2134,6 +2145,7 @@ dependencies = [
 name = "wardens-guest"
 version = "0.1.0"
 dependencies = [
+ "auction",
  "borsh",
  "lee_core",
  "lockbox",
