@@ -38,9 +38,9 @@ logosctl package install sealed_letter_ui  # the example app
 logosctl package upgrade wardens_ui      # to a later night's
 ```
 
-In Basecamp, add the same address in Settings → Repositories, then install Wardens, and Sealed Letter to try an app that
-uses it. The packages are for a portable `logosctl` or Basecamp, as Logos releases them, not for one built with plain
-`nix build`. They are not signed, and Basecamp says so before it installs them.
+In Basecamp, add the same address in Settings → Repositories, then install Wardens, and φ Sealed Letter to try an app
+that uses it. The packages are for a portable `logosctl` or Basecamp, as Logos releases them, not for one built with
+plain `nix build`. They are not signed, and Basecamp says so before it installs them.
 
 A nightly's version counts the commits: 0.1.50 is `master` at its 50th.
 [Its release](https://github.com/marclawclaw/wardens/releases) names the commit, and
