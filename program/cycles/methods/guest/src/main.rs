@@ -1,4 +1,5 @@
 //! Runs each check once and reports its cycles.
+use auction::{Auctions, Command, Stage, MAX_BIDS};
 use borsh::BorshDeserialize;
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use risc0_zkvm::guest::env;
@@ -85,5 +86,12 @@ fn main() {
     full.0.pop();
     assert_eq!(borsh::to_vec(&full).unwrap(), written);
     measure(r, "hash a full list", || Sha256::digest(&held));
+    let settled = measure(r, "open an auction's bids, decoding included", || {
+        let mut auctions = Auctions::try_from_slice(&input.auctions).unwrap();
+        auctions.run(Command::try_from_slice(&input.settle).unwrap(), |_| false).unwrap();
+        auctions
+    });
+    let Stage::Over { amounts, winner } = &settled.auctions[0].stage else { panic!("not settled") };
+    assert_eq!((amounts.len(), *winner), (MAX_BIDS, Some(MAX_BIDS as u32 - 1)));
     env::commit(&report);
 }

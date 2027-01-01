@@ -11,6 +11,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+auction = { path = "../auction" }
 wardens-cycles-methods = { path = "methods" }
 wardens-core = { path = "../../module/rust-lib/core" }
 wardens-threshold = { path = "../../module/rust-lib/threshold" }
