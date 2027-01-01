@@ -40,11 +40,32 @@ jobs:
       - run: cargo test --workspace --exclude wardens_module --locked
       - run: cargo test -p wardens_module --no-default-features --locked
 
+  # The example app's module.
+  example:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: examples/auction
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: examples/auction
+      - run: git clone --quiet https://github.com/logos-co/logos-rust-sdk ../logos-rust-sdk-src
+      - run: git -C ../logos-rust-sdk-src checkout --quiet "$(jq -r "$SDK" flake.lock)"
+      - run: cargo fmt -p auction_module --check
+      - run: cargo clippy --no-default-features --all-targets --locked -- -D warnings
+      - run: cargo test --no-default-features --locked
+
+  # The app and the example app.
   ui:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: ui
+        working-directory: .
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -57,9 +78,9 @@ jobs:
       - run: >
           nix shell --inputs-from github:logos-co/logos-module-builder/c1572d8
           nixpkgs#qt6.qtdeclarative nixpkgs#qt6.qtsvg
-          -c tests/run.sh "$GITHUB_WORKSPACE/logos-design-system/src/qml"
+          -c sh -c 'for app in ui examples/auction/ui; do "$app/tests/run.sh" "$PWD/logos-design-system/src/qml" || exit; done'
 
-  # The LEZ program's host side: the smoke test, the demo and the lockbox. The guests are built in the next job.
+  # The LEZ program's host side: the smoke test, the demo, the lockbox and the auction. The guests are built in the next job.
   program:
     runs-on: ubuntu-latest
     defaults:
@@ -75,11 +96,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: program
-      - run: cargo fmt -p wardens-methods -p wardens-smoke -p lockbox --check
+      - run: cargo fmt -p wardens-methods -p wardens-smoke -p lockbox -p auction --check
       - run: cargo fmt --manifest-path methods/guest/Cargo.toml --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test -p auction --locked
 
-  # The `wardens` and `lockbox` guests, built for RISC Zero.
+  # The `wardens`, `lockbox` and `auction` guests, built for RISC Zero.
   guest:
     runs-on: ubuntu-latest
     defaults:
@@ -105,9 +127,9 @@ jobs:
         with:
           workspaces: program
       # Cargo doesn't show the guest's build, and would skip it after a cache hit: clear its output, make the build script
-      # run, and check that both programs came out.
+      # run, and check that the programs came out.
       - run: |
           rm -rf target/riscv-guest
           touch methods/build.rs
           cargo build --release -p wardens-methods --locked
-          ls -l target/riscv-guest/wardens-methods/wardens-guest/riscv32im-risc0-zkvm-elf/release/{wardens,lockbox}.bin
+          ls -l target/riscv-guest/wardens-methods/wardens-guest/riscv32im-risc0-zkvm-elf/release/{wardens,lockbox,auction}.bin
