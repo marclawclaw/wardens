@@ -321,10 +321,17 @@ impl Node {
         now >= since.saturating_add(rank(what, index, count).saturating_mul(turn))
     }
 
-    /// The same among all wardens of the pool.
+    /// The same among all wardens of the pool, and those with a seat: seats can take so much bond that the pool is empty.
     fn my_turn_in_pool(&mut self, what: &str, head: &Head, own: Option<&Registration>, now: u64) -> bool {
-        let Some(place) = own.and_then(|own| own.place) else { return false };
-        self.my_turn(what, place.slot.into(), head.slots as usize, self.timing.turn, now)
+        let index = match own.and_then(|own| own.place) {
+            Some(place) => place.slot.into(),
+            // Without a slot, two can have the same turn. Then LEZ takes what the first of them sends.
+            None if self.cohorts.values().any(|member| member.record.seat(&self.account).is_ok()) => {
+                usize::from(u16::from_le_bytes([self.account[0], self.account[1]]))
+            }
+            None => return false,
+        };
+        self.my_turn(what, index, head.slots as usize, self.timing.turn, now)
     }
 
     /// Whether something was not tried for `wait`. If so, it counts as tried now.

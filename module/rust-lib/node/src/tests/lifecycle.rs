@@ -90,6 +90,21 @@ fn a_warden_can_leave_when_the_others_seated_have_no_bond_to_spare() {
     world.until("the seat has another warden", 60, |world| world.warden(0, 1) != leaver);
 }
 
+/// Seats took the bonds, and what is left is not enough for a place in the pool.
+#[test]
+fn wardens_out_of_the_pool_assign_secrets() {
+    let mut world = World::new(config(4, 2), 4);
+    world.formed(1);
+    for index in 0..4 {
+        let spare = world.get::<Registration>(&account(index)).bond;
+        let node = world.wardens[index].node.as_mut().unwrap();
+        node.change_bond(&world.lez, world.now, Change::TakeBack(spare)).unwrap();
+    }
+    assert!((0..4).all(|index| world.get::<Registration>(&account(index)).place.is_none()));
+    let secrets = world.request(1);
+    world.until("the secret is active", 60, |world| world.active(&secrets));
+}
+
 #[test]
 fn a_closed_cohort_hands_its_secrets_over() {
     let mut config = config(4, 2);
