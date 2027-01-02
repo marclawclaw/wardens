@@ -11,16 +11,21 @@ publish = false
 name = "wardens"
 path = "src/main.rs"
 
-# An example application, which keeps its keys with Wardens.
+# Example applications, which keep their keys with Wardens.
 [[bin]]
 name = "lockbox"
 path = "src/bin/lockbox.rs"
+
+[[bin]]
+name = "auction"
+path = "src/bin/auction.rs"
 
 [dependencies]
 lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
 risc0-zkvm = { version = "3.1.0", default-features = false, features = ["std"] }
 wardens-core = { path = "../../../module/rust-lib/core" }
 lockbox = { path = "../../lockbox" }
+auction = { path = "../../auction" }
 borsh = "1.5"
 
 [profile.release]

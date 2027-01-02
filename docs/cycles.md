@@ -18,6 +18,7 @@ executor, with RISC Zero's accelerated field arithmetic and SHA-256. `cargo run 
 | Interpolate `P` from `t` public shares | 12,747,638 | 26,078,759 |
 | Check a cohort's draw from a pool of up to 65,536 wardens, decoding included | 969,346 | 1,956,748 |
 | Take a summons from a full list of 2,048, on top of answering it | 1,514,976 | 1,514,976 |
+| Open the 8 bids of an auction, [an example application](../examples/auction) | 5,908,919 | 5,879,015 |
 
 Challenges to the anchor of a full batch of 64 secrets, reading the records included:
 

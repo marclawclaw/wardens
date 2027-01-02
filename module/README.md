@@ -108,3 +108,7 @@ By default it is 16 wardens, any 11 of which hold a secret, and 64 secrets. On o
 node for every 8 wardens, all 64 were active 497 seconds after they were requested, in two runs of 22 and 42, and the
 nodes took 5 GB together. A restarted warden was let back into its group, two wardens' audits passed, a derived value had
 its 11 parts, and the recipient opened the released secret from what is on LEZ.
+
+`--auction ../program/target/release/auction-deploy` puts the program of [the sealed-bid auction](../examples/auction)
+there as well. With `--guests 3 --keep`, three people can then use its app: `guest-<i>/guest.json` has the wallet to open
+and what to enter under Settings.

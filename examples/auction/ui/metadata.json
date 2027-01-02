@@ -1,0 +1,25 @@
+{
+  "name": "auction_ui",
+  "display_name": "φ Sealed Auction",
+  "version": "0.1.0",
+  "type": "ui_qml",
+  "interface": "universal",
+  "category": "security",
+  "description": "An example of Wardens: an auction whose bids nobody can read before closing time, not even the seller.",
+  "author": "marclawclaw",
+  "main": "auction_ui_plugin",
+  "backend": "module",
+  "icon": "src/icons/auction.png",
+  "view": "qml/Main.qml",
+  "dependencies": [
+    { "name": "auction_module", "version": "~0.1.0" }
+  ],
+  "provides": [],
+  "uses": [],
+  "codegen": { "rep": "src/auction_ui.rep" },
+  "nix": {
+    "packages": { "build": [], "runtime": [] },
+    "external_libraries": [],
+    "cmake": { "find_packages": [], "extra_sources": [], "extra_include_dirs": [], "extra_link_libraries": [] }
+  }
+}

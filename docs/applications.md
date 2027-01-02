@@ -7,6 +7,9 @@ four calls of the `wardens` program. Nothing is registered first, and Wardens ne
 simulated cohort in [the smoke test](../program/smoke/src/main.rs), and against real warden nodes with
 [`cohort.py --lockbox`](../module/README.md#a-cohort-on-one-machine).
 
+[The sealed-bid auction](../examples/auction) is one that people can use, with a Basecamp app. It reads its key as the
+lockbox does, and it has the secret released to everyone: its recipient is a key whose private half is public.
+
 ## The four calls
 
 | Call | Sent by | What it does |

@@ -281,6 +281,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "auction"
+version = "0.1.0"
+dependencies = [
+ "borsh",
+ "curve25519-dalek",
+ "sha2",
+ "wardens-core",
+ "wardens-threshold",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2767,6 +2778,7 @@ dependencies = [
 name = "wardens-cycles"
 version = "0.1.0"
 dependencies = [
+ "auction",
  "borsh",
  "curve25519-dalek",
  "frost-core",
