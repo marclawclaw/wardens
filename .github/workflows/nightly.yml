@@ -1,7 +1,8 @@
 name: Nightly
 
-# Packages of the module and the app that install without a local build, in a catalogue that logosctl and Basecamp read:
-# `logos-repo.json` names it, and the `nightly` release has its index. The README says how to use it.
+# Packages of the module, the app and the example app that install without a local build, in a catalogue that logosctl
+# and Basecamp read: `logos-repo.json` names it, and the `nightly` release has its index. The README says how to use
+# it.
 on:
   schedule:
     - cron: "43 1 * * *"
@@ -13,6 +14,8 @@ on:
       - logos-repo.json
       - "*/flake.*"
       - "*/metadata.json"
+      - "examples/**/flake.*"
+      - "examples/**/metadata.json"
 
 permissions:
   contents: read
@@ -37,7 +40,7 @@ jobs:
           fetch-depth: 0
 
       # 0.1.0 becomes 0.1.<commits>. Not a pre-release such as 0.1.0-<commits>: the app's `~0.1.0` would not take it. The
-      # app asks for a module at least as new as itself, so that updating it brings the module along.
+      # apps ask for a module at least as new as themselves, so that updating one brings its module along.
       - id: version
         run: |
           version=$(jq -r '.version | split(".")[:2] | join(".")' module/metadata.json).$(git rev-list --count HEAD)
@@ -48,10 +51,10 @@ jobs:
               exit
           fi
           echo "new=true" >> "$GITHUB_OUTPUT"
-          for part in module ui; do
+          for part in module ui examples/auction examples/auction/ui; do
               jq --arg version "$version" '
                   .version = $version
-                  | (.dependencies[] | select(.name == "wardens_module").version) = "~" + $version
+                  | (.dependencies[] | select(.name == "wardens_module" or .name == "auction_module").version) = "~" + $version
               ' "$part/metadata.json" > metadata.json
               mv metadata.json "$part/metadata.json"
           done
@@ -69,9 +72,13 @@ jobs:
           nix build ./module#lgx-portable -o lgx-module
           nix build ./ui#lgx-portable -o lgx-ui --no-write-lock-file \
               --override-input wardens_module "path:$PWD/module"
+          nix build ./examples/auction#lgx-portable -o lgx-auction
+          nix build ./examples/auction/ui#lgx-portable -o lgx-auction-ui
           mkdir packages
           cp -L lgx-module/*.lgx "packages/wardens_module-${{ steps.version.outputs.version }}.lgx"
           cp -L lgx-ui/*.lgx "packages/wardens_ui-${{ steps.version.outputs.version }}.lgx"
+          cp -L lgx-auction/*.lgx "packages/auction_module-${{ steps.version.outputs.version }}.lgx"
+          cp -L lgx-auction-ui/*.lgx "packages/auction_ui-${{ steps.version.outputs.version }}.lgx"
           ls -l packages
 
       - if: steps.version.outputs.new == 'true'

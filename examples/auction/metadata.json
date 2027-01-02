@@ -1,0 +1,26 @@
+{
+  "name": "auction_module",
+  "display_name": "φ Sealed Auction",
+  "version": "0.1.0",
+  "type": "core",
+  "interface": "cdylib",
+  "category": "security",
+  "description": "An example of Wardens: an auction whose bids nobody can read before closing time.",
+  "author": "marclawclaw",
+  "main": "auction_module_plugin",
+  "concurrency": "multi",
+  "max_workers": 4,
+  "dependencies": [
+    { "name": "lez_core", "version": "~0.8.1" }
+  ],
+  "include": [],
+  "capabilities": [],
+  "codegen": {
+    "rust": { "crate": ".", "trait": "AuctionModule", "source": "src/glue.rs" }
+  },
+  "nix": {
+    "external_libraries": [],
+    "packages": { "build": [], "runtime": [] },
+    "cmake": { "find_packages": [], "extra_include_dirs": [] }
+  }
+}

@@ -1,0 +1,45 @@
+# auction_module. It shares the auction's rules with the program on LEZ, and the reading of Wardens' records with
+# wardens_module. flake.nix puts both where these paths look for them.
+[workspace]
+
+[package]
+name = "auction_module"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/marclawclaw/wardens"
+description = "An example application of Wardens: the sealed-bid auction's side of Logos Core, on lez_core."
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = ["logos_module"]
+# Without it, what does not touch Logos Core can be built and tested alone.
+logos_module = ["dep:logos-rust-sdk"]
+
+[dependencies]
+auction = { path = "../../program/auction" }
+borsh = { version = "1.5", features = ["derive"] }
+getrandom = "0.2"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+wardens-core = { path = "../../module/rust-lib/core" }
+wardens-node = { path = "../../module/rust-lib/node" }
+wardens-threshold = { path = "../../module/rust-lib/threshold" }
+# The module builder puts it there. Elsewhere, see ../../module/README.md.
+logos-rust-sdk = { path = "../logos-rust-sdk-src", optional = true }
+
+[dev-dependencies]
+rand = "0.8"
+
+[profile.release]
+overflow-checks = true
+
+# Curve arithmetic is some 30 times slower unoptimised.
+[profile.dev]
+opt-level = 3

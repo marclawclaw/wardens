@@ -16,6 +16,9 @@ pub struct Vectors {
     /// What a challenge to a full batch's anchor reads, and one of each kind.
     pub records: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     pub challenges: Vec<(String, Vec<u8>)>,
+    /// The state of the example auction program with all the bids it takes, and what opens them.
+    pub auctions: Vec<u8>,
+    pub settle: Vec<u8>,
 }
 
 pub const BEACON: [u8; 32] = [3; 32];

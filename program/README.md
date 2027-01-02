@@ -52,4 +52,7 @@ under rules of its own. It is built with the `wardens` program, but Wardens know
 [docs/applications.md](../docs/applications.md) says what it does, and how any application does the same.
 `lockbox-demo` has its users use it against real wardens (see [`module/README.md`](../module/README.md)).
 
+`auction/` and `methods/guest/src/bin/auction.rs` are another: the program of [a sealed-bid
+auction](../examples/auction). `auction-deploy` deploys it.
+
 `cycles/` measures single checks without a sequencer. [docs/cycles.md](../docs/cycles.md) has the numbers.

@@ -1,0 +1,20 @@
+// What the view shows, mostly JSON from auction_module, and what it can ask for.
+class AuctionUi
+{
+    PROP(bool available=false READONLY)      // auction_module answers
+    PROP(QString configJson READONLY)        // get_config()
+    PROP(QString accountsJson READONLY)      // accounts(), or empty while no wallet is open
+    PROP(QString auctionsJson READONLY)      // auctions()
+    PROP(QString jobsJson READONLY)          // what was asked for here, the latest first
+    PROP(QString lastError READONLY)         // of what was asked for, until it is dismissed
+    PROP(QString pollError READONLY)         // of looking, while it lasts
+
+    SLOT(void configure(QString config))
+    SLOT(void openAuction(QString lot))
+    SLOT(void start(int number))
+    SLOT(void bid(int number, QString amount))
+    SLOT(void close(int number))
+    SLOT(void settle(int number))
+    SLOT(void refresh())
+    SLOT(void clearError())
+}
