@@ -38,7 +38,7 @@ logosctl package install auction_ui      # the example app, and its auction_modu
 logosctl package upgrade wardens_ui      # to a later night's
 ```
 
-In Basecamp, add the same address in Settings → Repositories, then install Wardens, or φ Sealed Auction for the
+In Basecamp, add the same address in Settings → Repositories, then install φ Wardens, or φ Sealed Auction for the
 example. The packages are for a portable `logosctl` or Basecamp, as Logos releases them, not for one built with plain
 `nix build`. They are not signed, and Basecamp says so before it installs them.
 

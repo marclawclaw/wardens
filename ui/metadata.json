@@ -1,6 +1,6 @@
 {
   "name": "wardens_ui",
-  "display_name": "Wardens",
+  "display_name": "φ Wardens",
   "version": "0.1.0",
   "type": "ui_qml",
   "interface": "universal",
